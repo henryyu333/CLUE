@@ -357,6 +357,12 @@ describe("proactive flashback", () => {
 		expect(readHitStats(paths)["pitfall:1"]).toBeUndefined();
 		expect(buildProactiveFlashback(config, paths, "makensis 又崩了", "rakko", new Set(["pitfall:1"])).notice).toBeNull();
 	});
+
+	test("evidence names a source, not a topic: a session id in evidence never triggers a flashback", () => {
+		draftAndApply("pitfall", { ...PITFALL, evidence: "agy:4c8a2aec 测试机" });
+		expect(buildProactiveFlashback(config, paths, "AGY CLI 在工作台里能用吗", null).notice).toBeNull();
+		expect(searchLedger(paths, "pitfall", "4c8a2aec", null, 4)).toHaveLength(1);
+	});
 });
 
 describe("health & dream", () => {

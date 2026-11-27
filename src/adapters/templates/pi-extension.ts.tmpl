@@ -35,7 +35,6 @@ interface HostContext {
 	cwd: string;
 	agent?: { kind?: string };
 	sessionManager?: { getSessionId?: () => string };
-	getSystemPrompt?: () => string;
 }
 interface HostApi {
 	on(event: string, handler: (event: Record<string, unknown>, ctx: HostContext) => unknown): void;
@@ -45,6 +44,18 @@ interface HostApi {
 	registerTool?(spec: Record<string, unknown>): void;
 	setLabel?(label: string): void;
 	zod?: typeof import("zod");
+}
+
+/**
+ * Append the frozen snapshot to this turn's base system prompt (omp: string[], pi: string).
+ * The host rebuilds the base every turn, so read it from the event; the marker check keeps one copy.
+ */
+function withClueBlock(base: unknown, block: string): string | string[] | undefined {
+	if (Array.isArray(base)) {
+		return base.some(p => typeof p === "string" && p.includes("<clue-memory ")) ? undefined : [...base, block];
+	}
+	if (typeof base !== "string" || base.includes("<clue-memory ")) return undefined;
+	return `${base}\n\n${block}`;
 }
 
 export default function clueMemory(pi: HostApi) {
@@ -91,8 +102,7 @@ export default function clueMemory(pi: HostApi) {
 		noteHarnessSeen(paths, HARNESS);
 		turnStartSha = getHeadSha(paths.home);
 		const prompt = typeof event.prompt === "string" ? event.prompt : "";
-		const base = ctx.getSystemPrompt?.() ?? "";
-		const systemPrompt = frozenBlock && !base.includes("<clue-memory ") ? `${base}\n\n${frozenBlock}` : undefined;
+		const systemPrompt = frozenBlock ? withClueBlock(event.systemPrompt, frozenBlock) : undefined;
 		const sid = sessionId(ctx);
 
 		let notice = buildTurnNotice(config, paths, prompt, ctx.cwd, {

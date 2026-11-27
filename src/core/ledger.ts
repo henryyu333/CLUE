@@ -223,12 +223,13 @@ export function rowSummary(kind: LedgerKind, row: LedgerRow): string {
 	return String((row as unknown as Record<string, unknown>)[SPECS[kind].summaryCol] ?? "");
 }
 
-/** Searchable text excluding the project key (project names are scope, not topic). */
-export function rowHaystack(kind: LedgerKind, row: LedgerRow): { tags: string; body: string } {
+/** Searchable text excluding the project key (project names are scope, not topic). Evidence is kept apart: it names sources, not topics. */
+export function rowHaystack(kind: LedgerKind, row: LedgerRow): { tags: string; body: string; evidence: string } {
 	const rec = row as unknown as Record<string, unknown>;
 	return {
 		tags: row.tags.toLowerCase(),
-		body: [...SPECS[kind].fields.map(([, col]) => String(rec[col] ?? "")), row.evidence].join(" ").toLowerCase(),
+		body: SPECS[kind].fields.map(([, col]) => String(rec[col] ?? "")).join(" ").toLowerCase(),
+		evidence: row.evidence.toLowerCase(),
 	};
 }
 
@@ -295,7 +296,7 @@ export function searchLedger<T extends LedgerRow>(
 		let score = 0;
 		for (const t of tokens) {
 			if (hay.tags.includes(t)) score += 2;
-			else if (hay.body.includes(t)) score += 1;
+			else if (hay.body.includes(t) || hay.evidence.includes(t)) score += 1;
 		}
 		if (score > 0) hits.push({ row: r, score });
 	}
