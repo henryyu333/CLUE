@@ -20,7 +20,9 @@ export interface CurateRequest {
 	target: "profile" | "projects" | "view";
 	scope?: string;
 	operations?: CurateOperation[];
+	summary?: string;
 	reason?: string;
+	replaces?: number[];
 	dryRun?: boolean;
 }
 

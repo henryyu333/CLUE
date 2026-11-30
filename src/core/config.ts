@@ -52,6 +52,7 @@ export interface CluePaths {
 	decisionsPath: string;
 	notesPath: string;
 	draftsPath: string;
+	dismissedPath: string;
 	statsPath: string;
 	recallDbPath: string;
 	recallLockPath: string;
@@ -90,6 +91,7 @@ const GITIGNORE_LINES = [
 	"pitfalls.db",
 	"stats.json",
 	"drafts.jsonl",
+	"dismissed.json",
 	".clue.lock/",
 	".recall.lock/",
 ];
@@ -213,6 +215,7 @@ export function getCluePaths(home: string): CluePaths {
 		decisionsPath: join(home, "decisions.jsonl"),
 		notesPath: join(home, "notes.jsonl"),
 		draftsPath: join(home, "drafts.jsonl"),
+		dismissedPath: join(home, "dismissed.json"),
 		statsPath: join(home, "stats.json"),
 		recallDbPath: join(home, "recall.db"),
 		recallLockPath: join(home, ".recall.lock"),

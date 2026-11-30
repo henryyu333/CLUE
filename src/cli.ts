@@ -12,8 +12,10 @@ import {
 	buildProactiveFlashback,
 	buildTurnNotice,
 	buildWebExportBundle,
+	commitMemoryGit,
 	detectInvoker,
 	detectUnauthorizedChanges,
+	dismissDrafts,
 	dropDrafts,
 	ensureClueStorage,
 	evaluateMemoryHealth,
@@ -21,6 +23,7 @@ import {
 	formatAgySessionStart,
 	formatClaudeHookOutput,
 	formatDecisionGuidance,
+	formatDismissedList,
 	formatDraftList,
 	formatIntentCard,
 	formatNoteGuidance,
@@ -39,18 +42,23 @@ import {
 	markDreamDone,
 	mutateProjectIntent,
 	noteHarnessSeen,
+	readDismissed,
 	readDrafts,
 	readHotMemoryView,
 	readLedger,
 	recordHits,
+	resolveProjectIdentity,
 	resolveProjectKey,
 	restoreTruthFiles,
 	searchLedger,
+	setLedgerRowPinned,
 	skippedIntentSlots,
+	undismissItems,
 	undoLastMemoryCommit,
 	unlockFilesWritable,
 	type DecisionRow,
 	type DraftKind,
+	type LedgerKind,
 	type NoteRow,
 	type PitfallRow,
 } from "./core/index.ts";
@@ -62,8 +70,9 @@ import {
 	type RecallHarness,
 } from "./recall/index.ts";
 import { ADAPTER_TARGETS, inspectHarnessAdapters, installHarnessAdapter, type InstallTarget } from "./adapters/install.ts";
+import { runMcpStdioServer } from "./mcp/server.ts";
 
-const VERSION = "0.7.1";
+const VERSION = "0.8.0";
 
 function parseArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
 	const positionals: string[] = [];
@@ -154,7 +163,7 @@ function printHelp(): void {
 
 Read:
   clue boot [--cwd <dir>] [--format text|agy|claude|json]
-  clue status | view | log [--limit n]
+  clue status | view | list [--type all|pitfall|decision|note] [--all] [--json] | log [--limit n]
   clue search "<说法1 | 说法2>" [--type all|pitfall|decision|note] [--project <key>] [--limit n] [--all]
   clue intent [--project <key>]                 (no stdin: show card)
   clue recall "<query>" [--harness <name>] [--since 30d] [--limit n] [--all]
@@ -163,13 +172,17 @@ Read:
   clue dream [--mark-done] | clue export [--project <key>]
 
 Draft (stdin JSON; nothing is written until apply):
-  clue note | pitfall | decision | intent | curate
-  clue drafts                                   list pending drafts
+  clue note | pitfall | decision | intent | curate [--replaces <ids>]
+  clue drafts [--raw] [--json]                  list pending drafts (plain-language grouped view)
   clue apply <ids|all>                          write confirmed drafts as one commit + receipt
-  clue drop <ids|all>                           discard drafts
+  clue drop <ids|all> [--never]                 discard drafts (--never adds to "don't suggest again")
+  clue dismiss <ids|all> [--reason "..."]       discard and permanently suppress similar suggestions
+  clue dismissed [--json] | clue undismiss <ids|all>
+  clue pin|unpin <note|pitfall|decision> <id>   lock/unlock an entry against routine AI edits
   clue wrap                                     print the wrap-up checklist with current drafts
 
-Repair:
+Server & Wiring:
+  clue mcp [--home <dir>] [--cwd <dir>]         run local stdio MCP server (on-demand, no daemon)
   clue undo                                     revert the last memory commit
   clue restore | clue accept "<reason>"         discard / keep edits made outside clue
   clue lock | clue unlock
@@ -230,10 +243,12 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 		if (getFlagBool(flags, "with-boot") && !st?.ts) blocks.push(buildBootSnapshot(config, paths, cwd).block);
 	}
 
-	// AGY/Hermes may call the prompt hook repeatedly for the same user turn.
+	// AGY/Hermes invoke the prompt hook before every tool-loop LLM call within the same user turn.
+	// Never include step counters (e.g. initialNumSteps) in the fingerprint, or each tool call bypasses dedup.
 	let duplicate = false;
 	if ((harness === "agy" || harness === "hermes") && scope && promptText.trim()) {
-		const fp = createHash("sha1").update(`${String(payload.initialNumSteps ?? "")}:${promptText}`).digest("hex");
+		const turnAnchor = String(payload.turnId ?? payload.messageId ?? "");
+		const fp = createHash("sha1").update(`${turnAnchor}:${promptText.trim()}`).digest("hex");
 		duplicate = readHookState<{ fp: string }>("turn", scope)?.fp === fp;
 		if (!duplicate) writeHookState("turn", scope, { fp });
 	}
@@ -296,6 +311,17 @@ async function main(): Promise<void> {
 		await runHookCommand(positionals[1] ?? "", flags);
 		return;
 	}
+	if (cmd === "mcp") {
+		const inv = detectInvoker();
+		await runMcpStdioServer({
+			version: VERSION,
+			explicitHome: getFlagStr(flags, "home"),
+			defaultCwd: getFlagStr(flags, "cwd") ?? process.cwd(),
+			harness: inv.harness === "cli" ? "mcp" : inv.harness,
+			session: inv.session,
+		});
+		return;
+	}
 	if (cmd === "install") {
 		const all = getFlagBool(flags, "all") || positionals[1] === "all";
 		const targets: InstallTarget[] = all
@@ -320,9 +346,20 @@ async function main(): Promise<void> {
 	const config = loadClueConfig(getFlagStr(flags, "home"));
 	const paths = ensureClueStorage(config);
 	const cwd = getFlagStr(flags, "cwd") ?? process.cwd();
-	const projectKey = getFlagStr(flags, "project")?.trim().toLowerCase() || resolveProjectKey(cwd, config.workspaceRoots);
+	const identity = resolveProjectIdentity(cwd, config.workspaceRoots);
+	const projectKey = getFlagStr(flags, "project")?.trim().toLowerCase() || identity.projectKey;
 	const invoker = detectInvoker();
 	const json = getFlagBool(flags, "json");
+
+	const parseIdList = (raw?: string): number[] | undefined => {
+		if (!raw?.trim()) return undefined;
+		const ids = raw
+			.split(/[\s,，、#]+/)
+			.filter(Boolean)
+			.map(Number)
+			.filter(n => Number.isInteger(n) && n > 0);
+		return ids.length > 0 ? ids : undefined;
+	};
 
 	const submitDraft = (kind: DraftKind, request: Record<string, unknown>) => {
 		// Untyped stdin JSON: the draft planner validates every field (same check runs again at apply time).
@@ -332,6 +369,7 @@ async function main(): Promise<void> {
 			harness: invoker.harness,
 			session: invoker.session,
 			skipSlots: skippedIntentSlots(config, cwd),
+			replaces: parseIdList(getFlagStr(flags, "replaces")),
 		});
 		if (!res.ok) fail(res.message);
 		console.log(res.message);
@@ -352,7 +390,41 @@ async function main(): Promise<void> {
 
 		case "view": {
 			const view = readHotMemoryView(config, paths, projectKey);
-			console.log(json ? JSON.stringify({ projectKey, ...view }, null, 2) : view.formatted);
+			console.log(
+				json ? JSON.stringify({ schemaVersion: 1, projectKey, remoteKey: identity.remoteKey, ...view }, null, 2) : view.formatted,
+			);
+			return;
+		}
+
+		case "list": {
+			const includeInactive = getFlagBool(flags, "all");
+			const type = (getFlagStr(flags, "type") ?? "all").toLowerCase();
+			const projFilter = getFlagStr(flags, "project")?.trim().toLowerCase() ?? null;
+			const want = (k: LedgerKind) => type === "all" || type === k;
+			const pick = (k: LedgerKind) => {
+				if (!want(k)) return [];
+				const rows = includeInactive ? readLedger(paths, k) : listActive(paths, k, projFilter);
+				return projFilter && includeInactive ? rows.filter(r => r.project === projFilter || r.project === "global") : rows;
+			};
+			const decisions = pick("decision");
+			const pitfalls = pick("pitfall");
+			const notes = pick("note");
+			if (json) {
+				console.log(
+					JSON.stringify(
+						{ schemaVersion: 1, projectKey, remoteKey: identity.remoteKey, decisions, pitfalls, notes },
+						null,
+						2,
+					),
+				);
+				return;
+			}
+			const parts = [
+				...(decisions.length ? [formatDecisionGuidance(decisions as Array<DecisionRow & { hit_count: number; last_hit_at: string }>)] : []),
+				...(pitfalls.length ? [formatPitfallGuidance(pitfalls as Array<PitfallRow & { hit_count: number; last_hit_at: string }>)] : []),
+				...(notes.length ? [formatNoteGuidance(notes as Array<NoteRow & { hit_count: number; last_hit_at: string }>)] : []),
+			];
+			console.log(parts.length > 0 ? parts.join("\n\n") : "当前没有匹配的记忆条目。");
 			return;
 		}
 
@@ -362,9 +434,27 @@ async function main(): Promise<void> {
 			const tampering = detectUnauthorizedChanges(paths.home);
 			const intentCard = getProjectIntent(paths.intentsPath, projectKey);
 			const drafts = readDrafts(paths);
+			const dismissed = readDismissed(paths);
 			const commits = getRecentMemoryCommits(paths.home, 4);
 			if (json) {
-				console.log(JSON.stringify({ home: paths.home, projectKey, health, tampering, intentCard, drafts, commits }, null, 2));
+				console.log(
+					JSON.stringify(
+						{
+							schemaVersion: 1,
+							home: paths.home,
+							projectKey,
+							remoteKey: identity.remoteKey,
+							health,
+							tampering,
+							intentCard,
+							drafts,
+							dismissed,
+							commits,
+						},
+						null,
+						2,
+					),
+				);
 				return;
 			}
 			const m = health.metrics;
@@ -449,9 +539,12 @@ async function main(): Promise<void> {
 			return submitDraft(req.target, req);
 		}
 
-		case "drafts":
-			console.log(json ? JSON.stringify(readDrafts(paths), null, 2) : formatDraftList(readDrafts(paths)));
+		case "drafts": {
+			const list = readDrafts(paths);
+			const raw = getFlagBool(flags, "raw");
+			console.log(json ? JSON.stringify(list, null, 2) : formatDraftList(list, { grouped: !raw, showTechnical: raw }));
 			return;
+		}
 
 		case "apply": {
 			const selector = positionals.slice(1).join(" ");
@@ -464,10 +557,61 @@ async function main(): Promise<void> {
 
 		case "drop": {
 			const selector = positionals.slice(1).join(" ");
-			if (!selector.trim()) fail("用法：clue drop <编号...|all>");
-			const res = dropDrafts(paths, selector);
+			if (!selector.trim()) fail("用法：clue drop <编号...|all> [--never]");
+			const res = getFlagBool(flags, "never")
+				? dismissDrafts(paths, selector, getFlagStr(flags, "reason"))
+				: dropDrafts(paths, selector);
 			if (!res.ok) fail(res.message);
 			console.log(res.message);
+			return;
+		}
+
+		case "dismiss": {
+			const selector = positionals.slice(1).join(" ");
+			if (!selector.trim()) fail('用法：clue dismiss <编号...|all> [--reason "..."]');
+			const res = dismissDrafts(paths, selector, getFlagStr(flags, "reason"));
+			if (!res.ok) fail(res.message);
+			console.log(res.message);
+			return;
+		}
+
+		case "dismissed": {
+			const items = readDismissed(paths);
+			console.log(json ? JSON.stringify(items, null, 2) : formatDismissedList(items));
+			return;
+		}
+
+		case "undismiss": {
+			const selector = positionals.slice(1).join(" ");
+			if (!selector.trim()) fail("用法：clue undismiss <编号...|all>");
+			const res = undismissItems(paths, selector);
+			if (!res.ok) fail(res.message);
+			console.log(res.message);
+			return;
+		}
+
+		case "pin":
+		case "unpin": {
+			if (isWorkerRole()) fail("只读执行窗格不能修改保护状态。");
+			const tampering = detectUnauthorizedChanges(paths.home);
+			if (tampering.dirty) {
+				fail(`记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），先运行 \`clue restore\` 或 \`clue accept\`。`);
+			}
+			const kind = positionals[1]?.toLowerCase() as LedgerKind | undefined;
+			const id = Number.parseInt(positionals[2] ?? "", 10);
+			if (!kind || !LEDGER_KINDS.includes(kind) || !Number.isInteger(id)) {
+				fail(`用法：clue ${cmd} <note|pitfall|decision> <id>`);
+			}
+			const pinned = cmd === "pin";
+			const res = setLedgerRowPinned(paths, kind, id, pinned, config.readOnlyGuard);
+			if (!res.ok) fail(res.message);
+			const sha = commitMemoryGit(
+				paths.home,
+				`memory: ${pinned ? "钉死保护" : "解除保护"} ${ledgerLabel(kind)} #${id}`,
+				[res.message],
+				{ "Clue-Harness": invoker.harness, "Clue-Session": invoker.session },
+			);
+			console.log(`${res.message}${sha ? `（commit ${sha}）` : ""}`);
 			return;
 		}
 

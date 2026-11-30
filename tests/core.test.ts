@@ -14,22 +14,29 @@ import {
 	buildWebExportBundle,
 	classifyPromptIntent,
 	detectUnauthorizedChanges,
+	dismissDrafts,
 	dropDrafts,
 	ensureClueStorage,
 	evaluateMemoryHealth,
+	formatDraftList,
 	getProjectIntent,
 	getReadOnlyGuardedFiles,
 	listActive,
 	loadClueConfig,
+	parseGitRemoteUrl,
+	readDismissed,
 	readDrafts,
 	readHitStats,
 	readLedger,
 	recordHits,
 	redactSecrets,
+	resolveProjectIdentity,
 	restoreTruthFiles,
 	acceptManualEdits,
 	scanMemoryContent,
 	searchLedger,
+	setLedgerRowPinned,
+	undismissItems,
 	undoLastMemoryCommit,
 	verifyEvidenceAnchor,
 	type ClueConfig,
@@ -408,10 +415,18 @@ describe("health & dream", () => {
 		const health = evaluateMemoryHealth(config, paths, "other-repo", otherRepo);
 		expect(health.metrics.staleEvidenceCount).toBe(0);
 		const dream = buildDreamPacket(config, paths, "other-repo", otherRepo);
-		expect(dream).toContain("结论前置");
-		expect(dream).toContain("零黑话与零隐含前提");
-		expect(dream).toContain("固定三段积木");
-		expect(dream).toContain("细节后置与低摩擦结尾");
+		expect(dream).toContain("禁止加「大白话版");
+		expect(dream).toContain("# | 动作 | 内容");
+		expect(dream).toContain("技术根因与溯源默认藏在后台");
+	});
+
+	test("dream surfaces cross-project promotion candidates when 2+ projects share an experience", () => {
+		draftAndApply("note", { op: "add", project: "alpha", content: "发布前必须在干净构建目录跑一遍完整冒烟验证" }, "alpha");
+		draftAndApply("note", { op: "add", project: "beta", content: "发布前必须在干净构建目录跑一遍完整冒烟验证" }, "beta");
+		const health = evaluateMemoryHealth(config, paths, null);
+		expect(health.metrics.promotionCandidates).toHaveLength(1);
+		expect(health.metrics.promotionCandidates[0]?.projects).toEqual(["alpha", "beta"]);
+		expect(buildDreamPacket(config, paths, null)).toContain("可升级为全局的跨项目经验");
 	});
 
 	test("web export scrubs secrets and includes notes", () => {
@@ -457,6 +472,114 @@ describe("adapter install", () => {
 
 		const status = inspectHarnessAdapters(fakeHome);
 		expect(status.find(s => s.harness === "claude")?.hookWired).toBe(true);
+		expect(status.find(s => s.harness === "claude")?.mcpWired).toBe(true);
 		expect(status.find(s => s.harness === "omp")?.hookWired).toBe(true);
+
+		mkdirSync(join(fakeHome, ".gemini"), { recursive: true });
+		installHarnessAdapter({ target: "agy", homeDir: fakeHome });
+		expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "clue", "mcp_config.json"))).toBe(true);
+		expect(inspectHarnessAdapters(fakeHome).find(s => s.harness === "agy")?.mcpWired).toBe(true);
+
+		mkdirSync(join(fakeHome, ".codex"), { recursive: true });
+		installHarnessAdapter({ target: "codex", homeDir: fakeHome });
+		expect(readFileSync(join(fakeHome, ".codex", "config.toml"), "utf8")).toContain("[mcp_servers.clue]");
+		expect(inspectHarnessAdapters(fakeHome).find(s => s.harness === "codex")?.mcpWired).toBe(true);
+	});
+});
+
+describe("v0.8 features: summary, replaces, dismissed, pin locks, remote identity & flashback tightening", () => {
+	test("replaces merges earlier drafts atomically and grouped format shows plain summary", () => {
+		const d1 = draft("note", { op: "add", summary: "旧版说法：应用会被误关", content: "应用可能随会话被关" });
+		const d2 = draft("note", { op: "add", summary: "修正版：不要把日常软件挂靠到 AI 对话下", content: "不要把日常软件挂靠到 AI 对话下", replaces: [d1.id] });
+		expect(readDrafts(paths).map(d => d.id)).toEqual([d2.id]);
+		const formatted = formatDraftList(readDrafts(paths), { grouped: true });
+		expect(formatted).toContain("| # | 动作 | 内容 |");
+		expect(formatted).toContain("| 2 | 记经验 | 修正版：不要把日常软件挂靠到 AI 对话下 |");
+		expect(formatted).not.toContain("旧版说法");
+	});
+
+	test("ordinary drop does not block re-drafting, while dismiss blocks similar future drafts until undismiss", () => {
+		const d1 = draft("note", { op: "add", summary: "每次回复加表情包", content: "每次回复都加很多表情包" });
+		expect(dropDrafts(paths, String(d1.id)).ok).toBe(true);
+		// Ordinary drop allows re-drafting
+		const d2 = draft("note", { op: "add", summary: "每次回复加表情包", content: "每次回复都加很多表情包" });
+		const dis = dismissDrafts(paths, String(d2.id), "不需要");
+		expect(dis.ok).toBe(true);
+		expect(readDismissed(paths)).toHaveLength(1);
+		// Re-proposing same/similar text is blocked
+		const blocked = addDraft(config, paths, "note", { op: "add", summary: "回复加表情包", content: "每次回复都加很多表情包" }, ctx);
+		expect(blocked.ok).toBe(false);
+		expect(blocked.message).toContain("以后不再提醒");
+		// Undismiss restores ability to draft
+		expect(undismissItems(paths, "1").ok).toBe(true);
+		expect(addDraft(config, paths, "note", { op: "add", summary: "回复加表情包", content: "每次回复都加很多表情包" }, ctx).ok).toBe(true);
+	});
+
+	test("pinned ledger rows block routine update/supersede/delete unless forcePin is true", () => {
+		draftAndApply("note", { op: "add", content: "重要底线：对外发版前必须先确认", pinned: true });
+		const blocked = addDraft(config, paths, "note", { op: "delete", id: 1 }, ctx);
+		expect(blocked.ok).toBe(false);
+		expect(blocked.message).toContain("锁钉拦截");
+		// Verify is still permitted on pinned rows
+		expect(addDraft(config, paths, "note", { op: "verify", id: 1 }, ctx).ok).toBe(true);
+		// forcePin unlocks modification
+		expect(addDraft(config, paths, "note", { op: "update", id: 1, content: "重要底线：发版前必须确认", forcePin: true }, ctx).ok).toBe(true);
+		// Unpin via helper works cleanly
+		expect(setLedgerRowPinned(paths, "note", 1, false, config.readOnlyGuard).ok).toBe(true);
+		expect(readLedger<NoteRow>(paths, "note")[0]?.pinned).toBe(false);
+	});
+
+	test("git remote URL identifies separate clones under the same project key", () => {
+		expect(parseGitRemoteUrl("git@github.com:HenryYu333/CLUE.git")).toEqual({
+			remoteKey: "github.com/henryyu333/clue",
+			repoName: "clue",
+		});
+		expect(parseGitRemoteUrl("https://github.com/henryyu333/rakko-app.git")).toEqual({
+			remoteKey: "github.com/henryyu333/rakko-app",
+			repoName: "rakko-app",
+		});
+		const cloneDir = join(tempHome, "weird-folder-name");
+		mkdirSync(cloneDir, { recursive: true });
+		execFileSync("git", ["-C", cloneDir, "init", "-q", "-b", "main"]);
+		execFileSync("git", ["-C", cloneDir, "remote", "add", "origin", "https://github.com/henryyu333/rakko-app.git"]);
+		expect(resolveProjectIdentity(cloneDir)).toEqual({
+			projectKey: "rakko-app",
+			remoteKey: "github.com/henryyu333/rakko-app",
+		});
+	});
+
+	test("tightened CJK flashback ignores everyday generic Chinese prose", () => {
+		draftAndApply("decision", {
+			op: "add",
+			topic: "发版节奏",
+			decision: "小版本进行快速修复优化，全部完成后再进入下一阶段工作任务",
+			rationale: "减少审查开销",
+			tags: "小版本, 发版节奏",
+		});
+		const noisy = buildProactiveFlashback(
+			config,
+			paths,
+			"现在我打算对本地环境工作流进行一个优化更新升级，在进行下一步工作任务之前确定方案",
+			null,
+		);
+		expect(noisy.notice).toBeNull();
+	});
+
+	test("AGY PreInvocation hook deduplicates repeated tool-loop callbacks with changing initialNumSteps", () => {
+		draftAndApply("pitfall", PITFALL);
+		const cliPath = join(import.meta.path, "..", "..", "src", "cli.ts");
+		const convId = `test-dedup-${Date.now()}`;
+		const first = execFileSync("bun", [cliPath, "hook", "prompt", "--harness", "agy"], {
+			encoding: "utf8",
+			env: { ...process.env, CLUE_HOME: tempHome },
+			input: JSON.stringify({ conversationId: convId, initialNumSteps: 1, lastUserInput: "makensis 打包又崩了" }),
+		});
+		const second = execFileSync("bun", [cliPath, "hook", "prompt", "--harness", "agy"], {
+			encoding: "utf8",
+			env: { ...process.env, CLUE_HOME: tempHome },
+			input: JSON.stringify({ conversationId: convId, initialNumSteps: 5, lastUserInput: "makensis 打包又崩了" }),
+		});
+		expect(first).toContain("Pitfall #1");
+		expect(second.trim()).toBe("{}");
 	});
 });

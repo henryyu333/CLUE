@@ -20,6 +20,7 @@ export interface LedgerRowBase {
 	evidence: string;
 	status: "active" | "superseded" | "reverted";
 	superseded_by: number | null;
+	pinned: boolean;
 	verified_at: string;
 	created_at: string;
 	updated_at: string;
@@ -51,8 +52,16 @@ export type WithHits<T> = T & { hit_count: number; last_hit_at: string };
 
 export interface LedgerMutationRequest {
 	op: "add" | "update" | "supersede" | "verify" | "revert" | "delete";
-	/** One-line human summary shown in the draft box and receipt. */
+	/** Plain-language summary written for the user to review before confirming (1-2 natural sentences, no jargon). */
+	summary?: string;
+	/** Legacy alias for summary. */
 	reason?: string;
+	/** Optional existing draft IDs to replace/merge atomically when adding this draft. */
+	replaces?: number[];
+	/** Explicit override required to modify or remove a pinned row. */
+	forcePin?: boolean;
+	/** Pin/unpin a row (user-locked rows resist AI overwrite/deletion). */
+	pinned?: boolean;
 	id?: number;
 	project?: string;
 	tags?: string;
@@ -133,6 +142,7 @@ function persistedColumns(kind: LedgerKind): string[] {
 		"evidence",
 		"status",
 		"superseded_by",
+		"pinned",
 		"verified_at",
 		"created_at",
 		"updated_at",
@@ -154,6 +164,7 @@ export function normalizeLedgerRow(kind: LedgerKind, raw: Record<string, unknown
 		if (col === "id") out.id = Number(v);
 		else if (col === "superseded_by") out.superseded_by = v === null || v === undefined || v === "" ? null : Number(v);
 		else if (col === "status") out.status = v === "superseded" || v === "reverted" ? v : "active";
+		else if (col === "pinned") out.pinned = v === true;
 		else if (col === "project") out.project = String(v ?? "global").toLowerCase() || "global";
 		else out[col] = typeof v === "string" ? v : v === undefined || v === null ? "" : String(v);
 	}
@@ -214,6 +225,7 @@ export function listActive<T extends LedgerRow>(
 			const pb = b.project === proj ? 0 : 1;
 			if (pa !== pb) return pa - pb;
 		}
+		if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
 		return freshness(b).localeCompare(freshness(a));
 	});
 	return withHits(kind, rows, readHitStats(paths));
@@ -382,6 +394,12 @@ export function planLedgerMutation(
 	if (req.op === "delete" || req.op === "verify" || req.op === "revert" || req.op === "update") {
 		const target = find(req.id);
 		if (!target) return { ok: false, message: `${req.op} 需要有效的 id（未找到${label} #${req.id ?? "?"}）。` };
+		if (req.op !== "verify" && target.pinned && req.forcePin !== true) {
+			return {
+				ok: false,
+				message: `锁钉拦截：${label} #${target.id} 已被用户钉死保护，禁止常规 ${req.op} 操作。如确需改动，请向用户确认后传入 forcePin: true。`,
+			};
+		}
 		if (req.op === "delete") {
 			return {
 				ok: true,
@@ -434,6 +452,10 @@ export function planLedgerMutation(
 		setCol("tags", req.tags?.trim());
 		setCol("evidence", req.evidence?.trim());
 		if (req.project?.trim()) setCol("project", proj);
+		if (typeof req.pinned === "boolean" && target.pinned !== req.pinned) {
+			target.pinned = req.pinned;
+			fieldChanges.push(`  保护状态：「${req.pinned ? "普通" : "已钉死"}」→「${req.pinned ? "已钉死" : "普通"}」`);
+		}
 		if (fieldChanges.length === 0) return { ok: false, message: `${label} #${target.id} 没有实质变动。` };
 		target.updated_at = now;
 		const changes = [`~ 修改${label} #${target.id}（${beforeSummary}）：`, ...fieldChanges];
@@ -451,6 +473,12 @@ export function planLedgerMutation(
 		old = find(req.id);
 		if (!old) return { ok: false, message: `supersede 需要被替换的旧${label} id（未找到 #${req.id ?? "?"}）。` };
 		if (old.status !== "active") return { ok: false, message: `${label} #${old.id} 已是 ${old.status} 状态，不能再被替换。` };
+		if (old.pinned && req.forcePin !== true) {
+			return {
+				ok: false,
+				message: `锁钉拦截：${label} #${old.id} 已被用户钉死保护，禁止常规 supersede 操作。如确需替换，请向用户确认后传入 forcePin: true。`,
+			};
+		}
 	}
 	const newId = next.reduce((m, r) => Math.max(m, r.id), 0) + 1;
 	const row: Record<string, unknown> = {
@@ -460,6 +488,7 @@ export function planLedgerMutation(
 		evidence: req.evidence?.trim() ?? "",
 		status: "active",
 		superseded_by: null,
+		pinned: req.pinned === true || (old?.pinned === true && req.pinned !== false),
 		verified_at: now,
 		created_at: now,
 		updated_at: now,
@@ -476,6 +505,30 @@ export function planLedgerMutation(
 	return { ok: true, message: `${old ? "替换" : "新增"}${label} #${newId}`, rows: next, changes, id: newId };
 }
 
+export function setLedgerRowPinned(
+	paths: CluePaths,
+	kind: LedgerKind,
+	id: number,
+	pinned: boolean,
+	readOnly: boolean,
+): { ok: boolean; message: string; summary?: string } {
+	const label = SPECS[kind].label;
+	const rows = readLedger(paths, kind);
+	const target = rows.find(r => r.id === id);
+	if (!target) return { ok: false, message: `未找到${label} #${id}。` };
+	if (target.pinned === pinned) {
+		return { ok: true, message: `${label} #${id} 已经是${pinned ? "钉死保护" : "普通"}状态，无需修改。`, summary: rowSummary(kind, target) };
+	}
+	target.pinned = pinned;
+	target.updated_at = new Date().toISOString();
+	writeLedger(paths, kind, rows, readOnly);
+	return {
+		ok: true,
+		message: `${pinned ? "📌 已钉死保护" : "已解除保护"}${label} #${id}：${clip(rowSummary(kind, target))}`,
+		summary: rowSummary(kind, target),
+	};
+}
+
 // ---------------------------------------------------------------------------
 // Guidance formatting shown to models on search.
 
@@ -490,7 +543,7 @@ export function formatPitfallGuidance(rows: ReadonlyArray<WithHits<PitfallRow>>)
 	].join("\n");
 	const items = rows.map(r => {
 		const lines = [
-			`[Pitfall #${r.id} | ${r.project}${r.tags ? ` | tags=${r.tags}` : ""}${r.verified_at ? ` | 最近确认 ${r.verified_at.slice(0, 10)}` : ""}]`,
+			`[${r.pinned ? "📌 " : ""}Pitfall #${r.id} | ${r.project}${r.tags ? ` | tags=${r.tags}` : ""}${r.verified_at ? ` | 最近确认 ${r.verified_at.slice(0, 10)}` : ""}]`,
 			`  现象: ${r.symptom}`,
 			`  根因: ${r.root_cause}`,
 			`  当时解法: ${r.historical_fix}`,
@@ -511,7 +564,7 @@ export function formatDecisionGuidance(rows: ReadonlyArray<WithHits<DecisionRow>
 	].join("\n");
 	const items = rows.map(r => {
 		const lines = [
-			`[Decision #${r.id} | ${r.project}${r.topic ? ` | topic=${r.topic}` : ""}${r.verified_at ? ` | 最近确认 ${r.verified_at.slice(0, 10)}` : ""}]`,
+			`[${r.pinned ? "📌 " : ""}Decision #${r.id} | ${r.project}${r.topic ? ` | topic=${r.topic}` : ""}${r.verified_at ? ` | 最近确认 ${r.verified_at.slice(0, 10)}` : ""}]`,
 			`  决定: ${r.decision}`,
 			`  原因: ${r.rationale}`,
 		];
@@ -529,7 +582,7 @@ export function formatNoteGuidance(rows: ReadonlyArray<WithHits<NoteRow>>): stri
 		"【记忆条目】",
 		...rows.map(
 			r =>
-				`[Note #${r.id} | ${r.project}${r.tags ? ` | tags=${r.tags}` : ""}] ${r.content}${r.evidence ? `（溯源: ${r.evidence}）` : ""}`,
+				`[${r.pinned ? "📌 " : ""}Note #${r.id} | ${r.project}${r.tags ? ` | tags=${r.tags}` : ""}] ${r.content}${r.evidence ? `（溯源: ${r.evidence}）` : ""}`,
 		),
 	].join("\n");
 }

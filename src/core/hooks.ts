@@ -30,10 +30,10 @@ const WORKER_BANNER =
 	"【当前为只读执行窗格（CLUE_ROLE=worker）】以下背景与历史坑只作审美和排障参考；不起草、不写入记忆，不执行收尾流程。";
 
 const MEMORY_DUTY =
-	"平时不打扰用户。工作中遇到值得长期记住的内容（用户的偏好、习惯或个人事实，项目方向变化，踩坑根因，关键决定），随时用 clue 把它记进待确认草稿箱（`clue note|pitfall|decision|intent`，OMP 里用 memory_draft）：草稿不生效，不必先问，可在 tags 里写同义词和别名方便以后检索。收尾或用户结束对话时，把草稿用大白话按编号整理给用户确认后才写入。";
+	"平时不打扰用户。遇到值得长期记住的内容（偏好、个人事实、项目方向变化、踩坑根因、关键决定），随时用 clue 工具或命令行放进待确认草稿箱（附上 1~2 句给用户看的纯大白话 `summary`；修正已有草稿时用 `replaces` 原地合并，避免叠堆）。草稿不生效、不必先问；收尾或结束对话时用自然大白话整理给用户拍板后才写入。";
 
 const LOOKUP_HINT =
-	"查老坑/老决定/记忆：`clue search \"说法1 | 说法2\"`（用 | 分隔几种不同说法一起查）；翻过往原话：`clue recall \"<词>\"` / `clue show <id>`。";
+	"查老坑/决定/记忆：优先用 `memory_search` 工具或 `clue search \"说法1 | 说法2\"`；翻过往原话：用 `memory_recall` / `memory_show` 或 `clue recall \"<词>\"` / `clue show <id>`。";
 
 /**
  * Harnesses whose adapter is installed and that clue saw working before, but which have newer
@@ -111,7 +111,9 @@ export function buildBootSnapshot(config: ClueConfig, paths: CluePaths, cwd: str
 	const idxLines: string[] = [];
 	for (const kind of LEDGER_KINDS) {
 		for (const r of listActive(paths, kind, projectKey).slice(0, 3)) {
-			idxLines.push(`- [${INDEX_TAG[kind]} #${r.id}${r.project === "global" ? " · global" : ""}] ${shortExcerpt(rowSummary(kind, r), 76)}`);
+			idxLines.push(
+				`- [${r.pinned ? "📌 " : ""}${INDEX_TAG[kind]} #${r.id}${r.project === "global" ? " · global" : ""}] ${shortExcerpt(rowSummary(kind, r), 76)}`,
+			);
 		}
 	}
 	if (idxLines.length > 0) sections.push(`## MEMORY INDEX (详情按需 clue search)\n${idxLines.join("\n")}`);
@@ -217,12 +219,12 @@ export function buildTurnNotice(
 		}
 		lines.push(
 			`${step++}. ${PLAIN_REPORT_RULES} 用户没明确同意前，不要写入。`,
-			`${step++}. 用户确认后运行 \`clue apply <编号|all>\`（丢弃用 \`clue drop\`），把它输出的回执原样贴给用户。`,
+			`${step++}. 用户确认后运行 \`clue apply <编号|all>\`（或 MCP \`memory_apply\`），普通丢弃用 \`clue drop\`，明确「以后别再提」用 \`clue drop <编号> --never\`；把回执原样贴给用户。`,
 		);
 		if (intent.isCasualClose) {
 			lines.push("   若草稿箱为空、本次也没有值得记的：不要展开流程，只在回复末尾说一句「记忆：本次无新增」。");
 		}
-		lines.push("", `当前${formatDraftList(drafts)}`);
+		lines.push("", `当前${formatDraftList(drafts, { grouped: true })}`);
 		notices.push(lines.join("\n"));
 	} else if (intent.isExplicitMemoryEdit) {
 		notices.push(

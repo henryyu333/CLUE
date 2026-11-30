@@ -151,7 +151,7 @@ export default function clueMemory(pi: HostApi) {
 				sub === "dream"
 					? buildDreamPacket(config, paths, resolveProjectKey(ctx.cwd, config.workspaceRoots), ctx.cwd)
 					: sub === "drafts"
-						? formatDraftList(readDrafts(paths))
+						? formatDraftList(readDrafts(paths), { grouped: true })
 						: buildBootSnapshot(config, paths, ctx.cwd).block;
 			pi.sendMessage({ customType: "clue-status", content, display: true, excludeFromContext: true, attribution: "agent" });
 		},
@@ -202,14 +202,18 @@ export default function clueMemory(pi: HostApi) {
 		name: "memory_draft",
 		label: "Draft a memory change (clue)",
 		description:
-			"Park a proposed memory change in clue's draft box. Nothing is written until the user confirms and `clue apply` runs. kind: note (preference/fact), pitfall, decision, intent (project 4-slot card), profile / projects (curate, needs scope + operations).",
+			"Park a proposed memory change in clue's draft box. Nothing is written until the user confirms and `clue apply` runs. Always write a plain-language `summary` (1-2 natural sentences for the user, no jargon/paths/PIDs). Pass `replaces` with old draft IDs when refining/merging an existing draft.",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({
 			kind: z.enum(["note", "pitfall", "decision", "intent", "profile", "projects"]),
 			op: z.enum(["add", "update", "supersede", "verify", "revert", "delete", "set", "clear"]).optional(),
 			id: z.number().optional(),
-			reason: z.string().optional().describe("One-line summary shown to the user"),
+			summary: z.string().optional().describe("Compact user-facing line in '短标题：一句直白要点' style (<=35 chars, no jargon/paths/PIDs)"),
+			reason: z.string().optional().describe("Legacy alias for summary"),
+			replaces: z.array(z.number()).optional().describe("Existing draft IDs to replace/merge atomically"),
+			pinned: z.boolean().optional(),
+			forcePin: z.boolean().optional(),
 			project: z.string().optional(),
 			tags: z.string().optional().describe("Comma-separated synonyms/aliases to help future search"),
 			evidence: z.string().optional(),
@@ -242,7 +246,7 @@ export default function clueMemory(pi: HostApi) {
 				.optional(),
 		}),
 		async execute(_id: string, params: Record<string, unknown> & { kind: DraftKind }, _s: unknown, _u: unknown, ctx: HostContext) {
-			const { kind, ...rest } = params;
+			const { kind, replaces, ...rest } = params;
 			const request =
 				kind === "profile" || kind === "projects"
 					? { ...rest, target: kind }
@@ -250,6 +254,7 @@ export default function clueMemory(pi: HostApi) {
 						? { ...rest, op: rest.op ?? "set" }
 						: { ...rest, op: rest.op ?? "add" };
 			const sid = sessionId(ctx);
+			const replaceIds = Array.isArray(replaces) ? replaces.map(Number).filter(n => Number.isInteger(n) && n > 0) : undefined;
 			// The host validated params against the zod schema; the draft planner validates the fields again.
 			const typed = request as Parameters<typeof addDraft>[3];
 			const res = addDraft(config, paths, kind, typed, {
@@ -257,6 +262,7 @@ export default function clueMemory(pi: HostApi) {
 				harness: HARNESS,
 				session: sid || detectInvoker().session,
 				skipSlots: skippedIntentSlots(config, ctx.cwd),
+				replaces: replaceIds,
 			});
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},

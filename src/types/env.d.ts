@@ -54,12 +54,17 @@ declare const process: {
 	cwd(): string;
 	exit(code?: number): never;
 	stdin: AsyncIterable<Uint8Array | string> & { isTTY?: boolean };
+	stdout: { write(chunk: string | Uint8Array): boolean };
 };
 
 declare class Buffer extends Uint8Array {
+	static alloc(size: number): Buffer;
+	static byteLength(data: string | Uint8Array, encoding?: string): number;
 	static from(data: string | Uint8Array | ArrayBuffer, encoding?: string): Buffer;
 	static concat(list: readonly Uint8Array[]): Buffer;
 	static isBuffer(obj: unknown): obj is Buffer;
+	indexOf(value: string | number | Uint8Array, byteOffset?: number): number;
+	subarray(start?: number, end?: number): Buffer;
 	toString(encoding?: string): string;
 }
 

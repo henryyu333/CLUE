@@ -45,6 +45,14 @@ export interface ColdMemoryItem {
 	daysSinceHit: number | null;
 }
 
+export interface PromotionCandidate {
+	kind: LedgerKind;
+	ids: number[];
+	projects: string[];
+	summary: string;
+	similarity: number;
+}
+
 export interface MemoryHealthReport {
 	status: "healthy" | "attention";
 	reasons: string[];
@@ -67,6 +75,7 @@ export interface MemoryHealthReport {
 		duplicateCandidates: DuplicateCandidate[];
 		evidenceChecks: EvidenceCheckItem[];
 		coldItems: ColdMemoryItem[];
+		promotionCandidates: PromotionCandidate[];
 	};
 }
 
@@ -139,6 +148,46 @@ function findDuplicateCandidates(
 		}
 	}
 	return hits;
+}
+
+function findCrossProjectPromotions(
+	ledgers: ReadonlyArray<{ kind: LedgerKind; rows: ReturnType<typeof listActive> }>,
+	threshold = 0.6,
+): PromotionCandidate[] {
+	const out: PromotionCandidate[] = [];
+	for (const { kind, rows } of ledgers) {
+		const scoped = rows.filter(r => r.project && r.project !== "global");
+		const used = new Set<number>();
+		for (let i = 0; i < scoped.length; i++) {
+			const a = scoped[i]!;
+			if (used.has(a.id)) continue;
+			const sumA = rowSummary(kind, a);
+			const group = [a];
+			let bestSim = 1;
+			for (let j = i + 1; j < scoped.length; j++) {
+				const b = scoped[j]!;
+				if (used.has(b.id) || b.project === a.project) continue;
+				const sumB = rowSummary(kind, b);
+				const sim = sumA.trim().toLowerCase() === sumB.trim().toLowerCase() ? 1 : jaccardSimilarity(sumA, sumB);
+				if (sim >= threshold) {
+					group.push(b);
+					bestSim = Math.min(bestSim, sim);
+				}
+			}
+			const projects = [...new Set(group.map(g => g.project))].sort();
+			if (projects.length >= 2) {
+				for (const g of group) used.add(g.id);
+				out.push({
+					kind,
+					ids: group.map(g => g.id).sort((x, y) => x - y),
+					projects,
+					summary: sumA,
+					similarity: Number(bestSim.toFixed(2)),
+				});
+			}
+		}
+	}
+	return out;
 }
 
 function resolveRepoRoot(cwd?: string): string | null {
@@ -313,6 +362,7 @@ export function evaluateMemoryHealth(
 		...findDuplicateCandidates("PROFILE.md", view.profileRaw),
 		...findDuplicateCandidates("PROJECTS.md", view.projectsRaw),
 	];
+	const promotionCandidates = findCrossProjectPromotions(ledgers);
 
 	const reasons: string[] = [];
 	if (view.profilePct >= config.limits.dreamWarnPct) {
@@ -368,6 +418,7 @@ export function evaluateMemoryHealth(
 			duplicateCandidates,
 			evidenceChecks,
 			coldItems,
+			promotionCandidates,
 		},
 	};
 }
@@ -436,6 +487,16 @@ export function buildDreamPacket(
 			"=== 疑似重复条目候选 ===",
 			...health.metrics.duplicateCandidates.map(
 				d => `- [${d.file}] 相似度 ${d.similarity}: (${d.sectionA}) "${d.entryA}"  <->  (${d.sectionB}) "${d.entryB}"`,
+			),
+		);
+	}
+
+	if (health.metrics.promotionCandidates.length > 0) {
+		lines.push(
+			"",
+			"=== 可升级为全局的跨项目经验（在 2 个以上项目重复出现） ===",
+			...health.metrics.promotionCandidates.map(
+				p => `- [${ledgerLabel(p.kind)} #${p.ids.join(" / #")} | 项目：${p.projects.join("、")}] ${p.summary}`,
 			),
 		);
 	}

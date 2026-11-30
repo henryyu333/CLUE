@@ -1,6 +1,6 @@
 # clue
 
-**Local-first, white-box personal memory and cross-harness session recall for AI coding agents.**
+**Local-first, white-box personal memory, on-demand stdio MCP, and cross-harness session recall for AI coding agents.**
 
 English | [简体中文](./README.zh-CN.md)
 
@@ -8,21 +8,23 @@ English | [简体中文](./README.zh-CN.md)
 
 `clue` gives every AI coding harness you use — **Antigravity (AGY)**, **Claude Code**, **Codex**, **OMP**, **pi**, **OpenCode**, and **Hermes** — one Git-audited, local source of truth about you and your work.
 
-No cloud, no always-on MCP, no vector database, no background LLM bill. Runtime needs only [Bun](https://bun.sh) and `git`.
+No cloud, no always-on background daemon, no vector database, no hidden LLM bill. Runtime needs only [Bun](https://bun.sh) and `git`.
 
 ## How it works
 
 - **Rules live in `AGENTS.md`; memory lives in `clue`.** clue keeps what is worth remembering about you and your projects: preferences and habits, personal facts, project direction, verified bug root causes, key decisions, and verbatim history from every harness.
-- **Draft first, write only after you confirm.** While working, the model drops anything memorable into a pending *draft box* (no effect, no interruption). When you wrap up or end the conversation, it shows you the drafts; once you approve, `clue apply` writes them as one commit and prints a system-generated receipt (commit id + every change). One `clue undo` reverts the whole batch.
-- **Old fixes are a baseline, not a script.** Pitfalls separate the verified *root cause* from the *fix used at the time*. When a model relies on an old entry, wrap-up asks it to either `verify` it (still the best approach; stamps a confirmation date) or `supersede` it with a better one (history kept). Entries nobody has confirmed or looked up for a long time are surfaced by `clue dream` for pruning.
-- **Read on demand.** Each session starts with one frozen snapshot (profile, current project intent card, a short index, alerts). Details come from `clue search`; a local matcher adds a 1–2 line flashback only on high-confidence overlap.
+- **Draft first, plain-language review, write only after you confirm.** While working, the model parks memorable items in a *draft box* with a short plain-language `summary` for you and structured technical details underneath for AI lookup. Refining an earlier draft replaces it in place (`replaces`) instead of stacking duplicates. Once you approve, `clue apply` (or MCP `memory_apply`) writes the batch as one commit and prints a system receipt. One `clue undo` reverts the whole batch.
+- **Uniform tools across harnesses (Hooks + on-demand stdio MCP).** Hooks handle automatic session boot snapshots, low-noise proactive flashbacks, and wrap-up reminders; `clue mcp` runs an on-demand local stdio MCP server (no background daemon) exposing the exact same `memory_search`, `memory_recall`, `memory_show`, `memory_context`, `memory_draft`, `memory_drafts`, and `memory_apply` tools to every MCP-capable client.
+- **User locks & dismissal memory.** Pin entries (`clue pin` or `[pin]`) so routine AI edits and audits cannot overwrite them. Explicitly dismiss unwanted suggestions (`clue drop <id> --never` / `clue dismiss`) so models stop re-proposing them.
+- **Git-remote project identity.** Projects are identified by their `origin` git remote repository name (falling back to worktree primary root / folder name), so separate clones and worktrees share memory automatically.
+- **Old fixes are a baseline, not a script.** Pitfalls separate verified *root cause* from the *historical fix*. Entries used again are `verify`-ed or `supersede`-d; `clue dream` audits stale evidence, cold items, duplicates, and cross-project experiences ready to promote to global.
 
 | Layer | Files | Contents | Context cost |
 | :--- | :--- | :--- | :--- |
 | Always loaded | `PROFILE.md` · `PROJECTS.md` · `INTENTS.json` | Profile, project habits, 4-slot intent cards (goal / approach / non-goals / checkpoint) | Frozen at session start, ~2–3k chars |
-| On demand | `notes.jsonl` · `pitfalls.jsonl` · `decisions.jsonl` | Notes, pitfalls (root cause vs historical fix), decisions (assumptions, revisit-when) | A few index lines; details via `clue search` |
-| Verbatim | `recall.db` (rebuildable cache) | Incremental full-text index of raw transcripts from all 7 harnesses | 0 until `clue recall` / `clue show` |
-| Drafts | `drafts.jsonl` (not in git) | Changes waiting for your confirmation | Listed at wrap-up |
+| On demand | `notes.jsonl` · `pitfalls.jsonl` · `decisions.jsonl` | Notes, pitfalls (root cause vs historical fix), decisions (assumptions, revisit-when), pin locks | A few index lines; details via `memory_search` / `clue search` |
+| Verbatim | `recall.db` (rebuildable cache) | Incremental full-text index of raw transcripts from all 7 harnesses | 0 until `memory_recall` / `clue recall` |
+| Drafts & Dismissals | `drafts.jsonl` · `dismissed.json` (not in git) | Pending changes with plain-language summaries + suppressed topics | Listed at wrap-up |
 
 Every source of truth is a git-tracked text file, so `clue undo` (a `git revert`) restores exactly what tools see. Files are read-only by default; edits made outside clue are flagged at the next session start — `clue restore` discards them, `clue accept` keeps them.
 
@@ -46,23 +48,23 @@ exec "$BUN" "$HOME/workspace/clue/src/cli.ts" "$@"
 EOF
 chmod +x ~/.local/bin/clue
 
-clue install --all       # wire clue into every harness detected on this machine (configs are backed up first)
+clue install --all       # wire hooks, skills, and stdio MCP into detected harnesses (configs backed up first)
 clue index               # build the transcript index once
-clue doctor --adapters   # check the wiring
+clue doctor --adapters   # verify hooks, skills, and MCP wiring
 ```
 
-Wire a single harness with `clue install <agy|claude|codex|hermes|omp|pi|opencode>`; add `--dry-run` to preview. Hermes prints the lines to add to its `config.yaml`. Re-run `clue install --all` after upgrading clue.
+Wire a single harness with `clue install <agy|claude|codex|hermes|omp|pi|opencode>`; add `--dry-run` to preview. Any other MCP-capable client (e.g., Zeron, Cursor) can mount `clue mcp` as a local stdio MCP server.
 
 ## Commands
 
-- **Inspect**: `clue status` · `clue view` · `clue intent` · `clue drafts` · `clue log`
-- **Search**: `clue search "phrasing 1 | phrasing 2"` · `clue recall "<query>"` · `clue show <id> --around <seq>`
-- **Draft** (stdin JSON; nothing is written yet): `clue note` · `clue pitfall` · `clue decision` · `clue intent` · `clue curate`
-- **Write & revert**: `clue apply <ids|all>` · `clue drop <ids|all>` · `clue undo`
-- **Audit & repair**: `clue dream` · `clue restore` · `clue accept "<reason>"` · `clue doctor`
-- **Other**: `clue wrap` (print the wrap-up checklist) · `clue export` (secret-scrubbed context pack for web chats)
+- **Inspect**: `clue status` · `clue view` · `clue list [--json]` · `clue intent` · `clue drafts [--raw|--json]` · `clue log`
+- **Search & recall**: `clue search "phrasing 1 | phrasing 2"` · `clue recall "<query>"` · `clue show <id> --around <seq>`
+- **Draft** (stdin JSON; nothing is written yet): `clue note` · `clue pitfall` · `clue decision` · `clue intent` · `clue curate` (supports `--replaces <ids>`)
+- **Write, discard & protect**: `clue apply <ids|all>` · `clue drop <ids|all> [--never]` · `clue dismiss <ids|all>` · `clue dismissed` · `clue undismiss <ids|all>` · `clue pin|unpin <note|pitfall|decision> <id>` · `clue undo`
+- **MCP & audit**: `clue mcp` · `clue dream` · `clue restore` · `clue accept "<reason>"` · `clue doctor --adapters`
+- **Other**: `clue wrap` · `clue export` (secret-scrubbed context pack for web chats)
 
-`CLUE_ROLE=worker` makes a process read-only: it sees memory but cannot draft or write — useful for delegated execution panes.
+`CLUE_ROLE=worker` makes a process read-only (hides write tools in MCP too): it sees memory but cannot draft or write — useful for delegated execution panes.
 
 ## Optional configuration (`$CLUE_HOME/clue.config.json`)
 
@@ -83,12 +85,6 @@ Wire a single harness with `clue install <agy|claude|codex|hermes|omp|pi|opencod
   ]
 }
 ```
-
-`projectWorkflows` adds start/wrap-up hints for projects that contain a marker file; `intentSkipSlots` names intent-card slots that the project's own files own, so clue refuses to write them.
-
-## Upgrading from v0.5
-
-The first run migrates automatically: `pitfalls.db` leaves git (the jsonl files become the only source of truth), hit counts move to `stats.json`, and the migration is committed once. Then re-run `clue install --all` to drop the old `hook guard` entries.
 
 ## Development
 

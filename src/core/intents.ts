@@ -24,7 +24,9 @@ export interface IntentMutationRequest {
 	nonGoals?: string;
 	checkpoint?: string;
 	evidence?: string;
+	summary?: string;
 	reason?: string;
+	replaces?: number[];
 	dryRun?: boolean;
 }
 

@@ -11,6 +11,7 @@ export interface HarnessAdapterStatus {
 	detected: boolean;
 	hookWired: boolean;
 	skillWired: boolean;
+	mcpWired: boolean | null;
 	nativeMemoryDisabled: boolean | null;
 	detail: string;
 }
@@ -142,6 +143,50 @@ function mergeJsonHooks(
 	return changes;
 }
 
+function mergeJsonMcpServer(path: string, command: string, dryRun: boolean, includeType = false): string[] {
+	const changes: string[] = [];
+	const parsed: unknown = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+	const cfg = isRecord(parsed) ? parsed : {};
+	const servers = isRecord(cfg.mcpServers) ? cfg.mcpServers : {};
+	const existing = isRecord(servers.clue) ? servers.clue : null;
+	const desired = includeType ? { type: "stdio", command, args: ["mcp"] } : { command, args: ["mcp"] };
+	if (
+		existing &&
+		existing.command === desired.command &&
+		Array.isArray(existing.args) &&
+		existing.args.length === 1 &&
+		existing.args[0] === "mcp"
+	) {
+		return changes;
+	}
+	const bak = backupFile(path, dryRun);
+	if (bak) changes.push(`backup ${bak}`);
+	servers.clue = desired;
+	cfg.mcpServers = servers;
+	if (!dryRun) {
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+	}
+	changes.push(`wire clue MCP -> ${path}`);
+	return changes;
+}
+
+function mergeCodexTomlMcp(path: string, command: string, dryRun: boolean): string[] {
+	const changes: string[] = [];
+	const current = existsSync(path) ? readFileSync(path, "utf8") : "";
+	if (/^\[mcp_servers\.clue\]\s*$/m.test(current)) return changes;
+	const bak = backupFile(path, dryRun);
+	if (bak) changes.push(`backup ${bak}`);
+	const block = `[mcp_servers.clue]\ncommand = ${JSON.stringify(command)}\nargs = ["mcp"]\n`;
+	const sep = current && !current.endsWith("\n") ? "\n\n" : current ? "\n" : "";
+	if (!dryRun) {
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, `${current}${sep}${block}`, "utf8");
+	}
+	changes.push(`wire clue MCP -> ${path}`);
+	return changes;
+}
+
 export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 	const home = opts.homeDir ?? homedir();
 	const clueBin = opts.clueBin ?? "~/.local/bin/clue";
@@ -160,12 +205,24 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 				PreInvocation: [{ type: "command", command: `${clueBin} hook prompt --harness agy`, timeout: 5 }],
 			},
 		};
+		const mcpContent = {
+			mcpServers: {
+				clue: {
+					command: absClueBin,
+					args: ["mcp"],
+				},
+			},
+		};
 		if (!dryRun) {
 			mkdirSync(pluginDir, { recursive: true });
 			writeFileSync(join(pluginDir, "plugin.json"), `${JSON.stringify({ name: "clue" }, null, 2)}\n`, "utf8");
 			writeFileSync(join(pluginDir, "hooks.json"), `${JSON.stringify(hooksContent, null, 2)}\n`, "utf8");
+			writeFileSync(join(pluginDir, "mcp_config.json"), `${JSON.stringify(mcpContent, null, 2)}\n`, "utf8");
 		}
-		changes.push(`write ${pluginDir}/plugin.json + hooks.json`, installSkillFile(join(pluginDir, "skills", "clue", "SKILL.md"), dryRun));
+		changes.push(
+			`write ${pluginDir}/plugin.json + hooks.json + mcp_config.json`,
+			installSkillFile(join(pluginDir, "skills", "clue", "SKILL.md"), dryRun),
+		);
 		notes.push("Verify with `agy plugin list`.");
 	} else if (target === "claude") {
 		changes.push(
@@ -180,6 +237,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 					if (cfg.autoMemoryEnabled === undefined) cfg.autoMemoryEnabled = false;
 				},
 			),
+			...mergeJsonMcpServer(join(home, ".claude.json"), absClueBin, dryRun, true),
 			installSkillFile(join(home, ".claude", "skills", "clue", "SKILL.md"), dryRun),
 		);
 	} else if (target === "codex") {
@@ -189,6 +247,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 				[{ event: "UserPromptSubmit", command: `${clueBin} hook prompt --harness codex --with-boot` }],
 				dryRun,
 			),
+			...mergeCodexTomlMcp(join(home, ".codex", "config.toml"), absClueBin, dryRun),
 			installSkillFile(join(home, ".codex", "skills", "clue", "SKILL.md"), dryRun),
 		);
 	} else if (target === "hermes") {
@@ -239,6 +298,7 @@ export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatu
 		detected: boolean,
 		hookWired: boolean,
 		skillWired: boolean,
+		mcpWired: boolean | null,
 		nativeMemoryDisabled: boolean | null,
 		staleGuard: boolean,
 	): HarnessAdapterStatus => ({
@@ -246,6 +306,7 @@ export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatu
 		detected,
 		hookWired,
 		skillWired,
+		mcpWired,
 		nativeMemoryDisabled,
 		detail: !detected
 			? "not installed"
@@ -254,6 +315,7 @@ export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatu
 				: [
 						"wired",
 						skillWired ? "skill OK" : "",
+						mcpWired === true ? "mcp OK" : "",
 						nativeMemoryDisabled === false ? "warning: native memory is ON" : "",
 						staleGuard ? `obsolete guard hook present (re-run \`clue install ${harness}\`)` : "",
 					]
@@ -262,7 +324,9 @@ export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatu
 	});
 
 	const agyHooks = join(homeDir, ".gemini", "config", "plugins", "clue", "hooks.json");
+	const agyMcp = join(homeDir, ".gemini", "config", "plugins", "clue", "mcp_config.json");
 	const claudeSettings = join(homeDir, ".claude", "settings.json");
+	const claudeJson = join(homeDir, ".claude.json");
 	let claudeNativeOff: boolean | null = null;
 	try {
 		const cfg = JSON.parse(readFileSync(claudeSettings, "utf8")) as Record<string, unknown>;
@@ -271,6 +335,7 @@ export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatu
 		// missing or unreadable settings
 	}
 	const codexHooks = join(homeDir, ".codex", "hooks.json");
+	const codexToml = join(homeDir, ".codex", "config.toml");
 	const hermesCfg = join(homeDir, ".hermes", "config.yaml");
 	let hermesNativeOff: boolean | null = null;
 	if (existsSync(hermesCfg)) {
@@ -288,6 +353,7 @@ export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatu
 			existsSync(join(homeDir, ".gemini")),
 			fileContains(agyHooks, "clue hook"),
 			existsSync(join(homeDir, ".gemini", "config", "plugins", "clue", "skills", "clue", "SKILL.md")),
+			fileContains(agyMcp, '"clue"'),
 			null,
 			fileContains(agyHooks, "hook guard"),
 		),
@@ -296,6 +362,7 @@ export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatu
 			existsSync(join(homeDir, ".claude")),
 			fileContains(claudeSettings, "clue hook"),
 			existsSync(join(homeDir, ".claude", "skills", "clue", "SKILL.md")),
+			fileContains(claudeJson, '"clue"'),
 			claudeNativeOff,
 			fileContains(claudeSettings, "hook guard"),
 		),
@@ -304,6 +371,7 @@ export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatu
 			existsSync(join(homeDir, ".codex")),
 			fileContains(codexHooks, "clue hook"),
 			existsSync(join(homeDir, ".codex", "skills", "clue", "SKILL.md")),
+			fileContains(codexToml, "[mcp_servers.clue]"),
 			null,
 			fileContains(codexHooks, "hook guard"),
 		),
@@ -312,16 +380,18 @@ export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatu
 			existsSync(join(homeDir, ".hermes")),
 			fileContains(hermesCfg, "clue hook"),
 			existsSync(join(homeDir, ".hermes", "skills", "clue", "SKILL.md")),
+			null,
 			hermesNativeOff,
 			fileContains(hermesCfg, "hook guard"),
 		),
-		status("omp", existsSync(join(homeDir, ".omp")), existsSync(ompExt), existsSync(ompExt), null, false),
-		status("pi", existsSync(join(homeDir, ".pi")), existsSync(piExt), existsSync(piExt), null, false),
+		status("omp", existsSync(join(homeDir, ".omp")), existsSync(ompExt), existsSync(ompExt), null, null, false),
+		status("pi", existsSync(join(homeDir, ".pi")), existsSync(piExt), existsSync(piExt), null, null, false),
 		status(
 			"opencode",
 			existsSync(join(homeDir, ".config", "opencode")) || existsSync(join(homeDir, ".local", "share", "opencode")),
 			existsSync(ocPlugin),
 			existsSync(ocPlugin),
+			null,
 			null,
 			false,
 		),

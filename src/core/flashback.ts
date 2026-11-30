@@ -38,7 +38,25 @@ const ASCII_STOPWORDS = new Set([
 ]);
 
 const CJK_STOP_RE =
-	/(?:今天|明天|昨天|之前|以前|以后|之后|一下|帮我|看看|怎么|为什么|出现|遇到|问题|处理|修复|解决|关于|时候|还是|依然|不能|无法|一个|这个|那个|可以|没有|需要|觉得|应该|目前|现在|已经|如果|或者|就是|然后|因为|所以|但是|不过|其实|大概|一下吧|好的|谢谢|继续|没事了|先这样|收尾|收工|开工|记忆|系统|工具|模型|版本|发布|网页版|对齐|完美|放心|直接|向量|语义|检索|需要吗|可以吗|对吧|对吗|草稿|确认|写入)/g;
+	/(?:今天|明天|昨天|之前|以前|以后|之后|一下|帮我|看看|怎么|为什么|出现|遇到|问题|处理|修复|解决|关于|时候|还是|依然|不能|无法|一个|这个|那个|可以|没有|需要|觉得|应该|目前|现在|已经|如果|或者|就是|然后|因为|所以|但是|不过|其实|大概|一下吧|好的|谢谢|继续|没事了|先这样|收尾|收工|开工|记忆|系统|工具|模型|版本|发布|网页版|对齐|完美|放心|直接|向量|语义|检索|需要吗|可以吗|对吧|对吗|草稿|确认|写入|进行|工作|任务|阶段|优化|升级|改造|更新|讨论|想法|意图|开始|结束|完成|修改|调整|查看|检查|测试|验证|使用|支持|同步|统一|相对|可能|知道|理解|打算|准备|决定|比较|不同|其他|另外|还有|一步|下一步|当前|本地|环境|个人|项目|功能|代码|文件|目录|配置|规则|文档|简单|复杂|详细|清楚|明白|同意|推荐|建议|补充|告诉|聊聊|方式|内容|步骤|计划|方案|目标|效果|情况|东西|方面|地方|意思|暂时|先不|不要|不用|不错|没问题|好吧|务必|尽量|一起|一致|一直|一些|一点|一种|同时|并且|而且|以及|对于|按照|通过|基于|期间|这里|那里|这边|那边|什么|哪个|哪些|这样|那样|不是|都是|也是|只是|能够|必须|能够)/g;
+
+/** Extra 2-char CJK filler bigrams that may survive after >5-char slicing; never specific enough to match alone. */
+const CJK_STOP_TOKENS = new Set([
+	"进行", "工作", "任务", "阶段", "优化", "升级", "改造", "更新", "讨论", "想法", "意图", "开始", "结束", "完成",
+	"确认", "修改", "调整", "查看", "检查", "测试", "验证", "使用", "支持", "同步", "统一", "问题", "处理", "修复",
+	"解决", "方式", "内容", "步骤", "计划", "方案", "目标", "效果", "情况", "东西", "方面", "地方", "意思", "时候",
+	"之前", "之后", "以前", "以后", "现在", "目前", "当前", "今天", "明天", "昨天", "本地", "环境", "个人", "项目",
+	"功能", "代码", "文件", "目录", "配置", "规则", "文档", "记忆", "系统", "工具", "模型", "版本", "发布", "草稿",
+	"写入", "简单", "复杂", "详细", "清楚", "明白", "同意", "推荐", "建议", "补充", "告诉", "聊聊", "看看", "帮我",
+	"怎么", "什么", "哪个", "哪些", "这样", "那样", "所以", "因为", "但是", "如果", "然后", "同时", "并且", "或者",
+	"而且", "以及", "关于", "对于", "按照", "通过", "基于", "期间", "里面", "外面", "上面", "下面", "这边", "那边",
+	"这里", "那里", "一些", "一点", "一种", "一下", "一起", "一致", "一直", "已经", "还是", "只是", "就是", "不是",
+	"都是", "也是", "可以", "能够", "应该", "必须", "务必", "尽量", "暂时", "先不", "不要", "不用", "不能", "没有",
+	"不错", "好吧", "好的", "谢谢", "继续", "对齐", "直接", "相对", "可能", "知道", "理解", "觉得", "需要", "打算",
+	"准备", "决定", "比较", "不同", "其他", "另外", "还有", "一步", "下一", "这个", "那个", "一个", "我们", "你们",
+	"他们", "自己", "我的", "你的", "它的", "起来", "出来", "进来", "下去", "回来", "过来", "过去", "时候", "因为",
+	"认为", "那么", "比如", "例如", "主要", "具体", "整体", "基本", "大概", "其实", "本来", "原来", "最近", "以后",
+]);
 
 /** Explicit look-back phrasing only. Bare "之前/以前" usually mean "before (doing X)", not "last time". */
 const RETROSPECTIVE_RE =
@@ -90,13 +108,19 @@ export function extractFlashbackSignals(
 		if (strongSet.size >= 10) break;
 	}
 
+	const addCjk = (tok: string) => {
+		const clean = tok.trim();
+		if ([...clean].length < 2 || CJK_STOP_TOKENS.has(clean)) return;
+		cjkSet.add(clean);
+	};
+
 	const cjkSet = new Set<string>();
 	for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
 		for (const seg of m[0].replace(CJK_STOP_RE, " ").split(/\s+/).filter(Boolean)) {
 			const chars = [...seg];
-			if (chars.length >= 2 && chars.length <= 5) cjkSet.add(seg);
+			if (chars.length >= 2 && chars.length <= 5) addCjk(seg);
 			else if (chars.length > 5) {
-				for (let i = 0; i <= chars.length - 2 && cjkSet.size < 10; i += 2) cjkSet.add(chars.slice(i, i + 2).join(""));
+				for (let i = 0; i <= chars.length - 2 && cjkSet.size < 10; i += 2) addCjk(chars.slice(i, i + 2).join(""));
 			}
 			if (cjkSet.size >= 10) break;
 		}
@@ -141,9 +165,19 @@ export function buildProactiveFlashback(
 			const text = `${hay.tags} ${hay.body}`;
 			const strong = signals.strongTokens.filter(t => text.includes(t));
 			const cjk = signals.cjkTokens.filter(t => text.includes(t));
-			if (strong.length === 0 && cjk.length < 2) continue;
-			const matched = [...strong, ...cjk];
-			const score = strong.length * 3 + cjk.length * 1.5 + (projectKey && row.project === projectKey.toLowerCase() ? 1 : 0);
+			const cjkTagHits = signals.cjkTokens.filter(t => hay.tags.includes(t));
+			if (strong.length === 0) {
+				// Pure-CJK trigger must hit at least one hand-curated tag alias alongside another topic token, or >=3 distinct topic tokens.
+				if (cjk.length < 2) continue;
+				if (cjkTagHits.length === 0 && cjk.length < 3) continue;
+			}
+			const matched = [...strong, ...cjkTagHits, ...cjk.filter(t => !cjkTagHits.includes(t))];
+			const score =
+				strong.length * 3 +
+				cjkTagHits.length * 2 +
+				cjk.length * 1.5 +
+				(row.pinned ? 0.5 : 0) +
+				(projectKey && row.project === projectKey.toLowerCase() ? 1 : 0);
 			const ev = row.evidence ? `（溯源 ${truncateLine(row.evidence, 36)}）` : "";
 			candidates.push({
 				key,
