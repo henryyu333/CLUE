@@ -119,13 +119,21 @@ export function detectInvoker(): InvokerInfo {
 	const explicit = env.CLUE_HARNESS?.trim();
 	let harness = "";
 	if (explicit) harness = explicit;
+	else if (env.ANTIGRAVITY_AGENT || env.ANTIGRAVITY_CONVERSATION_ID || env.ANTIGRAVITY_APP_DATA_DIR || env.AGY_CLI_DISABLE_AUTO_UPDATE) harness = "agy";
 	else if (env.OMPCODE) harness = "omp";
 	else if (env.PI_SESSION_ID || env.PI_SESSION_FILE) harness = "pi";
 	else if (env.CLAUDECODE) harness = "claude";
 	else if (env.CODEX_THREAD_ID || env.CODEX_SANDBOX || env.CODEX_MANAGED_BY_NPM) harness = "codex";
 	else if (env.OPENCODE) harness = "opencode";
 	else if (env.HERMES_SESSION_ID || env.HERMES_HOME) harness = "hermes";
-	const session = (env.CLUE_SESSION ?? env.PI_SESSION_ID ?? env.CLAUDE_SESSION_ID ?? env.CODEX_THREAD_ID ?? "").trim();
+	const session = (
+		env.CLUE_SESSION ??
+		env.ANTIGRAVITY_CONVERSATION_ID ??
+		env.PI_SESSION_ID ??
+		env.CLAUDE_SESSION_ID ??
+		env.CODEX_THREAD_ID ??
+		""
+	).trim();
 	return { harness: harness || "cli", session };
 }
 

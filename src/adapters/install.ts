@@ -143,19 +143,23 @@ function mergeJsonHooks(
 	return changes;
 }
 
-function mergeJsonMcpServer(path: string, command: string, dryRun: boolean, includeType = false): string[] {
+function mergeJsonMcpServer(path: string, command: string, harness: string, dryRun: boolean, includeType = false): string[] {
 	const changes: string[] = [];
 	const parsed: unknown = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
 	const cfg = isRecord(parsed) ? parsed : {};
 	const servers = isRecord(cfg.mcpServers) ? cfg.mcpServers : {};
 	const existing = isRecord(servers.clue) ? servers.clue : null;
-	const desired = includeType ? { type: "stdio", command, args: ["mcp"] } : { command, args: ["mcp"] };
+	const existingEnv = existing && isRecord(existing.env) ? existing.env : null;
+	const desired = includeType
+		? { type: "stdio", command, args: ["mcp"], env: { CLUE_HARNESS: harness } }
+		: { command, args: ["mcp"], env: { CLUE_HARNESS: harness } };
 	if (
 		existing &&
 		existing.command === desired.command &&
 		Array.isArray(existing.args) &&
 		existing.args.length === 1 &&
-		existing.args[0] === "mcp"
+		existing.args[0] === "mcp" &&
+		existingEnv?.CLUE_HARNESS === harness
 	) {
 		return changes;
 	}
@@ -177,7 +181,7 @@ function mergeCodexTomlMcp(path: string, command: string, dryRun: boolean): stri
 	if (/^\[mcp_servers\.clue\]\s*$/m.test(current)) return changes;
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
-	const block = `[mcp_servers.clue]\ncommand = ${JSON.stringify(command)}\nargs = ["mcp"]\n`;
+	const block = `[mcp_servers.clue]\ncommand = ${JSON.stringify(command)}\nargs = ["mcp"]\n\n[mcp_servers.clue.env]\nCLUE_HARNESS = "codex"\n`;
 	const sep = current && !current.endsWith("\n") ? "\n\n" : current ? "\n" : "";
 	if (!dryRun) {
 		mkdirSync(dirname(path), { recursive: true });
@@ -210,6 +214,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 				clue: {
 					command: absClueBin,
 					args: ["mcp"],
+					env: { CLUE_HARNESS: "agy" },
 				},
 			},
 		};
@@ -237,7 +242,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 					if (cfg.autoMemoryEnabled === undefined) cfg.autoMemoryEnabled = false;
 				},
 			),
-			...mergeJsonMcpServer(join(home, ".claude.json"), absClueBin, dryRun, true),
+			...mergeJsonMcpServer(join(home, ".claude.json"), absClueBin, "claude", dryRun, true),
 			installSkillFile(join(home, ".claude", "skills", "clue", "SKILL.md"), dryRun),
 		);
 	} else if (target === "codex") {

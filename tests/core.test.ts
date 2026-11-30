@@ -13,12 +13,15 @@ import {
 	buildTurnNotice,
 	buildWebExportBundle,
 	classifyPromptIntent,
+	describeCommitsSince,
+	detectInvoker,
 	detectUnauthorizedChanges,
 	dismissDrafts,
 	dropDrafts,
 	ensureClueStorage,
 	evaluateMemoryHealth,
 	formatDraftList,
+	getHeadSha,
 	getProjectIntent,
 	getReadOnlyGuardedFiles,
 	listActive,
@@ -581,5 +584,49 @@ describe("v0.8 features: summary, replaces, dismissed, pin locks, remote identit
 		});
 		expect(first).toContain("Pitfall #1");
 		expect(second.trim()).toBe("{}");
+	});
+
+	test("v0.8.1 detects AGY harness & conversation ID and isolates turn receipts per session", () => {
+		const saved = {
+			CLUE_HARNESS: process.env.CLUE_HARNESS,
+			CLUE_SESSION: process.env.CLUE_SESSION,
+			ANTIGRAVITY_AGENT: process.env.ANTIGRAVITY_AGENT,
+			ANTIGRAVITY_CONVERSATION_ID: process.env.ANTIGRAVITY_CONVERSATION_ID,
+			OMPCODE: process.env.OMPCODE,
+		};
+		try {
+			delete process.env.CLUE_HARNESS;
+			delete process.env.CLUE_SESSION;
+			delete process.env.OMPCODE;
+			process.env.ANTIGRAVITY_AGENT = "1";
+			process.env.ANTIGRAVITY_CONVERSATION_ID = "conv-agy-123";
+			expect(detectInvoker()).toEqual({ harness: "agy", session: "conv-agy-123" });
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+
+		// Seed initial commit
+		draftAndApply("note", { op: "add", content: "初始基线" });
+		const startSha = getHeadSha(paths.home);
+
+		// Concurrent commit from AGY in another window
+		const dAgy = draft("note", { op: "add", content: "来自 AGY 的提交" });
+		expect(applyDrafts(config, paths, String(dAgy.id), { harness: "agy", session: "conv-agy-123" }).ok).toBe(true);
+
+		// An unrelated OMP session finishing its turn must NOT see AGY's receipt
+		expect(describeCommitsSince(paths.home, startSha, { harness: "omp", session: "omp-sess-other" })).toBe("");
+		// AGY's own session DOES see its commit
+		expect(describeCommitsSince(paths.home, startSha, { harness: "agy", session: "conv-agy-123" })).toContain("来自 AGY 的提交");
+
+		// And when OMP itself commits, only that OMP session sees it
+		const dOmp = draft("note", { op: "add", content: "来自 OMP 本会话的提交" });
+		expect(applyDrafts(config, paths, String(dOmp.id), { harness: "omp", session: "omp-sess-1" }).ok).toBe(true);
+		const ompReceipt = describeCommitsSince(paths.home, startSha, { harness: "omp", session: "omp-sess-1" });
+		expect(ompReceipt).toContain("来自 OMP 本会话的提交");
+		expect(ompReceipt).not.toContain("来自 AGY 的提交");
+		expect(describeCommitsSince(paths.home, startSha, { harness: "omp", session: "omp-sess-other" })).toBe("");
 	});
 });

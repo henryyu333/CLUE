@@ -124,10 +124,11 @@ export default function clueMemory(pi: HostApi) {
 		};
 	});
 
-	// System-generated receipt: whatever the model says, the user sees exactly what was committed this turn.
+	// System-generated receipt: only show commits made by THIS session so writes from another window/harness never bleed in.
 	pi.on("agent_end", (_e, ctx) => {
 		if (!isMain(ctx) || !turnStartSha) return;
-		const receipt = describeCommitsSince(paths.home, turnStartSha);
+		const sid = sessionId(ctx);
+		const receipt = describeCommitsSince(paths.home, turnStartSha, { harness: HARNESS, session: sid || undefined });
 		turnStartSha = "";
 		if (!receipt) return;
 		pi.sendMessage({

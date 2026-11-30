@@ -143,14 +143,51 @@ export function getHeadSha(memDir: string): string {
 	}
 }
 
+export interface CommitFilter {
+	harness?: string;
+	session?: string;
+}
+
+function trailerValues(body: string, name: string): string[] {
+	const re = new RegExp(`^${name}:\\s*(.+)$`, "gim");
+	const values: string[] = [];
+	for (const m of body.matchAll(re)) {
+		for (const item of m[1]!.split(",")) {
+			const clean = item.trim();
+			if (clean) values.push(clean);
+		}
+	}
+	return values;
+}
+
 /**
  * Full messages of memory commits made after `sinceSha` (oldest first). Harness extensions use this
  * to display a system-generated receipt at turn end, independent of what the model chose to say.
+ * When `filter` is provided, only commits belonging to that session (or harness if session is empty)
+ * are returned so concurrent writes from another window/harness never bleed into unrelated tabs.
  */
-export function describeCommitsSince(memDir: string, sinceSha: string): string {
+export function describeCommitsSince(memDir: string, sinceSha: string, filter?: CommitFilter): string {
 	if (!sinceSha) return "";
 	try {
-		return git(memDir, ["log", "--reverse", "--format=commit %h%n%B", `${sinceSha}..HEAD`]);
+		const shasRaw = git(memDir, ["log", "--reverse", "--format=%H", `${sinceSha}..HEAD`]);
+		if (!shasRaw) return "";
+		const shas = shasRaw.split("\n").map(s => s.trim()).filter(Boolean);
+		const blocks: string[] = [];
+		const wantSession = filter?.session?.trim() || "";
+		const wantHarness = filter?.harness?.trim().toLowerCase() || "";
+		for (const sha of shas) {
+			const shortSha = sha.slice(0, 7);
+			const body = git(memDir, ["log", "-1", "--format=%B", sha]).trimEnd();
+			if (wantSession) {
+				const sessions = trailerValues(body, "Clue-Session");
+				if (!sessions.includes(wantSession)) continue;
+			} else if (wantHarness) {
+				const harnesses = trailerValues(body, "Clue-Harness").map(h => h.toLowerCase());
+				if (!harnesses.includes(wantHarness)) continue;
+			}
+			blocks.push(`commit ${shortSha}\n${body}`);
+		}
+		return blocks.join("\n\n");
 	} catch {
 		return "";
 	}
