@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { DEFAULT_WORKSPACE_ROOTS, type ClueConfig, type IntentSlot, type ProjectWorkflowRule } from "./config.ts";
+import { DEFAULT_WORKSPACE_ROOTS, type BriefSlot, type ClueConfig, type ProjectWorkflowRule } from "./config.ts";
 
 export interface GitRemoteIdentity {
 	/** Normalized host/owner/repo key (e.g. "github.com/alice/clue"). */
@@ -163,7 +163,7 @@ export function matchProjectWorkflows(config: ClueConfig, cwd: string): MatchedW
 	return out;
 }
 
-/** Intent-card slots owned by a matching project workflow (e.g. a handoff file keeps the current checkpoint). */
-export function skippedIntentSlots(config: ClueConfig, cwd: string): IntentSlot[] {
-	return [...new Set(matchProjectWorkflows(config, cwd).flatMap(m => m.wf.intentSkipSlots ?? []))];
+/** Brief slots owned by a matching project workflow (e.g. a handoff file keeps the current checkpoint). */
+export function skippedBriefSlots(config: ClueConfig, cwd: string): BriefSlot[] {
+	return [...new Set(matchProjectWorkflows(config, cwd).flatMap(m => m.wf.briefSkipSlots ?? []))];
 }

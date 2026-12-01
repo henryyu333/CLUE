@@ -57,7 +57,7 @@ export const ClueMemoryPlugin = async ctx => {
     "experimental.session.compacting": async (_input, output) => {
       if (Array.isArray(output?.context)) {
         output.context.push(
-          "若本段对话里有值得长期记住、但还没放进 clue 待确认草稿箱的内容，在摘要末尾单列一节「待记忆线索」。",
+          "若本段对话里有值得长期记住、尚未写入 clue 的结论（用户偏好、关键决定、踩坑根因、项目停点变化），在摘要末尾单列一节「待记忆线索」。",
         );
       }
     },

@@ -1,134 +1,146 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureClueStorage, loadClueConfig, readLedger, type NoteRow } from "../src/core/index.ts";
-import { handleMcpMessage } from "../src/mcp/server.ts";
+import { commitMemoryGit, ensureClueStorage, loadClueConfig, readMemories } from "../src/core/index.ts";
+import { handleMcpRequest } from "../src/mcp/server.ts";
 
-let tempHome: string;
+function makeTempEnv() {
+	const dir = mkdtempSync(join(tmpdir(), "clue-mcp-"));
+	const config = loadClueConfig(dir);
+	const paths = ensureClueStorage(config);
+	commitMemoryGit(paths.home, "chore: init mcp test");
+	return {
+		dir,
+		paths,
+		ctx: { version: "0.9.0", explicitHome: dir, defaultCwd: "/tmp/workspace/demo", harness: "mcp", session: "mcp-s1" },
+		cleanup: () => rmSync(dir, { recursive: true, force: true }),
+	};
+}
 
-beforeEach(() => {
-	tempHome = mkdtempSync(join(tmpdir(), "clue-mcp-test-"));
-	ensureClueStorage(loadClueConfig(tempHome));
-	delete process.env.CLUE_ROLE;
-});
+describe("clue stdio MCP server (v0.9)", () => {
+	test("initialize, list tools, remember, get, search, plain-text receipt, and undo end-to-end", () => {
+		const { paths, ctx, cleanup } = makeTempEnv();
+		try {
+			const init = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, ctx);
+			expect((init?.result as { serverInfo: { name: string } }).serverInfo.name).toBe("clue");
 
-afterEach(() => {
-	delete process.env.CLUE_ROLE;
-	rmSync(tempHome, { recursive: true, force: true });
-});
+			const toolsRes = handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, ctx);
+			const names = ((toolsRes?.result as { tools: Array<{ name: string }> }).tools).map(t => t.name);
+			expect(names).toContain("memory_get");
+			expect(names).toContain("memory_remember");
+			expect(names).toContain("memory_update");
+			expect(names).toContain("memory_forget");
+			expect(names).toContain("memory_brief");
+			expect(names).toContain("memory_receipt");
+			expect(names).toContain("memory_undo");
+			expect(names).not.toContain("memory_draft");
 
-describe("clue stdio MCP server", () => {
-	test("initialize, list tools, draft with summary & replaces, guard apply without consent, then apply & search", () => {
-		const ctx = { version: "0.8.0", explicitHome: tempHome, defaultCwd: tempHome, harness: "test-mcp" };
-
-		const init = handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }, ctx);
-		expect((init?.result as { serverInfo: { name: string } }).serverInfo.name).toBe("clue");
-
-		const listed = handleMcpMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" }, ctx);
-		const names = ((listed?.result as { tools: Array<{ name: string }> }).tools).map(t => t.name);
-		expect(names).toContain("memory_search");
-		expect(names).toContain("memory_draft");
-		expect(names).toContain("memory_apply");
-
-		// Draft #1 then replace with #2
-		handleMcpMessage(
-			{
-				jsonrpc: "2.0",
-				id: 3,
-				method: "tools/call",
-				params: { name: "memory_draft", arguments: { kind: "note", summary: "初版草稿", content: "初版内容" } },
-			},
-			ctx,
-		);
-		const d2 = handleMcpMessage(
-			{
-				jsonrpc: "2.0",
-				id: 4,
-				method: "tools/call",
-				params: {
-					name: "memory_draft",
-					arguments: {
-						kind: "note",
-						summary: "记住用户喜欢用大白话确认草稿",
-						content: "确认草稿时用简洁大白话说明",
-						tags: "草稿, 大白话",
-						replaces: [1],
+			// Remember
+			const addRes = handleMcpRequest(
+				{
+					jsonrpc: "2.0",
+					id: 3,
+					method: "tools/call",
+					params: {
+						name: "memory_remember",
+						arguments: {
+							kind: "decision",
+							title: "统一单卡片记忆结构",
+							body: "底层统一成单表结构，外部界面只画一种卡片。",
+							tags: ["ui", "schema"],
+						},
 					},
 				},
-			},
-			ctx,
-		);
-		expect((d2?.result as { content: Array<{ text: string }> }).content[0]?.text).toContain("已替换 #1");
+				ctx,
+			);
+			const addText = (addRes?.result as { content: Array<{ text: string }> }).content[0]!.text;
+			expect(addText).toContain("已记住 #1");
+			expect(readMemories(paths)).toHaveLength(1);
 
-		// Apply without confirmedByUser must fail
-		const refused = handleMcpMessage(
-			{
-				jsonrpc: "2.0",
-				id: 5,
-				method: "tools/call",
-				params: { name: "memory_apply", arguments: { selector: "all", confirmedByUser: false } },
-			},
-			ctx,
-		);
-		expect((refused?.result as { isError?: boolean }).isError).toBe(true);
+			// Get by ID
+			const getRes = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "memory_get", arguments: { ids: [1] } } },
+				ctx,
+			);
+			expect((getRes?.result as { content: Array<{ text: string }> }).content[0]!.text).toContain("外部界面只画一种卡片");
 
-		// Apply with confirmedByUser commits to ledger
-		const applied = handleMcpMessage(
-			{
-				jsonrpc: "2.0",
-				id: 6,
-				method: "tools/call",
-				params: { name: "memory_apply", arguments: { selector: "all", confirmedByUser: true } },
-			},
-			ctx,
-		);
-		expect((applied?.result as { content: Array<{ text: string }> }).content[0]?.text).toContain("记忆回执");
-		const paths = ensureClueStorage(loadClueConfig(tempHome));
-		expect(readLedger<NoteRow>(paths, "note").map(n => n.content)).toEqual(["确认草稿时用简洁大白话说明"]);
+			// Plain-language receipt (no SVG/table clutter)
+			const recRes = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "memory_receipt", arguments: {} } },
+				ctx,
+			);
+			const recText = (recRes?.result as { content: Array<{ text: string }> }).content[0]!.text;
+			expect(recText).toContain("本次记住 1 条");
+			expect(recText).toContain("统一单卡片记忆结构");
+			expect(recText).not.toContain("<svg");
 
-		// Search returns the committed memory
-		const found = handleMcpMessage(
-			{
-				jsonrpc: "2.0",
-				id: 7,
-				method: "tools/call",
-				params: { name: "memory_search", arguments: { query: "大白话" } },
-			},
-			ctx,
-		);
-		expect((found?.result as { content: Array<{ text: string }> }).content[0]?.text).toContain("确认草稿时用简洁大白话说明");
+			// Structured JSON receipt
+			const recJsonRes = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 55, method: "tools/call", params: { name: "memory_receipt", arguments: { json: true } } },
+				ctx,
+			);
+			const parsed = JSON.parse((recJsonRes?.result as { content: Array<{ text: string }> }).content[0]!.text) as {
+				schemaVersion: number;
+				changes: unknown[];
+			};
+			expect(parsed.schemaVersion).toBe(2);
+			expect(parsed.changes).toHaveLength(1);
+
+			// Undo session
+			const undoRes = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_undo", arguments: { scope: "session" } } },
+				ctx,
+			);
+			expect((undoRes?.result as { content: Array<{ text: string }> }).content[0]!.text).toContain("已整批撤回");
+			expect(readMemories(paths)).toHaveLength(0);
+		} finally {
+			cleanup();
+		}
 	});
 
-	test("read-only worker hides write tools and rejects memory_draft", () => {
+	test("read-only worker hides write tools and rejects memory_remember", () => {
+		const { ctx, cleanup } = makeTempEnv();
+		const prev = process.env.CLUE_ROLE;
 		process.env.CLUE_ROLE = "worker";
-		const ctx = { version: "0.8.0", explicitHome: tempHome, defaultCwd: tempHome, harness: "worker" };
-		const listed = handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, ctx);
-		const names = ((listed?.result as { tools: Array<{ name: string }> }).tools).map(t => t.name);
-		expect(names).toContain("memory_search");
-		expect(names).not.toContain("memory_draft");
-		expect(names).not.toContain("memory_apply");
+		try {
+			const toolsRes = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, ctx);
+			const names = ((toolsRes?.result as { tools: Array<{ name: string }> }).tools).map(t => t.name);
+			expect(names).toEqual(["memory_get", "memory_search", "memory_context", "memory_recall", "memory_show"]);
 
-		const denied = handleMcpMessage(
-			{ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_draft", arguments: { kind: "note", content: "x" } } },
-			ctx,
-		);
-		expect((denied?.result as { isError?: boolean }).isError).toBe(true);
+			const blocked = handleMcpRequest(
+				{
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: { name: "memory_remember", arguments: { kind: "decision", title: "x", body: "y" } },
+				},
+				ctx,
+			);
+			expect((blocked?.result as { isError?: boolean }).isError).toBe(true);
+		} finally {
+			if (prev === undefined) delete process.env.CLUE_ROLE;
+			else process.env.CLUE_ROLE = prev;
+			cleanup();
+		}
 	});
 
 	test("end-to-end stdio subprocess answers newline-delimited JSON-RPC", () => {
-		const cliPath = join(import.meta.path, "..", "..", "src", "cli.ts");
-		const input = [
-			JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
-			JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
-			JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
-		].join("\n") + "\n";
-
-		const out = execFileSync("bun", [cliPath, "mcp", "--home", tempHome], { encoding: "utf8", input });
-		const lines = out.trim().split("\n").map(l => JSON.parse(l) as { id: number; result?: unknown });
-		expect(lines).toHaveLength(2);
-		expect(lines[0]?.id).toBe(1);
-		expect(lines[1]?.id).toBe(2);
+		const { dir, cleanup } = makeTempEnv();
+		try {
+			const initReq = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+			const listReq = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+			const out = execFileSync("bun", ["src/cli.ts", "mcp", "--home", dir], {
+				cwd: process.cwd(),
+				input: `${initReq}\n${listReq}\n`,
+				encoding: "utf8",
+			});
+			const lines = out.trim().split("\n").map(l => JSON.parse(l) as { id: number; result?: Record<string, unknown> });
+			expect(lines.map(l => l.id)).toEqual([1, 2]);
+			expect(Array.isArray(lines[1]?.result?.tools)).toBe(true);
+		} finally {
+			cleanup();
+		}
 	});
 });

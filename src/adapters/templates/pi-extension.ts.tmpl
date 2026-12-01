@@ -3,28 +3,26 @@ import {
 	buildBootSnapshot,
 	buildDreamPacket,
 	buildProactiveFlashback,
+	buildReceiptData,
 	buildTurnNotice,
 	describeCommitsSince,
 	detectInvoker,
 	ensureClueStorage,
-	formatDecisionGuidance,
-	formatDraftList,
-	formatNoteGuidance,
-	formatPitfallGuidance,
+	formatMemoryList,
 	getHeadSha,
+	getMemoriesByIds,
 	isWorkerRole,
 	loadClueConfig,
 	noteHarnessSeen,
-	readDrafts,
-	recordHits,
+	rememberMemory,
+	renderReceiptText,
 	resolveProjectKey,
-	searchLedger,
-	addDraft,
-	skippedIntentSlots,
-	type DecisionRow,
-	type DraftKind,
-	type NoteRow,
-	type PitfallRow,
+	searchMemories,
+	setMemoryArchived,
+	skippedBriefSlots,
+	updateMemory,
+	updateProjectBrief,
+	type MemoryKind,
 } from "__CLUE_CORE__";
 
 const HARNESS = "__HARNESS__";
@@ -45,10 +43,6 @@ interface HostApi {
 	zod?: typeof import("zod");
 }
 
-/**
- * Append the frozen snapshot to this turn's base system prompt (omp: string[], pi: string).
- * The host rebuilds the base every turn, so read it from the event; the marker check keeps one copy.
- */
 function withClueBlock(base: unknown, block: string): string | string[] | undefined {
 	if (Array.isArray(base)) {
 		return base.some(p => typeof p === "string" && p.includes("<clue-memory ")) ? undefined : [...base, block];
@@ -88,7 +82,7 @@ export default function clueMemory(pi: HostApi) {
 		compactions += 1;
 		return {
 			context: [
-				"若本段对话里有值得长期记住、但还没放进 clue 待确认草稿箱的内容（用户偏好或个人事实、项目方向变化、踩坑根因、关键决定），在摘要末尾单列一节「待记忆线索」。",
+				"若本段对话里有值得长期记住、尚未写入 clue 的结论（用户偏好、关键决定、踩坑根因、项目停点变化），在摘要末尾单列一节「待记忆线索」。",
 			],
 		};
 	});
@@ -120,7 +114,7 @@ export default function clueMemory(pi: HostApi) {
 		};
 	});
 
-	// System-generated receipt: only show commits made by THIS session so writes from another window/harness never bleed in.
+	// System-generated lightweight receipt: only commits made by THIS session.
 	pi.on("agent_end", (_e, ctx) => {
 		if (!isMain(ctx) || !turnStartSha) return;
 		const sid = sessionId(ctx);
@@ -129,7 +123,7 @@ export default function clueMemory(pi: HostApi) {
 		if (!receipt) return;
 		pi.sendMessage({
 			customType: "clue-receipt",
-			content: `🧠 clue 本轮记忆提交（说「撤回记忆」可撤回）\n${receipt}`,
+			content: `✦ clue 本轮已记下（说「撤掉 #编号」或「撤回记忆」可撤回）\n${receipt}`,
 			display: true,
 			excludeFromContext: true,
 			attribution: "agent",
@@ -137,18 +131,19 @@ export default function clueMemory(pi: HostApi) {
 	});
 
 	pi.registerCommand("clue", {
-		description: "clue: status | drafts | wrap | dream",
+		description: "clue: status | receipt | wrap | dream",
 		handler: (args, ctx) => {
 			const sub = (args ?? "").trim();
 			if (sub === "wrap") {
 				pi.sendUserMessage?.("收尾");
 				return;
 			}
+			const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots);
 			const content =
 				sub === "dream"
-					? buildDreamPacket(config, paths, resolveProjectKey(ctx.cwd, config.workspaceRoots), ctx.cwd)
-					: sub === "drafts"
-						? formatDraftList(readDrafts(paths), { grouped: true })
+					? buildDreamPacket(config, paths)
+					: sub === "receipt"
+						? renderReceiptText(buildReceiptData(paths, { project: proj, session: sessionId(ctx) || undefined }))
 						: buildBootSnapshot(config, paths, ctx.cwd).block;
 			pi.sendMessage({ customType: "clue-status", content, display: true, excludeFromContext: true, attribution: "agent" });
 		},
@@ -158,110 +153,153 @@ export default function clueMemory(pi: HostApi) {
 	if (!pi.registerTool || !z) return;
 
 	pi.registerTool({
+		name: "memory_get",
+		label: "Read memory by ID (clue)",
+		description: "Fetch full body and metadata for one or more memory IDs seen in the boot index.",
+		loadMode: "discoverable",
+		approval: "read",
+		parameters: z.object({ ids: z.array(z.number()) }),
+		async execute(_id: string, params: { ids: number[] }) {
+			const rows = getMemoriesByIds(paths, params.ids, true);
+			for (const r of rows) viewed.add(`mem:${r.id}`);
+			return { content: [{ type: "text", text: rows.length ? formatMemoryList(rows) : "未找到对应编号的记忆。" }] };
+		},
+	});
+
+	pi.registerTool({
 		name: "memory_search",
 		label: "Search memory (clue)",
-		description:
-			"Search the user's personal memory: pitfalls (verified root causes), key decisions, and notes. Separate alternative phrasings with | to search several wordings at once.",
+		description: "Search preferences, decisions, and pitfalls. Separate synonyms with |.",
 		loadMode: "discoverable",
 		approval: "read",
 		parameters: z.object({
-			query: z.string().describe('Keywords; e.g. "打包崩溃 | makensis bad_alloc". Empty lists recent rows.'),
-			type: z.enum(["all", "pitfall", "decision", "note"]).optional(),
-			project: z.string().optional(),
+			query: z.string(),
+			kind: z.enum(["all", "preference", "decision", "pitfall"]).optional(),
+			scope: z.string().optional(),
 			limit: z.number().optional(),
 		}),
-		async execute(_id: string, params: { query: string; type?: string; project?: string; limit?: number }, _s: unknown, _u: unknown, ctx: HostContext) {
-			const proj = params.project?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots);
-			const lim = Math.max(1, Math.min(10, Math.floor(params.limit ?? 4)));
-			const want = (k: string) => !params.type || params.type === "all" || params.type === k;
-			const decisions = want("decision") ? searchLedger<DecisionRow>(paths, "decision", params.query, proj, lim) : [];
-			const pitfalls = want("pitfall") ? searchLedger<PitfallRow>(paths, "pitfall", params.query, proj, lim) : [];
-			const notes = want("note") ? searchLedger<NoteRow>(paths, "note", params.query, proj, lim) : [];
-			const keys = [
-				...decisions.map(r => `decision:${r.id}`),
-				...pitfalls.map(r => `pitfall:${r.id}`),
-				...notes.map(r => `note:${r.id}`),
-			];
-			if (params.query.trim()) recordHits(paths, keys);
-			for (const k of keys) viewed.add(k);
-			const parts = [
-				...(decisions.length ? [formatDecisionGuidance(decisions)] : []),
-				...(pitfalls.length ? [formatPitfallGuidance(pitfalls)] : []),
-				...(notes.length ? [formatNoteGuidance(notes)] : []),
-			];
-			return { content: [{ type: "text", text: parts.join("\n\n") || "未检索到匹配的记忆（换几种说法用 | 分隔再查）。" }] };
+		async execute(_id: string, params: { query: string; kind?: "all" | MemoryKind; scope?: string; limit?: number }, _s: unknown, _u: unknown, ctx: HostContext) {
+			const scope = params.scope?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots);
+			const rows = searchMemories(paths, {
+				query: params.query,
+				kind: params.kind ?? "all",
+				scope,
+				limit: params.limit ?? 8,
+				recordUsage: Boolean(params.query.trim()),
+			});
+			for (const r of rows) viewed.add(`mem:${r.id}`);
+			return { content: [{ type: "text", text: rows.length ? formatMemoryList(rows) : "未检索到匹配的记忆。" }] };
 		},
 	});
 
 	if (worker) return;
 
+	const invokerOf = (ctx: HostContext) => ({ harness: HARNESS, session: sessionId(ctx) || detectInvoker().session });
+
 	pi.registerTool({
-		name: "memory_draft",
-		label: "Draft a memory change (clue)",
-		description:
-			"Park a proposed memory change in clue's draft box. Nothing is written until the user confirms and `clue apply` runs. Always write a plain-language `summary` (1-2 natural sentences for the user, no jargon/paths/PIDs). Pass `replaces` with old draft IDs when refining/merging an existing draft.",
+		name: "memory_remember",
+		label: "Save memory (clue)",
+		description: "Save a new personal memory directly and commit to Git (reversible anytime with undo).",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({
-			kind: z.enum(["note", "pitfall", "decision", "intent", "profile", "projects"]),
-			op: z.enum(["add", "update", "supersede", "verify", "revert", "delete", "set", "clear"]).optional(),
-			id: z.number().optional(),
-			summary: z.string().optional().describe("Compact user-facing line in '短标题：一句直白要点' style (<=35 chars, no jargon/paths/PIDs)"),
-			reason: z.string().optional().describe("Legacy alias for summary"),
-			replaces: z.array(z.number()).optional().describe("Existing draft IDs to replace/merge atomically"),
-			pinned: z.boolean().optional(),
-			forcePin: z.boolean().optional(),
-			project: z.string().optional(),
-			tags: z.string().optional().describe("Comma-separated synonyms/aliases to help future search"),
-			evidence: z.string().optional(),
-			content: z.string().optional(),
-			symptom: z.string().optional(),
-			rootCause: z.string().optional(),
-			historicalFix: z.string().optional(),
-			rethinkHint: z.string().optional(),
-			topic: z.string().optional(),
-			decision: z.string().optional(),
-			rationale: z.string().optional(),
-			assumptions: z.string().optional(),
-			revisitWhen: z.string().optional(),
-			goal: z.string().optional(),
-			approach: z.string().optional(),
-			nonGoals: z.string().optional(),
-			checkpoint: z.string().optional(),
+			kind: z.enum(["preference", "decision", "pitfall"]),
+			title: z.string(),
+			body: z.string(),
 			scope: z.string().optional(),
-			operations: z
-				.array(
-					z.object({
-						action: z.enum(["add", "patch", "remove"]),
-						section: z.string().optional(),
-						oldText: z.string().optional(),
-						expectedEntry: z.string().optional(),
-						forcePin: z.boolean().optional(),
-						content: z.string().optional(),
-					}),
-				)
-				.optional(),
+			tags: z.array(z.string()).optional(),
+			pinned: z.boolean().optional(),
+			source: z.string().optional(),
 		}),
-		async execute(_id: string, params: Record<string, unknown> & { kind: DraftKind }, _s: unknown, _u: unknown, ctx: HostContext) {
-			const { kind, replaces, ...rest } = params;
-			const request =
-				kind === "profile" || kind === "projects"
-					? { ...rest, target: kind }
-					: kind === "intent"
-						? { ...rest, op: rest.op ?? "set" }
-						: { ...rest, op: rest.op ?? "add" };
-			const sid = sessionId(ctx);
-			const replaceIds = Array.isArray(replaces) ? replaces.map(Number).filter(n => Number.isInteger(n) && n > 0) : undefined;
-			// The host validated params against the zod schema; the draft planner validates the fields again.
-			const typed = request as Parameters<typeof addDraft>[3];
-			const res = addDraft(config, paths, kind, typed, {
-				projectKey: resolveProjectKey(ctx.cwd, config.workspaceRoots),
-				harness: HARNESS,
-				session: sid || detectInvoker().session,
-				skipSlots: skippedIntentSlots(config, ctx.cwd),
-				replaces: replaceIds,
+		async execute(_id: string, params: { kind: MemoryKind; title: string; body: string; scope?: string; tags?: string[]; pinned?: boolean; source?: string }, _s: unknown, _u: unknown, ctx: HostContext) {
+			const res = rememberMemory(config, paths, params, {
+				defaultScope: resolveProjectKey(ctx.cwd, config.workspaceRoots),
+				invoker: invokerOf(ctx),
 			});
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
+		},
+	});
+
+	pi.registerTool({
+		name: "memory_update",
+		label: "Update memory (clue)",
+		description: "Update an existing memory by ID and commit to Git.",
+		loadMode: "discoverable",
+		approval: "allow",
+		parameters: z.object({
+			id: z.number(),
+			title: z.string().optional(),
+			body: z.string().optional(),
+			kind: z.enum(["preference", "decision", "pitfall"]).optional(),
+			scope: z.string().optional(),
+			tags: z.array(z.string()).optional(),
+			pinned: z.boolean().optional(),
+			source: z.string().optional(),
+			forcePin: z.boolean().optional(),
+		}),
+		async execute(_id: string, params: { id: number; title?: string; body?: string; kind?: MemoryKind; scope?: string; tags?: string[]; pinned?: boolean; source?: string; forcePin?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
+			const res = updateMemory(config, paths, params, { invoker: invokerOf(ctx) });
+			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
+		},
+	});
+
+	pi.registerTool({
+		name: "memory_forget",
+		label: "Archive memory (clue)",
+		description: "Archive (or restore) a memory by ID and commit to Git.",
+		loadMode: "discoverable",
+		approval: "allow",
+		parameters: z.object({
+			id: z.number(),
+			restore: z.boolean().optional(),
+			reason: z.string().optional(),
+			forcePin: z.boolean().optional(),
+		}),
+		async execute(_id: string, params: { id: number; restore?: boolean; reason?: string; forcePin?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
+			const res = setMemoryArchived(config, paths, params.id, !params.restore, {
+				invoker: invokerOf(ctx),
+				forcePin: params.forcePin,
+				reason: params.reason,
+			});
+			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
+		},
+	});
+
+	pi.registerTool({
+		name: "memory_brief",
+		label: "Update project brief (clue)",
+		description: "Update or clear the current project's 2-line brief (goal + checkpoint).",
+		loadMode: "discoverable",
+		approval: "allow",
+		parameters: z.object({
+			project: z.string().optional(),
+			goal: z.string().optional(),
+			checkpoint: z.string().optional(),
+			clear: z.boolean().optional(),
+		}),
+		async execute(_id: string, params: { project?: string; goal?: string; checkpoint?: string; clear?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
+			const res = updateProjectBrief(config, paths, params, {
+				defaultProject: resolveProjectKey(ctx.cwd, config.workspaceRoots),
+				skipSlots: skippedBriefSlots(config, ctx.cwd),
+				invoker: invokerOf(ctx),
+			});
+			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
+		},
+	});
+
+	pi.registerTool({
+		name: "memory_receipt",
+		label: "Session receipt (clue)",
+		description: "Return a concise plain-language summary of memory changes made in this session.",
+		loadMode: "discoverable",
+		approval: "read",
+		parameters: z.object({ json: z.boolean().optional() }),
+		async execute(_id: string, params: { json?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
+			const data = buildReceiptData(paths, {
+				project: resolveProjectKey(ctx.cwd, config.workspaceRoots),
+				session: sessionId(ctx) || undefined,
+			});
+			return { content: [{ type: "text", text: params.json ? JSON.stringify(data, null, 2) : renderReceiptText(data) }] };
 		},
 	});
 }

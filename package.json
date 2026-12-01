@@ -1,6 +1,6 @@
 {
   "name": "clue-memory",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "description": "Local-first, white-box personal memory & cross-harness recall for AI coding agents.",
   "type": "module",
   "license": "MIT",

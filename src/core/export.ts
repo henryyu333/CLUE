@@ -1,7 +1,6 @@
+import { formatProjectBrief, getProjectBrief } from "./brief.ts";
 import type { ClueConfig, CluePaths } from "./config.ts";
-import { formatIntentCard, getProjectIntent } from "./intents.ts";
-import { listActive, type DecisionRow, type NoteRow, type PitfallRow } from "./ledger.ts";
-import { readHotMemoryView } from "./markdown.ts";
+import { MEMORY_KIND_LABEL, listActiveMemories, partitionBootMemories } from "./memory.ts";
 import { redactSecrets } from "./security.ts";
 
 export interface WebExportBundle {
@@ -13,52 +12,39 @@ export interface WebExportBundle {
 
 /**
  * Generates a compact, secret-scrubbed plain-text context pack ready to paste into web chat tools
- * (e.g. Gemini / ChatGPT) so cloud chats understand your local setup, taste, and active project intent.
+ * (e.g. Gemini / ChatGPT) so cloud chats understand your setup, taste, and active project context.
  */
 export function buildWebExportBundle(
 	config: ClueConfig,
 	paths: CluePaths,
 	projectKey: string | null,
 ): WebExportBundle {
-	const view = readHotMemoryView(config, paths, projectKey);
-	const intentCard = getProjectIntent(paths.intentsPath, projectKey);
-	const decisions = listActive<DecisionRow>(paths, "decision", projectKey).slice(0, 8);
-	const pitfalls = listActive<PitfallRow>(paths, "pitfall", projectKey).slice(0, 6);
-	const notes = listActive<NoteRow>(paths, "note", projectKey).slice(0, 10);
+	const brief = getProjectBrief(paths.briefsPath, projectKey);
+	const { core } = partitionBootMemories(config, paths, projectKey);
+	const coreIds = new Set(core.map(m => m.id));
+	const others = listActiveMemories(paths, { scope: projectKey ?? "global" })
+		.filter(m => !coreIds.has(m.id))
+		.slice(0, 18);
 
 	const parts: string[] = [
-		`# Local Context Snapshot (project: ${projectKey ?? "general"})`,
-		"Below is a compact snapshot of my local environment, preferences, and current project context for reference:",
+		`# Local Context Snapshot (project: ${projectKey ?? "global"})`,
+		"Below is a compact snapshot of my preferences, active project brief, and key learnings:",
 	];
 
-	if (view.profileRaw.trim()) {
-		parts.push(`## Background & Taste\n${view.profileRaw.trim()}`);
+	if (brief) {
+		parts.push(`## Active Project (${brief.project})\n${formatProjectBrief(brief)}`);
 	}
-	if (intentCard) {
-		parts.push(`## Active Project Intent (${intentCard.project})\n${formatIntentCard(intentCard)}`);
-	}
-	if (view.scoped.text) {
-		parts.push(`## Project Notes\n${view.scoped.text}`);
-	}
-	if (decisions.length > 0) {
+	if (core.length > 0) {
 		parts.push(
-			"## Key Decisions\n" +
-				decisions
-					.map(
-						d =>
-							`- [${d.project}] ${d.decision} (原因: ${d.rationale}${d.revisit_when ? `；推翻条件: ${d.revisit_when}` : ""})`,
-					)
-					.join("\n"),
+			"## Core Preferences & Anchors\n" +
+				core.map(m => `- [${MEMORY_KIND_LABEL[m.kind]}] ${m.body}`).join("\n"),
 		);
 	}
-	if (pitfalls.length > 0) {
+	if (others.length > 0) {
 		parts.push(
-			"## Known Pitfalls (Root Causes)\n" +
-				pitfalls.map(p => `- [${p.project}] ${p.symptom} -> ${p.root_cause}`).join("\n"),
+			"## Decisions & Pitfalls\n" +
+				others.map(m => `- [${MEMORY_KIND_LABEL[m.kind]} · ${m.scope}] **${m.title}**：${m.body}`).join("\n"),
 		);
-	}
-	if (notes.length > 0) {
-		parts.push(`## Personal Notes\n${notes.map(n => `- [${n.project}] ${n.content}`).join("\n")}`);
 	}
 
 	const scrubbed = redactSecrets(parts.join("\n\n"));
