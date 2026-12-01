@@ -14,7 +14,6 @@ import {
 	getHeadSha,
 	isWorkerRole,
 	loadClueConfig,
-	lookedUpSince,
 	noteHarnessSeen,
 	readDrafts,
 	recordHits,
@@ -67,7 +66,6 @@ export default function clueMemory(pi: HostApi) {
 
 	let frozenBlock = "";
 	let compactions = 0;
-	let sessionStartedAt = new Date().toISOString();
 	let turnStartSha = "";
 	const viewed = new Set<string>();
 
@@ -78,7 +76,6 @@ export default function clueMemory(pi: HostApi) {
 		if (!isMain(ctx)) return;
 		frozenBlock = buildBootSnapshot(config, paths, ctx.cwd).block;
 		compactions = 0;
-		sessionStartedAt = new Date().toISOString();
 		viewed.clear();
 		noteHarnessSeen(paths, HARNESS);
 	};
@@ -108,7 +105,6 @@ export default function clueMemory(pi: HostApi) {
 		let notice = buildTurnNotice(config, paths, prompt, ctx.cwd, {
 			compactions,
 			sessionRef: sid ? `${HARNESS}:${sid}` : undefined,
-			viewedKeys: [...viewed, ...lookedUpSince(paths, sessionStartedAt)],
 		});
 		if (!notice && prompt.trim()) {
 			const fb = buildProactiveFlashback(config, paths, prompt, resolveProjectKey(ctx.cwd, config.workspaceRoots), viewed, sid || undefined);

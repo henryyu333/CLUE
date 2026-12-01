@@ -334,7 +334,7 @@ describe("intent cards", () => {
 
 describe("prompt intent detection (loose; notices are conditional)", () => {
 	test("catches every common way of asking to wrap up", () => {
-		for (const p of ["收尾", "收尾一下", "麻烦收尾", "帮我收尾一下今天的事", "收尾吧？", "做完这个就收尾", "收工了", "wrap up"]) {
+		for (const p of ["收尾", "收尾一下", "麻烦收尾", "帮我收尾一下今天的事", "收尾吧？", "做完这个就收尾", "收工了", "wrap up", "现在收尾吧", "可以收尾了，记忆全过"]) {
 			expect(classifyPromptIntent(p).isWrapUp).toBe(true);
 		}
 		expect(classifyPromptIntent("先不用收尾，继续改").isWrapUp).toBe(false);
@@ -343,12 +343,24 @@ describe("prompt intent detection (loose; notices are conditional)", () => {
 		expect(classifyPromptIntent("没事了，帮我再改个按钮").isCasualClose).toBe(false);
 	});
 
-	test("wrap notice lists drafts, asks for confirmation, and demands verify/supersede for viewed rows", () => {
+	test("talking about wrap-up in a question or as a point in time is not a wrap-up request", () => {
+		for (const p of [
+			"为什么一直弹待确认记忆呢？这不是收尾的时候才处理的吗？我觉得还没完善好",
+			"等收尾再说，先把按钮改了",
+			"这些草稿收尾时一起处理",
+			"上次收尾为什么没写进去",
+		]) {
+			expect(classifyPromptIntent(p).isWrapUp).toBe(false);
+		}
+	});
+
+	test("wrap notice lists drafts, asks for confirmation, and asks to verify only rows actually relied on", () => {
 		draftAndApply("pitfall", PITFALL);
+		recordHits(paths, ["pitfall:1"]);
 		draft("note", { op: "add", content: "用户喜欢紧凑排版" });
-		const notice = buildTurnNotice(config, paths, "好，收尾", tempHome, { viewedKeys: ["pitfall:1"], sessionRef: "omp:xyz", compactions: 2 })!;
+		const notice = buildTurnNotice(config, paths, "好，收尾", tempHome, { sessionRef: "omp:xyz", compactions: 2 })!;
 		expect(notice).toContain("用户喜欢紧凑排版");
-		expect(notice).toContain("Pitfall #1");
+		expect(notice).not.toContain("Pitfall #1");
 		expect(notice).toContain("verify");
 		expect(notice).toContain("clue show omp:xyz");
 		expect(notice).toContain("用户没明确同意前，不要写入");

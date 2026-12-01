@@ -38,7 +38,6 @@ import {
 	listActive,
 	loadClueConfig,
 	lockFilesReadOnly,
-	lookedUpSince,
 	markDreamDone,
 	mutateProjectIntent,
 	noteHarnessSeen,
@@ -72,7 +71,7 @@ import {
 import { ADAPTER_TARGETS, inspectHarnessAdapters, installHarnessAdapter, type InstallTarget } from "./adapters/install.ts";
 import { runMcpStdioServer } from "./mcp/server.ts";
 
-const VERSION = "0.8.1";
+const VERSION = "0.8.2";
 
 function parseArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
 	const positionals: string[] = [];
@@ -234,11 +233,9 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 	const scope = convId ? `${harness}:${convId}` : "";
 
 	const blocks: string[] = [];
-	let sessionStart = new Date().toISOString();
 	if (scope) {
 		const st = readHookState<{ ts: string }>("start", scope);
-		if (st?.ts) sessionStart = st.ts;
-		else writeHookState("start", scope, { ts: sessionStart });
+		if (!st?.ts) writeHookState("start", scope, { ts: new Date().toISOString() });
 		// Harnesses without a SessionStart hook (Codex, Hermes, OpenCode) get the boot block on the first turn.
 		if (getFlagBool(flags, "with-boot") && !st?.ts) blocks.push(buildBootSnapshot(config, paths, cwd).block);
 	}
@@ -255,10 +252,7 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 
 	if (!duplicate) {
 		const shown = new Set(scope ? (readHookState<{ keys: string[] }>("fb", scope)?.keys ?? []) : []);
-		const notice = buildTurnNotice(config, paths, promptText, cwd, {
-			sessionRef: scope || undefined,
-			viewedKeys: [...shown, ...lookedUpSince(paths, sessionStart)],
-		});
+		const notice = buildTurnNotice(config, paths, promptText, cwd, { sessionRef: scope || undefined });
 		if (notice) {
 			blocks.push(notice);
 		} else if (config.autoRecall && promptText.trim()) {

@@ -9,7 +9,7 @@ import { formatIntentCard, getProjectIntent } from "./intents.ts";
 import { LEDGER_KINDS, listActive, rowSummary, type LedgerKind } from "./ledger.ts";
 import { readHotMemoryView } from "./markdown.ts";
 import { matchProjectWorkflows, resolveProjectKey, skippedIntentSlots } from "./project.ts";
-import { readHarnessSeen, readHitStats } from "./stats.ts";
+import { readHarnessSeen } from "./stats.ts";
 
 export interface BootSnapshot {
 	projectKey: string | null;
@@ -30,7 +30,7 @@ const WORKER_BANNER =
 	"【当前为只读执行窗格（CLUE_ROLE=worker）】以下背景与历史坑只作审美和排障参考；不起草、不写入记忆，不执行收尾流程。";
 
 const MEMORY_DUTY =
-	"平时不打扰用户。遇到值得长期记住的内容（偏好、个人事实、项目方向变化、踩坑根因、关键决定），随时用 clue 工具或命令行放进待确认草稿箱（附上 1~2 句给用户看的纯大白话 `summary`；修正已有草稿时用 `replaces` 原地合并，避免叠堆）。草稿不生效、不必先问；收尾或结束对话时用自然大白话整理给用户拍板后才写入。";
+	"平时不打扰用户。遇到值得长期记住的内容（偏好、个人事实、项目方向变化、踩坑根因、关键决定），随时用 clue 工具或命令行放进待确认草稿箱（附上 1~2 句给用户看的纯大白话 `summary`；修正已有草稿时用 `replaces` 原地合并，避免叠堆）。草稿不生效、不必先问；中途回复不附草稿清单、不催确认，只在用户要求收尾/收工或结束对话时用自然大白话整理给用户拍板后才写入。";
 
 const LOOKUP_HINT =
 	"查老坑/决定/记忆：优先用 `memory_search` 工具或 `clue search \"说法1 | 说法2\"`；翻过往原话：用 `memory_recall` / `memory_show` 或 `clue recall \"<词>\"` / `clue show <id>`。";
@@ -133,26 +133,6 @@ export interface TurnContext {
 	compactions?: number;
 	/** Recall id of the current conversation (e.g. `omp:<uuid>`), for looking up pre-compaction text. */
 	sessionRef?: string;
-	/** Ledger keys (`pitfall:3`) shown or looked up during this conversation. */
-	viewedKeys?: readonly string[];
-}
-
-/** Keys of ledger rows explicitly looked up since `sinceIso`. */
-export function lookedUpSince(paths: CluePaths, sinceIso: string): string[] {
-	return Object.entries(readHitStats(paths))
-		.filter(([, s]) => s.lastAt >= sinceIso)
-		.map(([k]) => k);
-}
-
-function describeViewed(paths: CluePaths, keys: readonly string[]): string[] {
-	const out: string[] = [];
-	for (const key of [...new Set(keys)]) {
-		const [kind, idStr] = key.split(":") as [LedgerKind, string];
-		if (!LEDGER_KINDS.includes(kind)) continue;
-		const row = listActive(paths, kind).find(r => r.id === Number(idStr));
-		if (row) out.push(`${INDEX_TAG[kind]} #${row.id}：${shortExcerpt(rowSummary(kind, row), 60)}`);
-	}
-	return out;
 }
 
 export function buildTurnNotice(
@@ -190,7 +170,6 @@ export function buildTurnNotice(
 	} else if (intent.isWrapUp || intent.isCasualClose) {
 		const drafts = readDrafts(paths);
 		const skip = skippedIntentSlots(config, cwd);
-		const viewed = describeViewed(paths, ctx.viewedKeys ?? []);
 		const lines = [
 			intent.isWrapUp
 				? "【clue 收尾】（仅当用户这句话是在要求收尾/收工时执行；只是在讨论“收尾”这个话题就忽略）"
@@ -211,12 +190,9 @@ export function buildTurnNotice(
 		if (skip.length > 0) {
 			lines.push(`   本项目意图卡的 ${skip.join(", ")} 由项目自己的交班文件维护，不要为它起草。`);
 		}
-		if (viewed.length > 0) {
-			lines.push(
-				`${step++}. 本次用到了这些旧条目，逐条判断后各起草一份：仍是最优做法 → verify；找到更好的做法 → supersede（写新解法）。`,
-				...viewed.map(v => `   - ${v}`),
-			);
-		}
+		lines.push(
+			`${step++}. 本次真正照着做了或推翻了的旧条目（通常 0～3 条），各起草一份：仍是最优做法 → verify；找到更好的做法 → supersede（写新解法）。只是在检索结果或闪回里出现过、没用上的，不用管。`,
+		);
 		lines.push(
 			`${step++}. ${PLAIN_REPORT_RULES} 用户没明确同意前，不要写入。`,
 			`${step++}. 用户确认后运行 \`clue apply <编号|all>\`（或 MCP \`memory_apply\`），普通丢弃用 \`clue drop\`，明确「以后别再提」用 \`clue drop <编号> --never\`；把回执原样贴给用户。`,
