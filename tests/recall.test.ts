@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	getRecallSources,
 	getRecentProjectSessionAnchors,
 	indexRecallSessions,
 	recallSessions,
@@ -180,5 +181,39 @@ describe("cross-harness recall & redaction", () => {
 		const run2 = indexRecallSessions(recallDb, { homeDir: fakeHome, harness: "opencode" });
 		expect(run2.indexedSessions).toBe(1);
 		expect(run2.skippedUnchanged).toBe(2);
+	});
+
+	test("marks temp-directory sessions as noise and excludes noise from latestActiveUpdated", () => {
+		const realDir = join(fakeHome, ".claude", "projects", "-Users-alice-workspace-demo");
+		const tmpDir = join(fakeHome, ".claude", "projects", "-private-var-folders-k3-xyz-T--tmp1234");
+		mkdirSync(realDir, { recursive: true });
+		mkdirSync(tmpDir, { recursive: true });
+
+		writeFileSync(
+			join(realDir, "real-chat.jsonl"),
+			JSON.stringify({
+				type: "user",
+				cwd: "/Users/alice/workspace/demo",
+				timestamp: "2026-11-30T10:00:00.000Z",
+				message: { role: "user", content: "real interactive session" },
+			}),
+		);
+		writeFileSync(
+			join(tmpDir, "title-helper.jsonl"),
+			JSON.stringify({
+				type: "user",
+				cwd: "/private/var/folders/k3/xyz/T/.tmp1234",
+				timestamp: "2026-12-03T10:00:00.000Z",
+				message: { role: "user", content: "You generate title_noise_sentinel." },
+			}),
+		);
+
+		indexRecallSessions(recallDb, { homeDir: fakeHome, harness: "claude", rebuild: true });
+		const sources = getRecallSources(recallDb);
+		const claude = sources.find(s => s.harness === "claude");
+		expect(claude?.latestUpdated).toBe("2026-12-03T10:00:00.000Z");
+		expect(claude?.latestActiveUpdated).toBe("2026-11-30T10:00:00.000Z");
+		expect(recallSessions(recallDb, { query: "title_noise_sentinel" })).toHaveLength(0);
+		expect(recallSessions(recallDb, { query: "title_noise_sentinel", includeNoise: true })).toHaveLength(1);
 	});
 });

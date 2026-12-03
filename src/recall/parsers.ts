@@ -81,6 +81,16 @@ function buildWorktreeSuffixRegex(suffixes: readonly string[]): RegExp {
 	return new RegExp(`^([a-z0-9_]+)-(?:${escaped})[0-9]*$`);
 }
 
+export function isTempDirectory(dir: string): boolean {
+	const normalized = dir.trim().replace(/\\/g, "/");
+	if (!normalized) return false;
+	return /^\/(?:private\/)?(?:tmp|var\/folders)(?:\/|$)/i.test(normalized) || /\/appdata\/local\/temp(?:\/|$)/i.test(normalized);
+}
+
+function isTempEncodedDirName(name: string): boolean {
+	return /^-(?:private-)?(?:tmp|var-folders)(?:-|$)/i.test(name.trim());
+}
+
 export function deriveProjectFromPath(
 	cwdOrDir: string,
 	worktreeSuffixes: readonly string[] = DEFAULT_WORKTREE_SUFFIXES,
@@ -387,6 +397,10 @@ export function parseFileSession(
 
 	if (messages.length === 0) return null;
 
+	if (!isNoise && (isTempDirectory(cwd) || (file.harness === "claude" && isTempEncodedDirName(basename(dirname(file.path)))))) {
+		isNoise = true;
+	}
+
 	const fallbackIso = new Date(file.mtimeMs).toISOString();
 	return {
 		sourceKey: file.sourceKey,
@@ -520,7 +534,7 @@ export function loadOpenCodeSessions(
 				sourcePath: dbPath,
 				startedAt: s.time_created ? new Date(s.time_created).toISOString() : new Date(st.mtimeMs).toISOString(),
 				updatedAt: s.time_updated ? new Date(s.time_updated).toISOString() : new Date(st.mtimeMs).toISOString(),
-				isNoise: Boolean(s.parent_id),
+				isNoise: Boolean(s.parent_id) || isTempDirectory(s.directory || ""),
 				mtimeMs: Math.floor(st.mtimeMs),
 				sizeBytes: st.size,
 				messages,
@@ -618,7 +632,7 @@ export function loadHermesSessions(
 				sourcePath: dbPath,
 				startedAt: startedIso,
 				updatedAt: updatedIso,
-				isNoise: noiseSources.has(String(s.source || "").toLowerCase()) || Boolean(s.parent_session_id),
+				isNoise: noiseSources.has(String(s.source || "").toLowerCase()) || Boolean(s.parent_session_id) || isTempDirectory(s.cwd || ""),
 				mtimeMs: Math.floor(st.mtimeMs),
 				sizeBytes: st.size,
 				messages,

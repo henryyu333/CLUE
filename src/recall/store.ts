@@ -354,16 +354,25 @@ export function getRecallSources(dbPath: string): Array<{
 	sessions: number;
 	messages: number;
 	latestUpdated: string;
+	latestActiveUpdated: string | null;
 }> {
 	if (!existsSync(dbPath)) return [];
 	const db = openRecallDb(dbPath);
 	try {
 		return db
 			.query(
-				`SELECT harness, COUNT(*) as sessions, COALESCE(SUM(msg_count), 0) as messages, MAX(updated_at) as latestUpdated
+				`SELECT harness, COUNT(*) as sessions, COALESCE(SUM(msg_count), 0) as messages,
+				        MAX(updated_at) as latestUpdated,
+				        MAX(CASE WHEN is_noise = 0 THEN updated_at END) as latestActiveUpdated
 				 FROM sessions GROUP BY harness ORDER BY sessions DESC`,
 			)
-			.all() as Array<{ harness: string; sessions: number; messages: number; latestUpdated: string }>;
+			.all() as Array<{
+			harness: string;
+			sessions: number;
+			messages: number;
+			latestUpdated: string;
+			latestActiveUpdated: string | null;
+		}>;
 	} finally {
 		db.close();
 	}

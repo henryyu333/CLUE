@@ -62,7 +62,7 @@ import {
 import { ADAPTER_TARGETS, inspectHarnessAdapters, installHarnessAdapter, type InstallTarget } from "./adapters/install.ts";
 import { runMcpStdioServer } from "./mcp/server.ts";
 
-const VERSION = "0.9.0";
+const VERSION = "0.9.1";
 
 function parseArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
 	const positionals: string[] = [];
