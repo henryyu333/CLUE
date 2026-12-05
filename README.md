@@ -8,6 +8,8 @@ English | [简体中文](./README.zh-CN.md)
 
 `clue` gives every AI coding agent on your machine — **Antigravity (AGY)**, **Claude Code**, **Codex**, **OMP**, **pi**, **OpenCode**, and **Hermes** — one Git-backed local personal memory and verbatim session archive.
 
+AGY recall covers terminal, ACP/Zeron, and legacy storage modes. It prefers complete transcripts and deduplicates conversations copied across modes.
+
 Zero cloud, zero background daemon, zero vector DB, zero extra model calls. Only [Bun](https://bun.sh) and `git`.
 
 ## Architecture (v0.9 Unified Model)

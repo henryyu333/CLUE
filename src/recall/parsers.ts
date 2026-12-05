@@ -211,18 +211,27 @@ export function discoverFileSources(homeDir = homedir(), filterHarness?: RecallH
 	};
 
 	if (!filterHarness || filterHarness === "agy") {
-		const brainDir = join(homeDir, ".gemini", "antigravity", "brain");
-		if (existsSync(brainDir)) {
+		// AGY isolates storage by client mode. Prefer the full transcript and the current
+		// CLI/ACP copies when the same conversation UUID exists in more than one mode.
+		const sessions = new Map<string, { path: string; priority: number }>();
+		for (const [priority, mode] of ["antigravity-cli", "antigravity-acp", "antigravity"].entries()) {
+			const brainDir = join(homeDir, ".gemini", mode, "brain");
+			if (!existsSync(brainDir)) continue;
 			try {
 				for (const ent of readdirSync(brainDir, { withFileTypes: true })) {
 					if (!ent.isDirectory()) continue;
-					const tr = join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
-					if (existsSync(tr)) pushFile("agy", tr);
+					const logsDir = join(brainDir, ent.name, ".system_generated", "logs");
+					const full = join(logsDir, "transcript_full.jsonl");
+					const path = existsSync(full) ? full : join(logsDir, "transcript.jsonl");
+					if (!existsSync(path)) continue;
+					const current = sessions.get(ent.name);
+					if (!current || priority < current.priority) sessions.set(ent.name, { path, priority });
 				}
 			} catch {
-				// ignore
+				// ignore unreadable mode directories
 			}
 		}
+		for (const { path } of sessions.values()) pushFile("agy", path);
 	}
 
 	if (!filterHarness || filterHarness === "claude") {

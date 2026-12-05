@@ -8,6 +8,8 @@
 
 `clue`（线索）让你电脑上的所有 AI 编程工具——**Antigravity (AGY)**、**Claude Code**、**Codex**、**OMP**、**pi**、**OpenCode**、**Hermes**——共享同一份 Git 留痕的本地个人记忆。
 
+AGY 召回覆盖终端、ACP/Zeron 和旧版三种存储模式，优先读取完整 transcript，并去除跨模式复制的重复会话。
+
 零云端、零后台常驻守护进程、零向量库、零偷跑模型费用；除 [Bun](https://bun.sh) 与 `git` 外没有任何运行依赖。
 
 ## 设计原则（v0.9 统一极简模型）

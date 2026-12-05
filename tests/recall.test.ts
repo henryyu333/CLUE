@@ -138,6 +138,51 @@ describe("cross-harness recall & redaction", () => {
 		expect(anchors[0]!.firstUserMsg).toContain("focus trap");
 	});
 
+	test("discovers CLI and ACP AGY transcripts, prefers full copies, and deduplicates UUIDs", () => {
+		const writeAgy = (mode: string, id: string, file: string, content: string) => {
+			const dir = join(fakeHome, ".gemini", mode, "brain", id, ".system_generated", "logs");
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(join(dir, file), content);
+		};
+		const user = (text: string) => JSON.stringify({ source: "USER_EXPLICIT", type: "USER_INPUT", created_at: "2026-12-05T00:00:00Z", content: text });
+		const assistant = (text: string) => JSON.stringify({ source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-05T00:00:01Z", content: text });
+		writeAgy("antigravity-cli", "cli-only", "transcript.jsonl", user("terminalmigrationunique"));
+		writeAgy("antigravity-acp", "acp-only", "transcript.jsonl", user("zeronmigrationunique"));
+		writeAgy("antigravity-acp", "acp-full", "transcript.jsonl", user("short transcript"));
+		writeAgy("antigravity-acp", "acp-full", "transcript_full.jsonl", [user("full transcript request"), assistant("完整回复 ".repeat(100))].join("\n"));
+		writeAgy("antigravity", "shared-id", "transcript.jsonl", user("legacyduplicatesample"));
+		writeAgy("antigravity-acp", "shared-id", "transcript.jsonl", user("acpduplicatewinner"));
+		writeAgy("antigravity", "thinking-only", "transcript.jsonl", JSON.stringify({ source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-05T00:00:00Z", thinking: "内部推理不应索引" }));
+
+		const first = indexRecallSessions(recallDb, { homeDir: fakeHome, harness: "agy", rebuild: true });
+		expect(first.indexedSessions).toBe(4);
+		expect(recallSessions(recallDb, { query: "terminalmigrationunique", includeNoise: true })).toHaveLength(1);
+		expect(recallSessions(recallDb, { query: "zeronmigrationunique", includeNoise: true })).toHaveLength(1);
+		const fullHits = recallSessions(recallDb, { query: "完整回复", includeNoise: true });
+		expect(fullHits).toHaveLength(1);
+		expect(fullHits[0]!.sessionId).toBe("agy:acp-full");
+		expect(showSessionWindow(recallDb, { idPrefix: "agy:acp-full", around: 1, window: 2 }).message).toContain("完整回复");
+		expect(recallSessions(recallDb, { query: "acpduplicatewinner", includeNoise: true })).toHaveLength(1);
+		expect(recallSessions(recallDb, { query: "legacyduplicatesample", includeNoise: true })).toHaveLength(0);
+		expect(recallSessions(recallDb, { query: "内部推理", includeNoise: true })).toHaveLength(0);
+		const db = new Database(recallDb, { readonly: true });
+		const second = indexRecallSessions(recallDb, { homeDir: fakeHome, harness: "agy" });
+		expect(second.indexedSessions).toBe(0);
+		expect(second.skippedUnchanged).toBe(5);
+		const source = db.query("SELECT source_path FROM sessions WHERE id = 'agy:acp-full'").get() as { source_path: string };
+		expect(source.source_path.endsWith("transcript_full.jsonl")).toBe(true);
+
+		// A later mode copy must replace both the messages and source metadata.
+		writeAgy("antigravity-cli", "shared-id", "transcript.jsonl", user("clireplacementwinner"));
+		const third = indexRecallSessions(recallDb, { homeDir: fakeHome, harness: "agy" });
+		expect(third.indexedSessions).toBe(1);
+		expect(recallSessions(recallDb, { query: "acpduplicatewinner", includeNoise: true })).toHaveLength(0);
+		expect(recallSessions(recallDb, { query: "clireplacementwinner", includeNoise: true })).toHaveLength(1);
+		const replaced = db.query("SELECT source_path FROM sessions WHERE id = 'agy:shared-id'").get() as { source_path: string };
+		expect(replaced.source_path).toContain("antigravity-cli");
+		db.close();
+	});
+
 	test("filters noise sessions unless includeNoise is true and incrementally syncs OpenCode SQLite", () => {
 		const ocDir = join(fakeHome, ".local", "share", "opencode");
 		mkdirSync(ocDir, { recursive: true });

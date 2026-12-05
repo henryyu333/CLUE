@@ -192,7 +192,8 @@ export function indexRecallSessions(
 				   project=excluded.project, cwd=excluded.cwd, title=excluded.title,
 				   first_user_msg=excluded.first_user_msg, last_user_msg=excluded.last_user_msg,
 				   started_at=excluded.started_at, updated_at=excluded.updated_at,
-				   is_noise=excluded.is_noise, msg_count=excluded.msg_count`,
+				   is_noise=excluded.is_noise, msg_count=excluded.msg_count,
+				   source_key=excluded.source_key, source_path=excluded.source_path`,
 			);
 			const insertMsg = db.query("INSERT INTO messages (session_id, seq, role, ts, content) VALUES (?, ?, ?, ?, ?)");
 
