@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { commitMemoryGit, ensureClueStorage, loadClueConfig, readMemories } from "../src/core/index.ts";
+import { commitMemoryGit, ensureClueStorage, loadClueConfig, readMemories, rememberMemory } from "../src/core/index.ts";
 import { handleMcpRequest } from "../src/mcp/server.ts";
 
 function makeTempEnv() {
@@ -139,6 +139,55 @@ describe("clue stdio MCP server (v0.9)", () => {
 			const lines = out.trim().split("\n").map(l => JSON.parse(l) as { id: number; result?: Record<string, unknown> });
 			expect(lines.map(l => l.id)).toEqual([1, 2]);
 			expect(Array.isArray(lines[1]?.result?.tools)).toBe(true);
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("hardened MCP blocks AI edits to pinned entries even with forcePin and hides forcePin from schema", () => {
+		const { dir, paths, ctx, cleanup } = makeTempEnv();
+		try {
+			const config = loadClueConfig(dir);
+			const pinnedRes = rememberMemory(
+				config,
+				paths,
+				{ kind: "preference", title: "不可改红线", body: "永远不要由 AI 篡改这条铁律。", pinned: true },
+				{ invoker: { harness: "cli", session: "human" } },
+			);
+			expect(pinnedRes.ok).toBe(true);
+
+			const listRes = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, ctx);
+			const tools = (listRes?.result as { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown> } }> }).tools;
+			const updTool = tools.find(t => t.name === "memory_update");
+			const fgtTool = tools.find(t => t.name === "memory_forget");
+			expect(updTool?.inputSchema.properties?.forcePin).toBeUndefined();
+			expect(fgtTool?.inputSchema.properties?.forcePin).toBeUndefined();
+			expect(tools.some(t => t.name === "memory_pin")).toBe(false);
+
+			// Adversarial attempt to pass forcePin: true via MCP must be rejected
+			const evilUpd = handleMcpRequest(
+				{
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: { name: "memory_update", arguments: { id: 1, body: "被篡改了", forcePin: true } },
+				},
+				ctx,
+			);
+			expect((evilUpd?.result as { isError?: boolean }).isError).toBe(true);
+			expect(readMemories(paths)[0]?.body).toBe("永远不要由 AI 篡改这条铁律。");
+
+			const evilForget = handleMcpRequest(
+				{
+					jsonrpc: "2.0",
+					id: 3,
+					method: "tools/call",
+					params: { name: "memory_forget", arguments: { id: 1, forcePin: true } },
+				},
+				ctx,
+			);
+			expect((evilForget?.result as { isError?: boolean }).isError).toBe(true);
+			expect(readMemories(paths)[0]?.status).toBe("active");
 		} finally {
 			cleanup();
 		}

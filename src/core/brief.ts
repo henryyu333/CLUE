@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isWorkerRole, type BriefSlot, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
-import { commitMemoryGit, detectUnauthorizedChanges } from "./git.ts";
+import { commitMemoryGitStrict, detectUnauthorizedChanges } from "./git.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import { charCount, cleanLine, normalizeScope } from "./memory.ts";
 import { scanMemoryContent } from "./security.ts";
@@ -78,13 +78,6 @@ export function updateProjectBrief(
 	ctx: { defaultProject: string | null; skipSlots?: readonly BriefSlot[]; invoker: InvokerInfo },
 ): BriefWriteResult {
 	if (isWorkerRole()) return { ok: false, message: "当前是只读执行窗格（CLUE_ROLE=worker），不能修改项目现状卡。" };
-	const tampering = detectUnauthorizedChanges(paths.home);
-	if (tampering.dirty) {
-		return {
-			ok: false,
-			message: `记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），先运行 \`clue restore\` 或 \`clue accept\`。`,
-		};
-	}
 
 	const proj = normalizeScope(input.project ?? ctx.defaultProject ?? "", "");
 	if (!proj || proj === "global") {
@@ -92,21 +85,44 @@ export function updateProjectBrief(
 	}
 
 	return withMemoryLock(paths.lockPath, () => {
-		const store = readBriefStore(paths.briefsPath);
+		const tampering = detectUnauthorizedChanges(paths.home);
+		if (tampering.dirty) {
+			return {
+				ok: false,
+				message: `记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），先运行 \`clue restore\` 或 \`clue accept\`。`,
+			};
+		}
+
+		const prevRaw = existsSync(paths.briefsPath) ? readFileSync(paths.briefsPath, "utf8") : "{}\n";
+		let store: BriefStore;
+		try {
+			const parsed = JSON.parse(prevRaw) as unknown;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				return { ok: false, message: "briefs.json 格式损坏，已拒绝写入；请先运行 `clue restore`。" };
+			}
+			store = parsed as BriefStore;
+		} catch {
+			return { ok: false, message: "briefs.json JSON 解析失败，已拒绝写入；请先运行 `clue restore`。" };
+		}
+
 		const prev = store[proj] ?? null;
 
 		if (input.clear) {
 			if (!prev) return { ok: false, brief: null, message: `项目 [${proj}] 本就没有现状卡。` };
 			delete store[proj];
 			writeBriefStore(paths, store, config.readOnlyGuard);
-			const sha = commitMemoryGit(paths.home, `memory: 清空 [${proj}] 项目现状卡`, [], {
+			const res = commitMemoryGitStrict(paths.home, `memory: 清空 [${proj}] 项目现状卡`, [], {
 				"Clue-Action": "brief",
 				"Clue-Scope": proj,
 				"Clue-Title": `清空 ${proj} 现状卡`,
 				"Clue-Harness": ctx.invoker.harness,
 				"Clue-Session": ctx.invoker.session,
 			});
-			return { ok: true, brief: null, commit: sha, message: `已清空 [${proj}] 项目现状卡${sha ? ` (${sha})` : ""}` };
+			if (!res.ok) {
+				atomicWriteFileSync(paths.briefsPath, prevRaw, { readOnly: config.readOnlyGuard });
+				return { ok: false, message: `Git 提交失败，已自动回滚现状卡（${res.error ?? "请检查 git 状态"}）。` };
+			}
+			return { ok: true, brief: null, commit: res.sha, message: `已清空 [${proj}] 项目现状卡${res.sha ? ` (${res.sha})` : ""}` };
 		}
 
 		const skipSlots = ctx.skipSlots ?? [];
@@ -152,7 +168,7 @@ export function updateProjectBrief(
 		store[proj] = next;
 		writeBriefStore(paths, store, config.readOnlyGuard);
 		const summary = next.checkpoint || next.goal;
-		const sha = commitMemoryGit(paths.home, `memory: 刷新 [${proj}] 项目现状`, diffs, {
+		const res = commitMemoryGitStrict(paths.home, `memory: 刷新 [${proj}] 项目现状`, diffs, {
 			"Clue-Action": "brief",
 			"Clue-Scope": proj,
 			"Clue-Title": `${proj} 现状更新`,
@@ -160,11 +176,15 @@ export function updateProjectBrief(
 			"Clue-Harness": ctx.invoker.harness,
 			"Clue-Session": ctx.invoker.session,
 		});
+		if (!res.ok) {
+			atomicWriteFileSync(paths.briefsPath, prevRaw, { readOnly: config.readOnlyGuard });
+			return { ok: false, message: `Git 提交失败，已自动回滚现状卡（${res.error ?? "请检查 git 状态"}）。` };
+		}
 		return {
 			ok: true,
 			brief: next,
-			commit: sha,
-			message: `已更新 [${proj}] 项目现状卡 (${total}/${config.limits.briefChars} 字)${sha ? ` (${sha})` : ""}`,
+			commit: res.sha,
+			message: `已更新 [${proj}] 项目现状卡 (${total}/${config.limits.briefChars} 字)${res.sha ? ` (${res.sha})` : ""}`,
 		};
 	});
 }

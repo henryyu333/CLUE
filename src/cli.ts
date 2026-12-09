@@ -24,6 +24,7 @@ import {
 	getProjectBrief,
 	getReadOnlyGuardedFiles,
 	getRecentMemoryCommits,
+	inspectMemoriesFile,
 	isMemoryKind,
 	isWorkerRole,
 	listActiveMemories,
@@ -62,7 +63,7 @@ import {
 import { ADAPTER_TARGETS, inspectHarnessAdapters, installHarnessAdapter, type InstallTarget } from "./adapters/install.ts";
 import { runMcpStdioServer } from "./mcp/server.ts";
 
-const VERSION = "0.9.2";
+const VERSION = "0.10.0";
 
 function parseArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
 	const positionals: string[] = [];
@@ -156,20 +157,20 @@ function printHelp(): void {
 	console.log(`clue v${VERSION} — local-first, unified personal memory & cross-harness recall
 
 Read:
-  clue boot [--cwd <dir>] [--format text|agy|claude|json]
+  clue boot [--cwd <dir>] [--refresh] [--format text|agy|claude|json]
   clue status [--json]
   clue list [--kind all|preference|decision|pitfall] [--scope <key>] [--all] [--json]
   clue get <id...> [--json]
-  clue search "<说法1 | 说法2>" [--kind ...] [--scope <key>] [--limit n] [--all] [--json]
+  clue search "<说法1 | 说法2>" [--kind ...] [--scope <key>] [--path-hint <path>] [--limit n] [--all] [--json]
   clue brief [--project <key>] [--json]
-  clue recall "<query>" [--harness <name>] [--since 30d] [--limit n] [--all]
+  clue recall "<query>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--all]
   clue show <id-prefix> [--around <seq>] [--window 4] [--full]
   clue index [--harness <name>] [--rebuild] | clue sources
-  clue dream [--mark-done] [--json] | clue export [--project <key>] | clue log [--limit n]
+  clue dream [--full] [--mark-done] [--json] | clue export [--project <key>] | clue log [--limit n]
 
-Write (direct commit to Git; revert anytime with undo):
-  clue remember --kind <preference|decision|pitfall> --title "..." --body "..." [--scope <key>] [--tags "a,b"] [--pinned]
-  clue update <id> [--title "..."] [--body "..."] [--kind ...] [--scope ...] [--tags "..."] [--force-pin]
+Write (direct commit to Git; conflict-free logical undo):
+  clue remember --kind <preference|decision|pitfall> --title "..." --body "..." [--boundary "..."] [--paths "ui,*.tsx"] [--evidence "agy:id#seq"] [--scope <key>] [--tags "a,b"] [--pinned]
+  clue update <id> [--title "..."] [--body "..."] [--boundary "..."] [--paths "..."] [--evidence "..."] [--kind ...] [--scope ...] [--tags "..."] [--force-pin]
   clue forget <id> [--reason "..."] [--force-pin]   (archive)
   clue unarchive <id>
   clue pin <id> | clue unpin <id>
@@ -252,7 +253,7 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 				config,
 				paths,
 				promptText,
-				resolveProjectKey(cwd, config.workspaceRoots),
+				resolveProjectKey(cwd, config.workspaceRoots, config.projectAliases),
 				shown,
 				convId || undefined,
 			);
@@ -332,14 +333,14 @@ async function main(): Promise<void> {
 	const config = loadClueConfig(getFlagStr(flags, "home"));
 	const paths = ensureClueStorage(config);
 	const cwd = getFlagStr(flags, "cwd") ?? process.cwd();
-	const identity = resolveProjectIdentity(cwd, config.workspaceRoots);
+	const identity = resolveProjectIdentity(cwd, config.workspaceRoots, config.projectAliases);
 	const projectKey = getFlagStr(flags, "project")?.trim().toLowerCase() || identity.projectKey;
 	const invoker = detectInvoker();
 	const json = getFlagBool(flags, "json");
 
 	switch (cmd) {
 		case "boot": {
-			const snap = buildBootSnapshot(config, paths, cwd);
+			const snap = buildBootSnapshot(config, paths, cwd, { refreshRecall: getFlagBool(flags, "refresh") });
 			const fmt = (getFlagStr(flags, "format") ?? "text").toLowerCase();
 			if (fmt === "agy") console.log(JSON.stringify(formatAgySessionStart(snap)));
 			else if (fmt === "claude") console.log(JSON.stringify(formatClaudeHookOutput("SessionStart", snap.block)));
@@ -438,6 +439,7 @@ async function main(): Promise<void> {
 				query,
 				kind,
 				scope,
+				pathHint: getFlagStr(flags, "path-hint"),
 				limit: Number.isFinite(limRaw) ? limRaw : 8,
 				includeArchived: getFlagBool(flags, "all"),
 				recordUsage: Boolean(query),
@@ -463,6 +465,9 @@ async function main(): Promise<void> {
 					kind: kindRaw as MemoryKind,
 					title: getFlagStr(flags, "title") ?? String(bodyObj.title ?? ""),
 					body: getFlagStr(flags, "body") ?? String(bodyObj.body ?? ""),
+					boundary: getFlagStr(flags, "boundary") ?? (typeof bodyObj.boundary === "string" ? bodyObj.boundary : undefined),
+					paths: getFlagStr(flags, "paths") ?? (bodyObj.paths as string[] | string | undefined),
+					evidence: getFlagStr(flags, "evidence") ?? (typeof bodyObj.evidence === "string" ? bodyObj.evidence : undefined),
 					scope: getFlagStr(flags, "scope") ?? (typeof bodyObj.scope === "string" ? bodyObj.scope : undefined),
 					tags: getFlagStr(flags, "tags") ?? (bodyObj.tags as string[] | string | undefined),
 					pinned: hasFlag(flags, "pinned") ? getFlagBool(flags, "pinned") : bodyObj.pinned === true,
@@ -487,6 +492,9 @@ async function main(): Promise<void> {
 					id,
 					title: getFlagStr(flags, "title") ?? (typeof bodyObj.title === "string" ? bodyObj.title : undefined),
 					body: getFlagStr(flags, "body") ?? (typeof bodyObj.body === "string" ? bodyObj.body : undefined),
+					boundary: getFlagStr(flags, "boundary") ?? (typeof bodyObj.boundary === "string" ? bodyObj.boundary : undefined),
+					paths: getFlagStr(flags, "paths") ?? (bodyObj.paths as string[] | string | undefined),
+					evidence: getFlagStr(flags, "evidence") ?? (typeof bodyObj.evidence === "string" ? bodyObj.evidence : undefined),
 					kind: kindRaw && isMemoryKind(kindRaw) ? kindRaw : undefined,
 					scope: getFlagStr(flags, "scope") ?? (typeof bodyObj.scope === "string" ? bodyObj.scope : undefined),
 					tags: getFlagStr(flags, "tags") ?? (bodyObj.tags as string[] | string | undefined),
@@ -650,10 +658,12 @@ async function main(): Promise<void> {
 			const query = positionals.slice(1).join(" ").trim();
 			const limRaw = Number.parseInt(getFlagStr(flags, "limit") ?? "8", 10);
 			const roleFlag = getFlagStr(flags, "role")?.toLowerCase();
+			const allProjects = getFlagBool(flags, "all-projects");
 			const hits = recallSessions(paths.recallDbPath, {
 				query,
 				harness: harnessFlag,
 				project: getFlagStr(flags, "project")?.trim().toLowerCase() ?? projectKey,
+				allProjects,
 				role: roleFlag === "user" || roleFlag === "assistant" ? roleFlag : undefined,
 				since: getFlagStr(flags, "since"),
 				limit: Math.max(1, Math.min(30, Number.isFinite(limRaw) ? limRaw : 8)),
@@ -709,7 +719,11 @@ async function main(): Promise<void> {
 				console.log(`已记录本次记忆体检完成时间：${meta.lastDreamAt}`);
 				return;
 			}
-			console.log(json ? JSON.stringify(evaluateMemoryHealth(config, paths), null, 2) : buildDreamPacket(config, paths));
+			console.log(
+				json
+					? JSON.stringify(evaluateMemoryHealth(config, paths), null, 2)
+					: buildDreamPacket(config, paths, { full: getFlagBool(flags, "full") }),
+			);
 			return;
 		}
 
@@ -781,15 +795,12 @@ async function main(): Promise<void> {
 				ok: !tampering.dirty,
 				detail: tampering.dirty ? `edited outside clue: ${tampering.files.join(", ")}` : "clean",
 			});
-			const lines = existsSync(paths.memoriesPath)
-				? readFileSync(paths.memoriesPath, "utf8").split("\n").filter(l => l.trim()).length
-				: 0;
-			const parsed = readMemories(paths);
-			const counts = summarizeMemoryCounts(parsed);
+			const inspected = inspectMemoriesFile(paths);
+			const counts = summarizeMemoryCounts(inspected.rows);
 			checks.push({
 				name: "memories.jsonl",
-				ok: lines === parsed.length,
-				detail: `${counts.totalActive} active (${MEMORY_KIND_LABEL.preference} ${counts.byKind.preference} · ${MEMORY_KIND_LABEL.decision} ${counts.byKind.decision} · ${MEMORY_KIND_LABEL.pitfall} ${counts.byKind.pitfall}, ${counts.archived} archived)${lines !== parsed.length ? `, ${lines - parsed.length} unreadable lines` : ""}`,
+				ok: inspected.corruptLines.length === 0,
+				detail: `${counts.totalActive} active (${MEMORY_KIND_LABEL.preference} ${counts.byKind.preference} · ${MEMORY_KIND_LABEL.decision} ${counts.byKind.decision} · ${MEMORY_KIND_LABEL.pitfall} ${counts.byKind.pitfall}, ${counts.archived} archived)${inspected.corruptLines.length > 0 ? `, corrupt lines: ${inspected.corruptLines.join(", ")}` : ""}`,
 			});
 			const briefs = Object.keys(readBriefStore(paths.briefsPath)).length;
 			checks.push({ name: "briefs.json", ok: true, detail: `${briefs} project briefs` });

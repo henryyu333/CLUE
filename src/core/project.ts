@@ -58,6 +58,7 @@ export interface ProjectIdentity {
 export function resolveProjectIdentity(
 	cwd: string,
 	workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS,
+	projectAliases: Readonly<Record<string, string>> = {},
 ): ProjectIdentity {
 	const home = resolve(homedir());
 	const resolvedCwd = resolve(cwd);
@@ -76,6 +77,8 @@ export function resolveProjectIdentity(
 		const parsed = parseGitRemoteUrl(remoteUrl);
 		if (parsed) {
 			remoteKey = parsed.remoteKey;
+			const aliased = projectAliases[remoteKey];
+			if (aliased) return { projectKey: aliased, remoteKey };
 			if (!rootNames.has(parsed.repoName)) {
 				return { projectKey: parsed.repoName, remoteKey };
 			}
@@ -116,8 +119,12 @@ export function resolveProjectIdentity(
  * Resolve a stable lowercase project key from cwd.
  * Collapses separate clones and git worktrees back to the same repository key.
  */
-export function resolveProjectKey(cwd: string, workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS): string | null {
-	return resolveProjectIdentity(cwd, workspaceRoots).projectKey;
+export function resolveProjectKey(
+	cwd: string,
+	workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS,
+	projectAliases: Readonly<Record<string, string>> = {},
+): string | null {
+	return resolveProjectIdentity(cwd, workspaceRoots, projectAliases).projectKey;
 }
 
 /**

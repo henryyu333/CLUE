@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { CluePaths } from "./config.ts";
-import { atomicWriteFileSync } from "./lock.ts";
+import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 
 /**
  * Local telemetry kept OUT of git (`stats.json`): explicit lookup hits per ledger row and
@@ -28,9 +28,16 @@ function readStats(paths: CluePaths): StatsFile {
 
 function updateStats(paths: CluePaths, mutate: (s: StatsFile) => void): void {
 	try {
-		const s = readStats(paths);
-		mutate(s);
-		atomicWriteFileSync(paths.statsPath, `${JSON.stringify(s)}\n`);
+		// Short lock timeout prevents lost updates across concurrent panes while never blocking reads.
+		withMemoryLock(
+			paths.statsLockPath,
+			() => {
+				const s = readStats(paths);
+				mutate(s);
+				atomicWriteFileSync(paths.statsPath, `${JSON.stringify(s)}\n`);
+			},
+			1000,
+		);
 	} catch {
 		// Telemetry must never break a read path.
 	}
@@ -40,7 +47,7 @@ export function readHitStats(paths: CluePaths): Record<string, HitStat> {
 	return readStats(paths).hits;
 }
 
-/** Record explicit lookups (search results actually shown to a model). Keys look like `pitfall:3`. */
+/** Record explicit lookups (search results actually shown to a model). Keys look like `mem:3`. */
 export function recordHits(paths: CluePaths, keys: readonly string[], at = new Date().toISOString()): void {
 	if (keys.length === 0) return;
 	updateStats(paths, s => {
@@ -70,7 +77,8 @@ export function noteHarnessSeen(paths: CluePaths, harness: string, at = new Date
 	// Throttle writes: one update per 10 minutes is plenty for liveness checks.
 	if (prev && Date.parse(at) - Date.parse(prev) < 10 * 60 * 1000) return;
 	updateStats(paths, s => {
-		s.harnessSeen[harness] = at;
+		const cur = s.harnessSeen[harness];
+		if (!cur || at > cur) s.harnessSeen[harness] = at;
 	});
 }
 

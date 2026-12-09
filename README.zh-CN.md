@@ -12,12 +12,13 @@ AGY 召回覆盖终端、ACP/Zeron 和旧版三种存储模式，优先读取完
 
 零云端、零后台常驻守护进程、零向量库、零偷跑模型费用；除 [Bun](https://bun.sh) 与 `git` 外没有任何运行依赖。
 
-## 设计原则（v0.9 统一极简模型）
+## 设计原则（v0.10 低税率硬化模型）
 
-- **一套极简数据结构，告别多表拼装。** 所有个人记忆统一存放在 `memories.jsonl`（一条记忆一个对象：`preference` 偏好 / `decision` 决定 / `pitfall` 踩坑 + `scope` + `title` + `body` + `pinned` + `status`），配合每个项目最多一张 2 行现状卡 `briefs.json`（`goal` 目标 + `checkpoint` 停点），以及跨工具历史原话索引 `recall.db`。
-- **薄标题目录 + 按需展开，兼顾可见性与零臃肿。** 开场只注入置顶核心记忆、当前项目 2 行现状卡，以及当前项目 + 全局最多 40 条 1 行短标题目录。模型靠自身语义理解扫目录，需要详情时按编号调用 `memory_get` 精准展开，不再漏坑也不塞爆上下文。
-- **直接写入 + 自动 Git 提交 + 一键撤回。** 取消繁琐的草稿审批仪式，只保留 3 个直白动作：`remember`（记）、`update`（改）、`forget`（归档）；每次变更自动提交到 Git，随时说「删第 N 条」或 `clue undo`（支持整批撤回本会话 `clue undo --session`）即可还原。置顶（`pinned`）条目默认受保护，防止 AI 误改。
-- **收尾零负担，可视化交给外部 UI。** 对话收尾只输出 3~5 行干净人话回执（零图片缓存、零表格噪声），同时提供稳定的 `schemaVersion: 2` JSON 接口（`clue list --json` / `clue receipt --json` / `clue status --json`）供任意桌面或 Web 客户端做可视化记忆管理。
+- **薄导航 + 强原文地基，压低“记忆税”。** 所有个人记忆统一存放在 `memories.jsonl`（`preference` 偏好 / `decision` 决定 / `pitfall` 踩坑），支持可选的 `boundary`（适用边界，防止偏好过度泛化到高风险操作）、`paths`（按文件/模块过滤提示）与 `evidence`（原文会话指针，一键跳回 `recall.db` 核对原始对话）。
+- **极速冻结开场 + 置顶硬预算，保护模型缓存。** 开场钩子不再同步扫全机聊天记录或做 $O(N^2)$ 查重，稳定在毫秒级完成；默认关闭每轮动态闪回（`autoRecall: false`），整场对话不反复改动上下文。置顶核心区采用硬预算，超额时直接拒绝新置顶并告警，绝不静默挤出核心铁律。
+- **事务写入 + 无冲突逻辑撤回 + 人类独占置顶锁。** 每次写入加 PID 存活锁、严格拒绝损坏行覆写、Git 提交失败自动回滚文件；`clue undo` 采用按单条记录还原的逻辑撤回，多窗格并发写入后也能零冲突撤回。MCP 与宿主扩展工具移除 `forcePin`，置顶条目仅允许用户本人在终端修改。
+- **中英文毫秒级原文检索 + 默认项目隐私围栏。** `recall.db` 内置 FTS5 trigram + 中文双字索引，两字中文不再全表扫描；`memory_recall` 默认仅检索「当前项目 + 全局」，跨项目需显式传 `--all-projects` / `allProjects: true`。
+- **增量体检核对 + 稳定 JSON 契约。** `clue dream` 默认只输出置顶超额项、重复对照、冷条目与近期未复盘对话（不再全量倾倒所有记忆），并保持 `--json`（`schemaVersion: 2`）向后兼容供外部桌面或 Web 客户端直接接入。
 
 | 层 | 文件 | 内容 | 上下文开销 |
 | :--- | :--- | :--- | :--- |
@@ -42,10 +43,10 @@ clue doctor --adapters   # 检查记忆完整性与各工具接入状态
 
 ## 常用命令
 
-- **读与查**：`clue status [--json]` · `clue list [--kind preference|decision|pitfall] [--json]` · `clue get <id...>` · `clue search "说法1 | 说法2"` · `clue brief` · `clue recall "<词>"` · `clue show <id> --around <序号>`
-- **写与改**（自动 Git 提交）：`clue remember --kind <type> --title "..." --body "..."` · `clue update <id> ...` · `clue forget <id>` · `clue unarchive <id>` · `clue pin|unpin <id>` · `clue brief --goal "..." --checkpoint "..."`
+- **读与查**：`clue status [--json]` · `clue list [--kind preference|decision|pitfall] [--json]` · `clue get <id...>` · `clue search "说法1 | 说法2"` · `clue brief` · `clue recall "<词>" [--all-projects]` · `clue show <id> --around <序号>`
+- **写与改**（自动 Git 提交）：`clue remember --kind <type> --title "..." --body "..." [--boundary "..."] [--evidence "..."]` · `clue update <id> ...` · `clue forget <id>` · `clue unarchive <id>` · `clue pin|unpin <id>` · `clue brief --goal "..." --checkpoint "..."`
 - **回执与撤回**：`clue receipt [--json]` · `clue undo [--session | <sha>]` · `clue log`
-- **维护与接入**：`clue mcp` · `clue dream [--mark-done]` · `clue export` · `clue restore` · `clue accept "<原因>"` · `clue doctor --adapters`
+- **维护与接入**：`clue mcp` · `clue dream [--full] [--mark-done]` · `clue export` · `clue restore` · `clue accept "<原因>"` · `clue doctor --adapters`
 
 `CLUE_ROLE=worker` 会让该进程只读（MCP 中自动隐藏写入工具），适合分工执行窗格。
 
@@ -54,14 +55,18 @@ clue doctor --adapters   # 检查记忆完整性与各工具接入状态
 ```json
 {
   "readOnlyGuard": true,
-  "autoRecall": true,
+  "autoRecall": false,
   "limits": {
     "titleChars": 48,
     "bodyChars": 420,
+    "boundaryChars": 140,
     "briefChars": 240,
-    "bootCoreChars": 800,
+    "bootCoreChars": 1400,
     "bootIndexItems": 40,
     "coldDays": 60
+  },
+  "projectAliases": {
+    "github.com/org-a/web": "org-a-web"
   },
   "worktreeSuffixes": ["fix", "wt", "worktree", "dev"],
   "workspaceRoots": ["workspace", "projects", "code"],

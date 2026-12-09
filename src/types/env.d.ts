@@ -52,6 +52,7 @@ declare const process: {
 	pid: number;
 	platform: string;
 	cwd(): string;
+	kill(pid: number, signal?: number | string): boolean;
 	exit(code?: number): never;
 	stdin: AsyncIterable<Uint8Array | string> & { isTTY?: boolean };
 	stdout: { write(chunk: string | Uint8Array): boolean };

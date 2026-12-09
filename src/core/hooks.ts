@@ -3,7 +3,7 @@ import { getRecallSources, getRecentProjectSessionAnchors, refreshRecallIfStale 
 import { formatProjectBrief, getProjectBrief } from "./brief.ts";
 import { isWorkerRole, type ClueConfig, type CluePaths } from "./config.ts";
 import { detectUnauthorizedChanges } from "./git.ts";
-import { evaluateMemoryHealth } from "./health.ts";
+import { evaluateBootHealthQuick } from "./health.ts";
 import { classifyPromptIntent } from "./intent.ts";
 import { formatMemoryIndexLine, partitionBootMemories } from "./memory.ts";
 import { matchProjectWorkflows, resolveProjectKey, skippedBriefSlots } from "./project.ts";
@@ -13,6 +13,7 @@ export interface BootSnapshot {
 	projectKey: string | null;
 	coreCount: number;
 	indexCount: number;
+	pinnedOverflow: number;
 	overflowCount: number;
 	continuityCount: number;
 	healthHint: string | null;
@@ -26,7 +27,7 @@ function shortExcerpt(text: string, maxLen: number): string {
 }
 
 const BOOT_HEADER_MAIN =
-	"个人记忆快照（只读；与当前明确指令或仓库实况冲突时以当前为准）。按 ID 读正文：`memory_get` / `clue get`；查过往原话：`memory_recall` / `clue recall`；值得长期记住的新结论直接用 `memory_remember` / `memory_update` / `memory_forget` / `memory_brief` 写入（自动提交、随时可撤回）。";
+	"个人记忆快照（只读背景参考，优先级永远低于你此刻的明确指令、仓库实况与安全确认底线；遵守每条记忆的适用边界，不把局部偏好泛化到高风险操作）。按 ID 读正文：`memory_get` / `clue get`；查过往原话：`memory_recall` / `clue recall`；值得长期记住的新结论直接顺手用 `memory_remember` / `memory_update` / `memory_forget` / `memory_brief` 写入（自动提交、随时可撤回）。";
 
 const BOOT_HEADER_WORKER =
 	"【只读执行窗格（CLUE_ROLE=worker）】以下记忆仅作背景与排障参考，不写入记忆；按 ID 读正文用 `memory_get` / `clue get`。";
@@ -46,18 +47,31 @@ function staleHarnesses(paths: CluePaths): string[] {
 	return out;
 }
 
-export function buildBootSnapshot(config: ClueConfig, paths: CluePaths, cwd: string): BootSnapshot {
+/**
+ * Fast, deterministic session-start snapshot (<50ms):
+ * - Does NOT synchronously crawl transcripts unless `opts.refreshRecall` is explicitly true.
+ * - Uses O(N) quick health check instead of O(N^2) duplicate scans.
+ * - Surfaces pinned budget overflow & file corruption explicitly (no silent demotion).
+ */
+export function buildBootSnapshot(
+	config: ClueConfig,
+	paths: CluePaths,
+	cwd: string,
+	opts: { refreshRecall?: boolean } = {},
+): BootSnapshot {
 	const worker = isWorkerRole();
-	const projectKey = resolveProjectKey(cwd, config.workspaceRoots);
-	refreshRecallIfStale(paths.recallDbPath, {
-		lockPath: paths.recallLockPath,
-		worktreeSuffixes: config.worktreeSuffixes,
-		workspaceRoots: config.workspaceRoots,
-	});
+	const projectKey = resolveProjectKey(cwd, config.workspaceRoots, config.projectAliases);
+	if (opts.refreshRecall) {
+		refreshRecallIfStale(paths.recallDbPath, {
+			lockPath: paths.recallLockPath,
+			worktreeSuffixes: config.worktreeSuffixes,
+			workspaceRoots: config.workspaceRoots,
+		});
+	}
 
 	const tampering = detectUnauthorizedChanges(paths.home);
 	const stale = staleHarnesses(paths);
-	const health = evaluateMemoryHealth(config, paths);
+	const health = evaluateBootHealthQuick(config, paths);
 	const brief = getProjectBrief(paths.briefsPath, projectKey);
 	const part = partitionBootMemories(config, paths, projectKey);
 
@@ -71,9 +85,19 @@ export function buildBootSnapshot(config: ClueConfig, paths: CluePaths, cwd: str
 	];
 
 	const alerts: string[] = [];
+	if (health.corruptLines.length > 0) {
+		alerts.push(
+			`⚠️ memories.jsonl 第 ${health.corruptLines.join(", ")} 行损坏（已保护禁止覆写），请运行 \`clue doctor\` 或 \`clue restore\`。`,
+		);
+	}
 	if (tampering.dirty) {
 		alerts.push(
 			`⚠️ 记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），请提醒用户运行 \`clue restore\` 或 \`clue accept "<原因>"\`。`,
+		);
+	}
+	if (part.pinnedOverflow > 0) {
+		alerts.push(
+			`📌 置顶核心区超额（${part.pinnedCharsUsed}/${config.limits.bootCoreChars} 字），有 ${part.pinnedOverflow} 条置顶被降级到目录；建议精简或用 \`clue unpin <id>\` 释放预算。`,
 		);
 	}
 	if (stale.length > 0) {
@@ -87,7 +111,10 @@ export function buildBootSnapshot(config: ClueConfig, paths: CluePaths, cwd: str
 	}
 
 	if (part.core.length > 0) {
-		const coreLines = part.core.map(m => `- [#${m.id}] ${m.body}`);
+		const coreLines = part.core.map(m => {
+			const boundaryPart = m.boundary ? `（适用：${m.boundary}）` : "";
+			return `- [#${m.id}] ${m.body}${boundaryPart}`;
+		});
 		sections.push(`## CORE\n${coreLines.join("\n")}`);
 	}
 
@@ -113,6 +140,7 @@ export function buildBootSnapshot(config: ClueConfig, paths: CluePaths, cwd: str
 		projectKey,
 		coreCount: part.core.length,
 		indexCount: part.index.length,
+		pinnedOverflow: part.pinnedOverflow,
 		overflowCount: part.overflowCount,
 		continuityCount: continuityAnchors.length,
 		healthHint: health.hint,
@@ -149,9 +177,9 @@ export function buildTurnNotice(
 	if (intent.isDream) {
 		notices.push(
 			[
-				"【clue 记忆体检】",
-				"1. 运行 `clue dream` 查看重复项、长期未命中条目与跨项目可升级经验。",
-				"2. 直接用 `memory_update` / `memory_forget` 合并精简（置顶条目不动），最后运行 `clue receipt` 与 `clue dream --mark-done`。",
+				"【clue 记忆增量体检】",
+				"1. 运行 `clue dream` 查看置顶超额项、重复项、冷条目与近期未复盘对话（必要时 `memory_show` 对照原话核对）。",
+				"2. 直接用 `memory_update` / `memory_forget` 合并精简、补充适用边界（置顶条目不动），最后运行 `clue receipt` 与 `clue dream --mark-done`。",
 			].join("\n"),
 		);
 	} else if (intent.isWrapUp) {
@@ -166,7 +194,7 @@ export function buildTurnNotice(
 				? `（本次对话压缩过 ${ctx.compactions} 次，拿不准的早期细节可查 \`clue show ${ctx.sessionRef}\`）`
 				: "";
 		lines.push(
-			`${step++}. 若本次对话有值得长期记住的新结论（偏好 / 关键决定 / 踩坑根因）或项目停点变化，直接调用 \`memory_remember\` / \`memory_update\` / \`memory_forget\` / \`memory_brief\` 写入（宁缺毋滥，通常 0~3 条，绝不硬凑）。${compactNote}`,
+			`${step++}. 若本次对话有值得长期记住的新结论（偏好 / 关键决定 / 踩坑根因）或项目停点变化，直接调用 \`memory_remember\` / \`memory_update\` / \`memory_forget\` / \`memory_brief\` 写入（宁缺毋滥，通常 0~3 条，易泛化偏好请注明适用边界 \`boundary\`，关键结论可附原文指针 \`evidence\`）。${compactNote}`,
 		);
 		if (skip.length > 0) {
 			lines.push(`   本项目现状卡的 ${skip.join(", ")} 由项目自有交班文件维护，clue 不写。`);

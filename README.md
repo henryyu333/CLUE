@@ -12,12 +12,13 @@ AGY recall covers terminal, ACP/Zeron, and legacy storage modes. It prefers comp
 
 Zero cloud, zero background daemon, zero vector DB, zero extra model calls. Only [Bun](https://bun.sh) and `git`.
 
-## Architecture (v0.9 Unified Model)
+## Architecture (v0.10 Low-Tax Hardened Model)
 
-- **One clean memory shape (`memories.jsonl`).** Every memory is a single flat record: `kind` (`preference` | `decision` | `pitfall`), `scope` (`global` or project), crisp 1-line `title`, concise `body`, `tags`, `pinned`, and `status` (`active` | `archived`). Paired with one slim 2-line project brief (`briefs.json`: `goal` + `checkpoint`) and cross-harness verbatim recall (`recall.db`).
-- **Progressive disclosure without context bloat.** Session boot injects pinned core memories, the active project's 2-line brief, and up to 40 crisp 1-line memory titles for `[current project + global]`. The LLM scans the title index naturally and expands only what it needs via `memory_get([ids])`.
-- **Direct writes + Git undo.** Only three write verbs: `remember`, `update`, and `forget` (archive). Every change commits to Git immediately with session provenance; revert any single write or an entire session (`clue undo --session`) at any time. Pinned items are protected against routine AI edits.
-- **Zero-noise wrap-up + clean JSON contract.** Chat wrap-ups stay 3–5 lines of plain text (no images, no tables, no ID/badge clutter), while `--json` (`schemaVersion: 2`) exposes the unified store directly to external GUI memory browsers.
+- **Thin memory index + strong verbatim archive (`memories.jsonl` + `recall.db`).** Every memory is a flat record (`preference` | `decision` | `pitfall`) with optional `boundary` (applicability constraint to prevent overgeneralization), `paths` (file/module scope hints), and `evidence` (pointer to verbatim transcript in `recall.db`).
+- **Fast frozen boot (<50ms) + hard pinned budget.** Session boot injects a frozen snapshot without blocking on transcript indexing or pairwise duplicate scans, preserving provider KV prefix cache (`autoRecall` defaults to `false`). New pins past `bootCoreChars` are rejected explicitly instead of silently demoting core rules.
+- **Direct writes + conflict-free logical undo + human-locked pins.** Every write commits transactionally to Git (auto-rollback on Git error; strict corruption guard). `clue undo` performs single-record logical undo so concurrent panes never hit flat-file `git revert` merge conflicts. Pinned (`📌`) entries cannot be altered or unpinned via AI MCP tools — only by the user via CLI.
+- **Fast CJK/English recall with project privacy fence.** `recall.db` combines FTS5 trigram + CJK bigram indexing for millisecond 2-char Chinese and English lookups, defaulting to `[current project + global]` unless `--all-projects` / `allProjects: true` is explicitly set.
+- **Incremental dream verification + stable JSON contract.** `clue dream` surfaces only deltas (pinned overflow, duplicate pairs, cold items, and recent unreviewed transcripts for factual cross-checking) while keeping `--json` (`schemaVersion: 2`) 100% backward-compatible for external GUI clients.
 
 Existing v0.8 stores migrate losslessly on first run while preserving the complete pre-migration history in Git.
 
@@ -34,10 +35,10 @@ clue doctor --adapters   # verify store integrity and harness wiring
 
 ## Common Commands
 
-- **Read:** `clue status [--json]` · `clue list [--kind preference|decision|pitfall] [--json]` · `clue get <id...>` · `clue search "a | b"` · `clue brief` · `clue recall "<query>"` · `clue show <id> --around <seq>`
-- **Write:** `clue remember --kind <kind> --title "..." --body "..."` · `clue update <id> ...` · `clue forget <id>` · `clue unarchive <id>` · `clue pin|unpin <id>` · `clue brief --goal "..." --checkpoint "..."`
+- **Read:** `clue status [--json]` · `clue list [--kind preference|decision|pitfall] [--json]` · `clue get <id...>` · `clue search "a | b"` · `clue brief` · `clue recall "<query>" [--all-projects]` · `clue show <id> --around <seq>`
+- **Write:** `clue remember --kind <kind> --title "..." --body "..." [--boundary "..."] [--evidence "..."]` · `clue update <id> ...` · `clue forget <id>` · `clue unarchive <id>` · `clue pin|unpin <id>` · `clue brief --goal "..." --checkpoint "..."`
 - **Receipt & Undo:** `clue receipt [--json]` · `clue undo [--session | <sha>]` · `clue log`
-- **Maintenance:** `clue mcp` · `clue dream [--mark-done]` · `clue export` · `clue restore` · `clue accept "<reason>"` · `clue doctor --adapters`
+- **Maintenance:** `clue mcp` · `clue dream [--full] [--mark-done]` · `clue export` · `clue restore` · `clue accept "<reason>"` · `clue doctor --adapters`
 
 ## Development
 

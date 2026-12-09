@@ -119,7 +119,7 @@ export function deriveProjectFromPath(
 	const suffixRe = buildWorktreeSuffixRegex(worktreeSuffixes);
 	const m = lower.match(suffixRe);
 	if (m) return m[1]!;
-	// Ad-hoc worktrees like `Rakko-hermes` or `Rakko-issue6` next to the primary `Rakko` checkout.
+	// Ad-hoc worktrees like `demo-feature` or `demo-issue6` next to the primary `demo` checkout.
 	const dash = seg.indexOf("-");
 	if (dash > 0 && isAbsolute(raw) && existsSync(join(dirname(raw.replace(/[/\\]+$/, "")), seg.slice(0, dash)))) {
 		return seg.slice(0, dash).toLowerCase();

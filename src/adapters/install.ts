@@ -264,6 +264,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 	} else {
 		const vars = {
 			CLUE_CORE: join(SRC_DIR, "core", "index.ts"),
+			CLUE_RECALL: join(SRC_DIR, "recall", "index.ts"),
 			CLUE_BIN: absClueBin,
 			CLUE_HOME: clueHome,
 			HARNESS: target,

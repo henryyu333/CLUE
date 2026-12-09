@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { lockFilesReadOnly, unlockFilesWritable } from "./lock.ts";
+import { atomicWriteFileSync, lockFilesReadOnly, unlockFilesWritable, withMemoryLock } from "./lock.ts";
 
 /** Git-tracked memory files: the single source of truth that undo/restore/integrity checks operate on. */
 export const TRUTH_FILENAMES = ["memories.jsonl", "briefs.json"] as const;
@@ -31,9 +31,15 @@ export interface ParsedMemoryCommit {
 	reverts: string[];
 }
 
+export interface GitCommitResult {
+	ok: boolean;
+	sha: string | null;
+	error?: string;
+}
+
 function git(memDir: string, args: string[]): string {
 	// trimEnd only: porcelain status lines start with a significant space (" M file").
-	return execFileSync("git", ["-C", memDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trimEnd();
+	return execFileSync("git", ["-C", memDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trimEnd();
 }
 
 export function ensureMemoryGit(memDir: string): void {
@@ -44,19 +50,19 @@ export function ensureMemoryGit(memDir: string): void {
 }
 
 /**
- * Commit everything in the memory dir. Trailers record structured metadata so session receipts
- * and selective undo stay 100% faithful to git history with zero sidecar drift.
+ * Commit tracked truth changes in the memory dir and report errors explicitly so callers
+ * can roll back disk state instead of leaving an uncommitted dirty file that self-locks writes.
  */
-export function commitMemoryGit(
+export function commitMemoryGitStrict(
 	memDir: string,
 	subject: string,
 	body: readonly string[] = [],
 	trailers: Record<string, string | number | undefined> = {},
-): string | null {
+): GitCommitResult {
 	try {
 		ensureMemoryGit(memDir);
-		execFileSync("git", ["-C", memDir, "add", "-A"], { stdio: "ignore" });
-		if (!git(memDir, ["status", "--porcelain"])) return null;
+		execFileSync("git", ["-C", memDir, "add", "-A"], { stdio: ["ignore", "ignore", "pipe"] });
+		if (!git(memDir, ["status", "--porcelain"])) return { ok: true, sha: null };
 		const trailerLines = Object.entries(trailers)
 			.filter(([, v]) => v !== undefined && String(v).trim() !== "")
 			.map(([k, v]) => `${k}: ${String(v).replace(/\r?\n/g, " ").trim()}`);
@@ -65,11 +71,28 @@ export function commitMemoryGit(
 			...(body.length > 0 ? ["", ...body] : []),
 			...(trailerLines.length > 0 ? ["", ...trailerLines] : []),
 		].join("\n");
-		execFileSync("git", ["-C", memDir, "commit", "-q", "-F", "-"], { input: message, stdio: ["pipe", "ignore", "ignore"] });
-		return git(memDir, ["rev-parse", "--short", "HEAD"]);
-	} catch {
-		return null;
+		execFileSync("git", ["-C", memDir, "commit", "-q", "-F", "-"], {
+			input: message,
+			stdio: ["pipe", "ignore", "pipe"],
+		});
+		return { ok: true, sha: git(memDir, ["rev-parse", "--short", "HEAD"]) };
+	} catch (err: unknown) {
+		const msg = err instanceof Error ? err.message : String(err);
+		return { ok: false, sha: null, error: msg };
 	}
+}
+
+/**
+ * Commit everything in the memory dir (convenience wrapper returning SHA or null).
+ */
+export function commitMemoryGit(
+	memDir: string,
+	subject: string,
+	body: readonly string[] = [],
+	trailers: Record<string, string | number | undefined> = {},
+): string | null {
+	const res = commitMemoryGitStrict(memDir, subject, body, trailers);
+	return res.ok ? res.sha : null;
 }
 
 function hasHead(memDir: string): boolean {
@@ -78,6 +101,17 @@ function hasHead(memDir: string): boolean {
 		return true;
 	} catch {
 		return false;
+	}
+}
+
+function readFileAtGitRef(memDir: string, ref: string, filename: string): string | null {
+	try {
+		return execFileSync("git", ["-C", memDir, "show", `${ref}:${filename}`], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+	} catch {
+		return null;
 	}
 }
 
@@ -108,31 +142,35 @@ export function detectUnauthorizedChanges(memDir: string): UnauthorizedChangeRep
 
 /** Discard edits made to truth files outside clue, returning them to the last committed state. */
 export function restoreTruthFiles(memDir: string, readOnly: boolean): { ok: boolean; message: string } {
-	const report = detectUnauthorizedChanges(memDir);
-	if (!report.dirty) return { ok: true, message: "记忆文件与最近一次提交一致，无需还原。" };
-	const abs = report.files.map(f => join(memDir, f));
-	unlockFilesWritable(abs);
-	try {
-		execFileSync("git", ["-C", memDir, "checkout", "HEAD", "--", ...report.files], { stdio: "ignore" });
-	} catch (err) {
-		return { ok: false, message: `还原失败：${err instanceof Error ? err.message : String(err)}` };
-	} finally {
-		if (readOnly) lockFilesReadOnly(abs);
-	}
-	return { ok: true, message: `已还原 ${report.files.join(", ")} 到最近一次提交。\n${report.diffSummary}` };
+	return withMemoryLock(join(memDir, ".clue.lock"), () => {
+		const report = detectUnauthorizedChanges(memDir);
+		if (!report.dirty) return { ok: true, message: "记忆文件与最近一次提交一致，无需还原。" };
+		const abs = report.files.map(f => join(memDir, f));
+		unlockFilesWritable(abs);
+		try {
+			execFileSync("git", ["-C", memDir, "checkout", "HEAD", "--", ...report.files], { stdio: "ignore" });
+		} catch (err) {
+			return { ok: false, message: `还原失败：${err instanceof Error ? err.message : String(err)}` };
+		} finally {
+			if (readOnly) lockFilesReadOnly(abs);
+		}
+		return { ok: true, message: `已还原 ${report.files.join(", ")} 到最近一次提交。\n${report.diffSummary}` };
+	});
 }
 
 /** Commit edits the user deliberately made by hand, so the integrity warning clears. */
 export function acceptManualEdits(memDir: string, reason: string, readOnly: boolean): { ok: boolean; message: string } {
-	const report = detectUnauthorizedChanges(memDir);
-	if (!report.dirty) return { ok: true, message: "没有待接受的手动改动。" };
-	const sha = commitMemoryGit(memDir, `manual: ${reason.trim() || "accept hand edits"}`, [report.diffSummary], {
-		"Clue-Harness": "manual",
+	return withMemoryLock(join(memDir, ".clue.lock"), () => {
+		const report = detectUnauthorizedChanges(memDir);
+		if (!report.dirty) return { ok: true, message: "没有待接受的手动改动。" };
+		const res = commitMemoryGitStrict(memDir, `manual: ${reason.trim() || "accept hand edits"}`, [report.diffSummary], {
+			"Clue-Harness": "manual",
+		});
+		if (readOnly) lockFilesReadOnly(report.files.map(f => join(memDir, f)));
+		return res.ok && res.sha
+			? { ok: true, message: `已接受手动改动（commit ${res.sha}）：${report.files.join(", ")}` }
+			: { ok: false, message: `提交失败：${res.error ?? "请检查 git 状态。"}` };
 	});
-	if (readOnly) lockFilesReadOnly(report.files.map(f => join(memDir, f)));
-	return sha
-		? { ok: true, message: `已接受手动改动（commit ${sha}）：${report.files.join(", ")}` }
-		: { ok: false, message: "提交失败，请检查 git 状态。" };
 }
 
 export function getRecentMemoryCommits(memDir: string, limit = 5): string[] {
@@ -175,8 +213,45 @@ export interface CommitQuery {
 	session?: string;
 	harness?: string;
 	limit?: number;
-	/** Exclude commits that were later reverted by a `git revert`. Default: true. */
+	/** Exclude commits that were later reverted by a `git revert` or logical undo. Default: true. */
 	excludeReverted?: boolean;
+}
+
+function parseRawCommitRecord(rec: string): ParsedMemoryCommit | null {
+	const clean = rec.trim();
+	if (!clean) return null;
+	const parts = clean.split("\x1f");
+	if (parts.length < 4) return null;
+	const [sha, date, subject, body] = [parts[0]!.trim(), parts[1]!.trim(), parts[2]!.trim(), parts[3]!.trim()];
+
+	const reverts: string[] = [];
+	for (const m of body.matchAll(/This reverts commit ([0-9a-f]{7,40})\./gi)) {
+		reverts.push(m[1]!.toLowerCase());
+	}
+	for (const r of trailerAll(body, "Clue-Reverts")) {
+		reverts.push(r.toLowerCase());
+	}
+
+	const action = trailerFirst(body, "Clue-Action");
+	const idStr = trailerFirst(body, "Clue-Id");
+	const idNum = idStr ? Number.parseInt(idStr, 10) : NaN;
+
+	return {
+		sha,
+		shortSha: sha.slice(0, 7),
+		date,
+		subject,
+		body,
+		action,
+		id: Number.isInteger(idNum) ? idNum : undefined,
+		kind: trailerFirst(body, "Clue-Kind") || undefined,
+		scope: trailerFirst(body, "Clue-Scope") || "global",
+		title: trailerFirst(body, "Clue-Title") || subject.replace(/^memory:\s*/i, ""),
+		detail: trailerFirst(body, "Clue-Detail") || undefined,
+		harness: trailerFirst(body, "Clue-Harness"),
+		session: trailerFirst(body, "Clue-Session"),
+		reverts,
+	};
 }
 
 /**
@@ -198,42 +273,10 @@ export function queryMemoryCommits(memDir: string, q: CommitQuery = {}): ParsedM
 		const revertedShas = new Set<string>();
 
 		for (const rec of raw.split("\x1e")) {
-			const clean = rec.trim();
-			if (!clean) continue;
-			const parts = clean.split("\x1f");
-			if (parts.length < 4) continue;
-			const [sha, date, subject, body] = [parts[0]!.trim(), parts[1]!.trim(), parts[2]!.trim(), parts[3]!.trim()];
-
-			const reverts: string[] = [];
-			for (const m of body.matchAll(/This reverts commit ([0-9a-f]{7,40})\./gi)) {
-				reverts.push(m[1]!.toLowerCase());
-				revertedShas.add(m[1]!.toLowerCase());
-			}
-			for (const r of trailerAll(body, "Clue-Reverts")) {
-				reverts.push(r.toLowerCase());
-				revertedShas.add(r.toLowerCase());
-			}
-
-			const action = trailerFirst(body, "Clue-Action");
-			const idStr = trailerFirst(body, "Clue-Id");
-			const idNum = idStr ? Number.parseInt(idStr, 10) : NaN;
-
-			parsed.push({
-				sha,
-				shortSha: sha.slice(0, 7),
-				date,
-				subject,
-				body,
-				action,
-				id: Number.isInteger(idNum) ? idNum : undefined,
-				kind: trailerFirst(body, "Clue-Kind") || undefined,
-				scope: trailerFirst(body, "Clue-Scope") || "global",
-				title: trailerFirst(body, "Clue-Title") || subject.replace(/^memory:\s*/i, ""),
-				detail: trailerFirst(body, "Clue-Detail") || undefined,
-				harness: trailerFirst(body, "Clue-Harness"),
-				session: trailerFirst(body, "Clue-Session"),
-				reverts,
-			});
+			const item = parseRawCommitRecord(rec);
+			if (!item) continue;
+			for (const r of item.reverts) revertedShas.add(r);
+			parsed.push(item);
 		}
 
 		const wantSession = q.session?.trim() || "";
@@ -302,19 +345,176 @@ export function countCommitsSince(memDir: string, sinceIso: string | null): numb
 	}
 }
 
-export function undoMemoryCommit(
+const MEMORY_RECORD_ACTIONS = new Set(["added", "updated", "archived", "restored", "pinned", "unpinned"]);
+
+function parseJsonlById(content: string): { byId: Map<number, string>; corruptLine: number | null } {
+	const byId = new Map<number, string>();
+	const lines = content.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const trimmed = lines[i]!.trim();
+		if (!trimmed) continue;
+		try {
+			const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+			const id = Number(parsed.id);
+			if (!Number.isInteger(id)) return { byId, corruptLine: i + 1 };
+			byId.set(id, trimmed);
+		} catch {
+			return { byId, corruptLine: i + 1 };
+		}
+	}
+	return { byId, corruptLine: null };
+}
+
+function serializeJsonlById(byId: Map<number, string>): string {
+	const sorted = [...byId.entries()].sort((a, b) => a[0] - b[0]).map(([, line]) => line);
+	return sorted.length > 0 ? `${sorted.join("\n")}\n` : "";
+}
+
+function tryLogicalUndo(
+	memDir: string,
+	targetCommit: ParsedMemoryCommit,
+	readOnly: boolean,
+): { handled: boolean; ok: boolean; message: string; commit?: string } {
+	const parentRef = `${targetCommit.sha}^`;
+
+	// 1. Single-record logical undo on memories.jsonl (100% conflict-free under interleaved concurrent writes)
+	if (MEMORY_RECORD_ACTIONS.has(targetCommit.action) && targetCommit.id !== undefined) {
+		const memPath = join(memDir, "memories.jsonl");
+		const currentRaw = existsSync(memPath) ? readFileSync(memPath, "utf8") : "";
+		const current = parseJsonlById(currentRaw);
+		if (current.corruptLine !== null) {
+			return {
+				handled: true,
+				ok: false,
+				message: `memories.jsonl 第 ${current.corruptLine} 行 JSON 损坏，已中止撤回以避免覆盖数据；请先运行 \`clue restore\`。`,
+			};
+		}
+
+		const parentRaw = readFileAtGitRef(memDir, parentRef, "memories.jsonl");
+		const parent = parentRaw !== null ? parseJsonlById(parentRaw) : { byId: new Map<number, string>(), corruptLine: null };
+		const prevLine = parent.byId.get(targetCommit.id);
+
+		const nextMap = new Map(current.byId);
+		if (prevLine === undefined) {
+			// Commit added this record -> remove only this ID
+			if (!nextMap.has(targetCommit.id)) {
+				return { handled: true, ok: false, message: `记忆 #${targetCommit.id} 已不存在，无需重复撤回。` };
+			}
+			nextMap.delete(targetCommit.id);
+		} else {
+			// Commit modified/archived/pinned this record -> restore only this ID's exact pre-commit line
+			nextMap.set(targetCommit.id, prevLine);
+		}
+
+		const nextRaw = serializeJsonlById(nextMap);
+		atomicWriteFileSync(memPath, nextRaw, { readOnly });
+		const res = commitMemoryGitStrict(
+			memDir,
+			`memory: undo ${targetCommit.shortSha} (#${targetCommit.id} ${targetCommit.title})`,
+			[`Logical undo of ${targetCommit.sha} (${targetCommit.subject})`],
+			{
+				"Clue-Reverts": targetCommit.sha,
+				"Clue-Id": targetCommit.id,
+				"Clue-Scope": targetCommit.scope,
+			},
+		);
+		if (!res.ok) {
+			atomicWriteFileSync(memPath, currentRaw, { readOnly });
+			return { handled: true, ok: false, message: `撤回提交失败（已自动回滚文件）：${res.error ?? "未知错误"}` };
+		}
+		return {
+			handled: true,
+			ok: true,
+			commit: res.sha ?? undefined,
+			message: `已撤回记忆提交（${targetCommit.shortSha} ${targetCommit.subject}），生成回滚提交 ${res.sha ?? "(无变更)"}（历史完整保留）。`,
+		};
+	}
+
+	// 2. Single-project logical undo on briefs.json
+	if (targetCommit.action === "brief" && targetCommit.scope && targetCommit.scope !== "global") {
+		const briefsPath = join(memDir, "briefs.json");
+		const currentRaw = existsSync(briefsPath) ? readFileSync(briefsPath, "utf8") : "{}\n";
+		let currentObj: Record<string, unknown>;
+		try {
+			currentObj = JSON.parse(currentRaw) as Record<string, unknown>;
+		} catch {
+			return { handled: true, ok: false, message: "briefs.json 损坏，已中止撤回；请先运行 `clue restore`。" };
+		}
+		const parentRaw = readFileAtGitRef(memDir, parentRef, "briefs.json");
+		let parentObj: Record<string, unknown> = {};
+		if (parentRaw) {
+			try {
+				parentObj = JSON.parse(parentRaw) as Record<string, unknown>;
+			} catch {
+				parentObj = {};
+			}
+		}
+
+		const nextObj: Record<string, unknown> = { ...currentObj };
+		if (Object.prototype.hasOwnProperty.call(parentObj, targetCommit.scope)) {
+			nextObj[targetCommit.scope] = parentObj[targetCommit.scope];
+		} else {
+			delete nextObj[targetCommit.scope];
+		}
+		const sorted: Record<string, unknown> = {};
+		for (const k of Object.keys(nextObj).sort()) sorted[k] = nextObj[k];
+		atomicWriteFileSync(briefsPath, `${JSON.stringify(sorted, null, 2)}\n`, { readOnly });
+		const res = commitMemoryGitStrict(
+			memDir,
+			`memory: undo ${targetCommit.shortSha} ([${targetCommit.scope}] brief)`,
+			[`Logical undo of ${targetCommit.sha} (${targetCommit.subject})`],
+			{
+				"Clue-Reverts": targetCommit.sha,
+				"Clue-Scope": targetCommit.scope,
+			},
+		);
+		if (!res.ok) {
+			atomicWriteFileSync(briefsPath, currentRaw, { readOnly });
+			return { handled: true, ok: false, message: `撤回提交失败（已自动回滚文件）：${res.error ?? "未知错误"}` };
+		}
+		return {
+			handled: true,
+			ok: true,
+			commit: res.sha ?? undefined,
+			message: `已撤回项目现状卡提交（${targetCommit.shortSha} ${targetCommit.subject}），生成回滚提交 ${res.sha ?? "(无变更)"}（历史完整保留）。`,
+		};
+	}
+
+	return { handled: false, ok: false, message: "" };
+}
+
+function undoCommitUnlocked(
 	memDir: string,
 	options?: { targetSha?: string; guardedFiles?: readonly string[]; restoreReadOnly?: boolean },
 ): { ok: boolean; message: string; commit?: string } {
 	const guarded = options?.guardedFiles ?? [];
 	const target = options?.targetSha?.trim() || "HEAD";
+	const readOnly = options?.restoreReadOnly === true;
 	try {
 		if (!existsSync(join(memDir, ".git")) || !hasHead(memDir)) {
 			return { ok: false, message: "记忆目录尚未初始化 Git，无可撤回记录。" };
 		}
+		const tampering = detectUnauthorizedChanges(memDir);
+		if (tampering.dirty) {
+			return {
+				ok: false,
+				message: `记忆文件有绕过 clue 的未提交改动（${tampering.files.join(", ")}），请先 \`clue restore\` 或 \`clue accept\` 再撤回。`,
+			};
+		}
 		if (countCommitsSince(memDir, null) <= 1) {
 			return { ok: false, message: "当前仅剩初始提交，为防止清空记忆，不允许继续 undo。" };
 		}
+
+		const raw = git(memDir, ["log", "-1", "--format=%H%x1f%aI%x1f%s%x1f%B%x1e", target]);
+		const parsed = parseRawCommitRecord(raw.split("\x1e")[0] ?? "");
+		if (parsed) {
+			const logical = tryLogicalUndo(memDir, parsed, readOnly);
+			if (logical.handled) {
+				return { ok: logical.ok, message: logical.message, commit: logical.commit };
+			}
+		}
+
+		// Fallback to git revert for non-structured / manual commits
 		if (guarded.length > 0) unlockFilesWritable(guarded);
 		const targetLine = git(memDir, ["log", "-1", "--oneline", target]);
 		execFileSync("git", ["-C", memDir, "revert", "--no-edit", target], { stdio: ["ignore", "pipe", "pipe"] });
@@ -332,33 +532,42 @@ export function undoMemoryCommit(
 		}
 		return { ok: false, message: `撤回失败：${err instanceof Error ? err.message : String(err)}` };
 	} finally {
-		if (options?.restoreReadOnly && guarded.length > 0) lockFilesReadOnly(guarded);
+		if (readOnly && guarded.length > 0) lockFilesReadOnly(guarded);
 	}
 }
 
-/** Revert every non-reverted memory commit belonging to a specific session (newest first). */
+export function undoMemoryCommit(
+	memDir: string,
+	options?: { targetSha?: string; guardedFiles?: readonly string[]; restoreReadOnly?: boolean },
+): { ok: boolean; message: string; commit?: string } {
+	return withMemoryLock(join(memDir, ".clue.lock"), () => undoCommitUnlocked(memDir, options));
+}
+
+/** Revert every non-reverted memory commit belonging to a specific session (newest first, conflict-free). */
 export function undoSessionCommits(
 	memDir: string,
 	session: string,
 	options?: { guardedFiles?: readonly string[]; restoreReadOnly?: boolean },
 ): { ok: boolean; message: string; reverted: number } {
 	if (!session.trim()) return { ok: false, message: "未检测到当前会话 ID，请使用 `clue undo` 撤回最近一条提交。", reverted: 0 };
-	const commits = queryMemoryCommits(memDir, { session, excludeReverted: true });
-	if (commits.length === 0) {
-		return { ok: false, message: "本次对话没有可撤回的记忆提交。", reverted: 0 };
-	}
-	const guarded = options?.guardedFiles ?? [];
-	let count = 0;
-	for (const c of [...commits].reverse()) {
-		const res = undoMemoryCommit(memDir, { targetSha: c.sha, guardedFiles: guarded, restoreReadOnly: false });
-		if (!res.ok) {
-			if (options?.restoreReadOnly && guarded.length > 0) lockFilesReadOnly(guarded);
-			return { ok: false, message: `已撤回 ${count} 条，但在撤回 ${c.shortSha} 时失败：${res.message}`, reverted: count };
+	return withMemoryLock(join(memDir, ".clue.lock"), () => {
+		const commits = queryMemoryCommits(memDir, { session, excludeReverted: true });
+		if (commits.length === 0) {
+			return { ok: false, message: "本次对话没有可撤回的记忆提交。", reverted: 0 };
 		}
-		count++;
-	}
-	if (options?.restoreReadOnly && guarded.length > 0) lockFilesReadOnly(guarded);
-	return { ok: true, message: `已整批撤回本次对话的 ${count} 条记忆提交（Git 历史完整保留）。`, reverted: count };
+		const guarded = options?.guardedFiles ?? [];
+		let count = 0;
+		for (const c of [...commits].reverse()) {
+			const res = undoCommitUnlocked(memDir, { targetSha: c.sha, guardedFiles: guarded, restoreReadOnly: false });
+			if (!res.ok) {
+				if (options?.restoreReadOnly && guarded.length > 0) lockFilesReadOnly(guarded);
+				return { ok: false, message: `已撤回 ${count} 条，但在撤回 ${c.shortSha} 时失败：${res.message}`, reverted: count };
+			}
+			count++;
+		}
+		if (options?.restoreReadOnly && guarded.length > 0) lockFilesReadOnly(guarded);
+		return { ok: true, message: `已整批撤回本次对话的 ${count} 条记忆提交（Git 历史完整保留）。`, reverted: count };
+	});
 }
 
 export const undoLastMemoryCommit = (

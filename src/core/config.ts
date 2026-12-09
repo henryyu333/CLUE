@@ -9,9 +9,11 @@ export interface ClueLimits {
 	titleChars: number;
 	/** Max characters for a memory's body text. */
 	bodyChars: number;
+	/** Max characters for a memory's applicability boundary ("when/where it applies"). */
+	boundaryChars: number;
 	/** Max characters combined for a project's 2-slot brief (goal + checkpoint). */
 	briefChars: number;
-	/** Max characters of pinned core text rendered inline in boot snapshot. */
+	/** Max characters of pinned core text rendered inline in boot snapshot (hard budget for new pins). */
 	bootCoreChars: number;
 	/** Max non-core memory titles listed in the boot TOC. */
 	bootIndexItems: number;
@@ -45,6 +47,8 @@ export interface ClueConfig {
 	autoRecall: boolean;
 	worktreeSuffixes: readonly string[];
 	workspaceRoots: readonly string[];
+	/** Optional remoteKey -> projectKey overrides to disambiguate colliding repository names across orgs. */
+	projectAliases: Readonly<Record<string, string>>;
 }
 
 export interface CluePaths {
@@ -52,6 +56,7 @@ export interface CluePaths {
 	memoriesPath: string;
 	briefsPath: string;
 	statsPath: string;
+	statsLockPath: string;
 	recallDbPath: string;
 	recallLockPath: string;
 	metaPath: string;
@@ -74,8 +79,9 @@ export interface CluePaths {
 export const DEFAULT_LIMITS: ClueLimits = {
 	titleChars: 48,
 	bodyChars: 420,
+	boundaryChars: 140,
 	briefChars: 240,
-	bootCoreChars: 800,
+	bootCoreChars: 1400,
 	bootIndexItems: 40,
 	dreamMaxDays: 14,
 	dreamMaxWrites: 15,
@@ -101,6 +107,7 @@ const GITIGNORE_LINES = [
 	"dismissed.json",
 	".clue.lock/",
 	".recall.lock/",
+	".stats.lock/",
 ];
 
 export function resolveClueHome(explicitHome?: string): string {
@@ -156,9 +163,11 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 	let limits: ClueLimits = { ...DEFAULT_LIMITS };
 	let projectWorkflows: readonly ProjectWorkflowRule[] = [];
 	let readOnlyGuard = true;
-	let autoRecall = true;
+	// Default false to preserve provider KV prefix cache; enable explicitly in clue.config.json if desired.
+	let autoRecall = false;
 	let worktreeSuffixes: readonly string[] = DEFAULT_WORKTREE_SUFFIXES;
 	let workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS;
+	let projectAliases: Record<string, string> = {};
 
 	if (existsSync(configFile)) {
 		try {
@@ -169,6 +178,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 				autoRecall: boolean;
 				worktreeSuffixes: string[];
 				workspaceRoots: string[];
+				projectAliases: Record<string, string>;
 			}>;
 			if (raw.limits) {
 				limits = { ...limits, ...raw.limits };
@@ -199,6 +209,13 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 			if (Array.isArray(raw.workspaceRoots) && raw.workspaceRoots.length > 0) {
 				workspaceRoots = raw.workspaceRoots.map(s => String(s).trim().toLowerCase()).filter(Boolean);
 			}
+			if (raw.projectAliases && typeof raw.projectAliases === "object" && !Array.isArray(raw.projectAliases)) {
+				for (const [k, v] of Object.entries(raw.projectAliases)) {
+					const cleanK = k.trim().toLowerCase();
+					const cleanV = String(v ?? "").trim().toLowerCase();
+					if (cleanK && cleanV) projectAliases[cleanK] = cleanV;
+				}
+			}
 		} catch {
 			// Fall back cleanly to defaults if user config JSON is malformed
 		}
@@ -212,6 +229,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 		autoRecall,
 		worktreeSuffixes,
 		workspaceRoots,
+		projectAliases,
 	};
 }
 
@@ -221,6 +239,7 @@ export function getCluePaths(home: string): CluePaths {
 		memoriesPath: join(home, "memories.jsonl"),
 		briefsPath: join(home, "briefs.json"),
 		statsPath: join(home, "stats.json"),
+		statsLockPath: join(home, ".stats.lock"),
 		recallDbPath: join(home, "recall.db"),
 		recallLockPath: join(home, ".recall.lock"),
 		metaPath: join(home, "clue.meta.json"),

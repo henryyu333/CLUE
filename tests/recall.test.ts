@@ -261,4 +261,46 @@ describe("cross-harness recall & redaction", () => {
 		expect(recallSessions(recallDb, { query: "title_noise_sentinel" })).toHaveLength(0);
 		expect(recallSessions(recallDb, { query: "title_noise_sentinel", includeNoise: true })).toHaveLength(1);
 	});
+
+	test("uses indexed CJK bigram FTS5 for 2-char Chinese recall and enforces project privacy fence", () => {
+		const alphaDir = join(fakeHome, ".claude", "projects", "-Users-alice-workspace-alpha");
+		const betaDir = join(fakeHome, ".claude", "projects", "-Users-alice-workspace-beta");
+		mkdirSync(alphaDir, { recursive: true });
+		mkdirSync(betaDir, { recursive: true });
+
+		writeFileSync(
+			join(alphaDir, "alpha-chat.jsonl"),
+			JSON.stringify({
+				type: "user",
+				cwd: "/Users/alice/workspace/alpha",
+				timestamp: "2026-12-08T10:00:00.000Z",
+				message: { role: "user", content: "今天排查窗口置顶异常和回滚策略" },
+			}),
+		);
+		writeFileSync(
+			join(betaDir, "beta-secret.jsonl"),
+			JSON.stringify({
+				type: "user",
+				cwd: "/Users/alice/workspace/beta",
+				timestamp: "2026-12-08T11:00:00.000Z",
+				message: { role: "user", content: "机密项目回滚方案和私有商业报价" },
+			}),
+		);
+
+		indexRecallSessions(recallDb, { homeDir: fakeHome, harness: "claude", rebuild: true });
+
+		// Verify bigram FTS5 table is populated
+		const db = new Database(recallDb, { readonly: true });
+		const biCount = (db.query("SELECT COUNT(*) AS n FROM messages_fts_bi").get() as { n: number }).n;
+		db.close();
+		expect(biCount).toBeGreaterThanOrEqual(2);
+
+		// 2-char CJK query scoped to project alpha must NOT leak beta's private conversation
+		const scoped = recallSessions(recallDb, { query: "回滚", project: "alpha" });
+		expect(scoped.map(h => h.project)).toEqual(["alpha"]);
+
+		// Explicit allProjects: true unlocks cross-project recall
+		const cross = recallSessions(recallDb, { query: "回滚", project: "alpha", allProjects: true });
+		expect(cross.map(h => h.project).sort()).toEqual(["alpha", "beta"]);
+	});
 });

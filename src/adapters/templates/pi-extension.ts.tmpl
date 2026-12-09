@@ -8,22 +8,31 @@ import {
 	describeCommitsSince,
 	detectInvoker,
 	ensureClueStorage,
+	evaluateMemoryHealth,
 	formatMemoryList,
+	formatProjectBrief,
 	getHeadSha,
 	getMemoriesByIds,
+	getProjectBrief,
+	getReadOnlyGuardedFiles,
 	isWorkerRole,
 	loadClueConfig,
 	noteHarnessSeen,
+	partitionBootMemories,
 	rememberMemory,
 	renderReceiptText,
+	resolveProjectIdentity,
 	resolveProjectKey,
 	searchMemories,
 	setMemoryArchived,
 	skippedBriefSlots,
+	undoMemoryCommit,
+	undoSessionCommits,
 	updateMemory,
 	updateProjectBrief,
 	type MemoryKind,
 } from "__CLUE_CORE__";
+import { indexRecallSessions, recallSessions, showSessionWindow, type RecallHarness } from "__CLUE_RECALL__";
 
 const HARNESS = "__HARNESS__";
 
@@ -100,8 +109,15 @@ export default function clueMemory(pi: HostApi) {
 			compactions,
 			sessionRef: sid ? `${HARNESS}:${sid}` : undefined,
 		});
-		if (!notice && prompt.trim()) {
-			const fb = buildProactiveFlashback(config, paths, prompt, resolveProjectKey(ctx.cwd, config.workspaceRoots), viewed, sid || undefined);
+		if (!notice && config.autoRecall && prompt.trim()) {
+			const fb = buildProactiveFlashback(
+				config,
+				paths,
+				prompt,
+				resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases),
+				viewed,
+				sid || undefined,
+			);
 			if (fb.notice) {
 				notice = fb.notice;
 				for (const item of fb.items) viewed.add(item.key);
@@ -138,7 +154,7 @@ export default function clueMemory(pi: HostApi) {
 				pi.sendUserMessage?.("收尾");
 				return;
 			}
-			const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots);
+			const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases);
 			const content =
 				sub === "dream"
 					? buildDreamPacket(config, paths)
@@ -155,7 +171,7 @@ export default function clueMemory(pi: HostApi) {
 	pi.registerTool({
 		name: "memory_get",
 		label: "Read memory by ID (clue)",
-		description: "Fetch full body and metadata for one or more memory IDs seen in the boot index.",
+		description: "Fetch full body, applicability boundary, and transcript evidence for one or more memory IDs seen in the boot index.",
 		loadMode: "discoverable",
 		approval: "read",
 		parameters: z.object({ ids: z.array(z.number()) }),
@@ -176,19 +192,137 @@ export default function clueMemory(pi: HostApi) {
 			query: z.string(),
 			kind: z.enum(["all", "preference", "decision", "pitfall"]).optional(),
 			scope: z.string().optional(),
+			pathHint: z.string().optional(),
 			limit: z.number().optional(),
 		}),
-		async execute(_id: string, params: { query: string; kind?: "all" | MemoryKind; scope?: string; limit?: number }, _s: unknown, _u: unknown, ctx: HostContext) {
-			const scope = params.scope?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots);
+		async execute(
+			_id: string,
+			params: { query: string; kind?: "all" | MemoryKind; scope?: string; pathHint?: string; limit?: number },
+			_s: unknown,
+			_u: unknown,
+			ctx: HostContext,
+		) {
+			const scope = params.scope?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases);
 			const rows = searchMemories(paths, {
 				query: params.query,
 				kind: params.kind ?? "all",
 				scope,
+				pathHint: params.pathHint,
 				limit: params.limit ?? 8,
 				recordUsage: Boolean(params.query.trim()),
 			});
 			for (const r of rows) viewed.add(`mem:${r.id}`);
 			return { content: [{ type: "text", text: rows.length ? formatMemoryList(rows) : "未检索到匹配的记忆。" }] };
+		},
+	});
+
+	pi.registerTool({
+		name: "memory_context",
+		label: "Inspect memory context (clue)",
+		description: "Return current project identity, project brief, pinned core memories, and memory store stats.",
+		loadMode: "discoverable",
+		approval: "read",
+		parameters: z.object({ project: z.string().optional() }),
+		async execute(_id: string, params: { project?: string }, _s: unknown, _u: unknown, ctx: HostContext) {
+			const identity = resolveProjectIdentity(ctx.cwd, config.workspaceRoots, config.projectAliases);
+			const projectKey = params.project?.trim().toLowerCase() || identity.projectKey;
+			const brief = getProjectBrief(paths.briefsPath, projectKey);
+			const health = evaluateMemoryHealth(config, paths);
+			const part = partitionBootMemories(config, paths, projectKey);
+			const m = health.metrics;
+			const out = [
+				`Project: ${projectKey ?? "global"}${identity.remoteKey ? ` (${identity.remoteKey})` : ""}`,
+				`Active: ${m.totalActive} (偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived})`,
+				`Pinned Budget: ${part.pinnedCharsUsed}/${config.limits.bootCoreChars} chars${part.pinnedOverflow > 0 ? ` (${part.pinnedOverflow} overflow)` : ""}`,
+				`Health: ${health.status}${health.reasons.length ? ` (${health.reasons.join("; ")})` : ""}`,
+				...(brief ? ["", "=== Brief ===", formatProjectBrief(brief)] : []),
+				...(part.core.length > 0 ? ["", "=== Core ===", ...part.core.map(x => `- [#${x.id}] ${x.body}`)] : []),
+			];
+			return { content: [{ type: "text", text: out.join("\n") }] };
+		},
+	});
+
+	pi.registerTool({
+		name: "memory_recall",
+		label: "Recall past conversations (clue)",
+		description:
+			"Search verbatim past conversations across all installed harnesses. Defaults to current project + global; set allProjects=true to search across other projects.",
+		loadMode: "discoverable",
+		approval: "read",
+		parameters: z.object({
+			query: z.string(),
+			harness: z.enum(["omp", "claude", "codex", "agy", "pi", "opencode", "hermes"]).optional(),
+			project: z.string().optional(),
+			allProjects: z.boolean().optional(),
+			since: z.string().optional(),
+			limit: z.number().optional(),
+		}),
+		async execute(
+			_id: string,
+			params: { query: string; harness?: RecallHarness; project?: string; allProjects?: boolean; since?: string; limit?: number },
+			_s: unknown,
+			_u: unknown,
+			ctx: HostContext,
+		) {
+			const projectKey = params.project?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases);
+			indexRecallSessions(paths.recallDbPath, {
+				harness: params.harness,
+				lockPath: paths.recallLockPath,
+				worktreeSuffixes: config.worktreeSuffixes,
+				workspaceRoots: config.workspaceRoots,
+			});
+			const hits = recallSessions(paths.recallDbPath, {
+				query: params.query,
+				harness: params.harness,
+				project: projectKey,
+				allProjects: params.allProjects === true,
+				since: params.since,
+				limit: params.limit ?? 8,
+			});
+			if (hits.length === 0) {
+				const hint = projectKey && !params.allProjects ? "（默认仅查本项目与全局；跨项目请传 allProjects: true）" : "";
+				return { content: [{ type: "text", text: `未检索到匹配 "${params.query}" 的历史原话。${hint}` }] };
+			}
+			const lines = hits.map(h => {
+				const shortId = h.sessionId.length > 26 ? h.sessionId.slice(0, 26) : h.sessionId;
+				return `[${shortId} | ${h.harness} | proj=${h.project} | #${h.seq} ${h.role} | ${h.ts.slice(0, 10)}]\n  标题: ${h.title}\n  原话: ${h.snippet}`;
+			});
+			return { content: [{ type: "text", text: `命中 ${hits.length} 条历史原话（可用 memory_show 展开）：\n\n${lines.join("\n\n")}` }] };
+		},
+	});
+
+	pi.registerTool({
+		name: "memory_show",
+		label: "Read past conversation window (clue)",
+		description: "Read verbatim messages around a sequence number from a recalled conversation.",
+		loadMode: "discoverable",
+		approval: "read",
+		parameters: z.object({
+			sessionId: z.string(),
+			around: z.number().optional(),
+			window: z.number().optional(),
+			offset: z.number().optional(),
+			limit: z.number().optional(),
+			full: z.boolean().optional(),
+		}),
+		async execute(
+			_id: string,
+			params: { sessionId: string; around?: number; window?: number; offset?: number; limit?: number; full?: boolean },
+		) {
+			indexRecallSessions(paths.recallDbPath, {
+				lockPath: paths.recallLockPath,
+				worktreeSuffixes: config.worktreeSuffixes,
+				workspaceRoots: config.workspaceRoots,
+			});
+			const res = showSessionWindow(paths.recallDbPath, {
+				idPrefix: params.sessionId,
+				around: params.around,
+				window: params.window,
+				offset: params.offset,
+				limit: params.limit,
+				full: params.full === true,
+			});
+			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},
 	});
 
@@ -199,23 +333,46 @@ export default function clueMemory(pi: HostApi) {
 	pi.registerTool({
 		name: "memory_remember",
 		label: "Save memory (clue)",
-		description: "Save a new personal memory directly and commit to Git (reversible anytime with undo).",
+		description: "Save a new personal memory directly and commit to Git (reversible anytime with memory_undo).",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({
 			kind: z.enum(["preference", "decision", "pitfall"]),
 			title: z.string(),
 			body: z.string(),
+			boundary: z.string().optional(),
+			paths: z.array(z.string()).optional(),
+			evidence: z.string().optional(),
 			scope: z.string().optional(),
 			tags: z.array(z.string()).optional(),
-			pinned: z.boolean().optional(),
 			source: z.string().optional(),
 		}),
-		async execute(_id: string, params: { kind: MemoryKind; title: string; body: string; scope?: string; tags?: string[]; pinned?: boolean; source?: string }, _s: unknown, _u: unknown, ctx: HostContext) {
-			const res = rememberMemory(config, paths, params, {
-				defaultScope: resolveProjectKey(ctx.cwd, config.workspaceRoots),
-				invoker: invokerOf(ctx),
-			});
+		async execute(
+			_id: string,
+			params: {
+				kind: MemoryKind;
+				title: string;
+				body: string;
+				boundary?: string;
+				paths?: string[];
+				evidence?: string;
+				scope?: string;
+				tags?: string[];
+				source?: string;
+			},
+			_s: unknown,
+			_u: unknown,
+			ctx: HostContext,
+		) {
+			const res = rememberMemory(
+				config,
+				paths,
+				{ ...params, pinned: false },
+				{
+					defaultScope: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases),
+					invoker: invokerOf(ctx),
+				},
+			);
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},
 	});
@@ -223,22 +380,40 @@ export default function clueMemory(pi: HostApi) {
 	pi.registerTool({
 		name: "memory_update",
 		label: "Update memory (clue)",
-		description: "Update an existing memory by ID and commit to Git.",
+		description: "Update an existing non-pinned memory by ID and commit to Git.",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({
 			id: z.number(),
 			title: z.string().optional(),
 			body: z.string().optional(),
+			boundary: z.string().optional(),
+			paths: z.array(z.string()).optional(),
+			evidence: z.string().optional(),
 			kind: z.enum(["preference", "decision", "pitfall"]).optional(),
 			scope: z.string().optional(),
 			tags: z.array(z.string()).optional(),
-			pinned: z.boolean().optional(),
 			source: z.string().optional(),
-			forcePin: z.boolean().optional(),
 		}),
-		async execute(_id: string, params: { id: number; title?: string; body?: string; kind?: MemoryKind; scope?: string; tags?: string[]; pinned?: boolean; source?: string; forcePin?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
-			const res = updateMemory(config, paths, params, { invoker: invokerOf(ctx) });
+		async execute(
+			_id: string,
+			params: {
+				id: number;
+				title?: string;
+				body?: string;
+				boundary?: string;
+				paths?: string[];
+				evidence?: string;
+				kind?: MemoryKind;
+				scope?: string;
+				tags?: string[];
+				source?: string;
+			},
+			_s: unknown,
+			_u: unknown,
+			ctx: HostContext,
+		) {
+			const res = updateMemory(config, paths, { ...params, forcePin: false }, { invoker: invokerOf(ctx) });
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},
 	});
@@ -246,19 +421,18 @@ export default function clueMemory(pi: HostApi) {
 	pi.registerTool({
 		name: "memory_forget",
 		label: "Archive memory (clue)",
-		description: "Archive (or restore) a memory by ID and commit to Git.",
+		description: "Archive (or restore) a non-pinned memory by ID and commit to Git.",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({
 			id: z.number(),
 			restore: z.boolean().optional(),
 			reason: z.string().optional(),
-			forcePin: z.boolean().optional(),
 		}),
-		async execute(_id: string, params: { id: number; restore?: boolean; reason?: string; forcePin?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
+		async execute(_id: string, params: { id: number; restore?: boolean; reason?: string }, _s: unknown, _u: unknown, ctx: HostContext) {
 			const res = setMemoryArchived(config, paths, params.id, !params.restore, {
 				invoker: invokerOf(ctx),
-				forcePin: params.forcePin,
+				forcePin: false,
 				reason: params.reason,
 			});
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
@@ -277,9 +451,15 @@ export default function clueMemory(pi: HostApi) {
 			checkpoint: z.string().optional(),
 			clear: z.boolean().optional(),
 		}),
-		async execute(_id: string, params: { project?: string; goal?: string; checkpoint?: string; clear?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
+		async execute(
+			_id: string,
+			params: { project?: string; goal?: string; checkpoint?: string; clear?: boolean },
+			_s: unknown,
+			_u: unknown,
+			ctx: HostContext,
+		) {
 			const res = updateProjectBrief(config, paths, params, {
-				defaultProject: resolveProjectKey(ctx.cwd, config.workspaceRoots),
+				defaultProject: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases),
 				skipSlots: skippedBriefSlots(config, ctx.cwd),
 				invoker: invokerOf(ctx),
 			});
@@ -296,10 +476,31 @@ export default function clueMemory(pi: HostApi) {
 		parameters: z.object({ json: z.boolean().optional() }),
 		async execute(_id: string, params: { json?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
 			const data = buildReceiptData(paths, {
-				project: resolveProjectKey(ctx.cwd, config.workspaceRoots),
+				project: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases),
 				session: sessionId(ctx) || undefined,
 			});
 			return { content: [{ type: "text", text: params.json ? JSON.stringify(data, null, 2) : renderReceiptText(data) }] };
+		},
+	});
+
+	pi.registerTool({
+		name: "memory_undo",
+		label: "Undo memory commit (clue)",
+		description: "Conflict-free logical undo of the last memory commit or all commits from this session.",
+		loadMode: "discoverable",
+		approval: "allow",
+		parameters: z.object({
+			scope: z.enum(["last", "session"]).optional(),
+			sha: z.string().optional(),
+		}),
+		async execute(_id: string, params: { scope?: "last" | "session"; sha?: string }, _s: unknown, _u: unknown, ctx: HostContext) {
+			const opts = { guardedFiles: getReadOnlyGuardedFiles(paths), restoreReadOnly: config.readOnlyGuard };
+			if (params.scope === "session" && !params.sha) {
+				const res = undoSessionCommits(paths.home, sessionId(ctx) || detectInvoker().session, opts);
+				return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
+			}
+			const res = undoMemoryCommit(paths.home, { targetSha: params.sha, ...opts });
+			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},
 	});
 }

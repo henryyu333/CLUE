@@ -16,7 +16,6 @@ import {
 	resolveProjectIdentity,
 	searchMemories,
 	setMemoryArchived,
-	setMemoryPinned,
 	skippedBriefSlots,
 	undoMemoryCommit,
 	undoSessionCommits,
@@ -60,7 +59,7 @@ function listTools(worker: boolean): McpToolDef[] {
 	const readTools: McpToolDef[] = [
 		{
 			name: "memory_get",
-			description: "Fetch full body and metadata for one or more memory IDs seen in the boot index.",
+			description: "Fetch full body, applicability boundary, and transcript evidence for one or more memory IDs seen in the boot index.",
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -83,6 +82,7 @@ function listTools(worker: boolean): McpToolDef[] {
 					query: { type: "string", description: 'Keywords or synonyms separated by |, e.g. "打包崩溃 | makensis"' },
 					kind: { type: "string", enum: ["all", "preference", "decision", "pitfall"] },
 					scope: { type: "string", description: 'Filter scope ("global" or a project key)' },
+					pathHint: { type: "string", description: "Optional current file/module path hint to boost path-scoped memories" },
 					cwd: { type: "string", description: "Working directory to infer current project scope" },
 					limit: { type: "number", description: "Max results (1-20, default 8)" },
 					includeArchived: { type: "boolean", description: "Include archived memories" },
@@ -103,13 +103,14 @@ function listTools(worker: boolean): McpToolDef[] {
 		{
 			name: "memory_recall",
 			description:
-				"Search verbatim past conversations across all installed AI harnesses (OMP, AGY, Claude Code, Codex, Pi, OpenCode, Hermes).",
+				"Search verbatim past conversations across all installed AI harnesses (OMP, AGY, Claude Code, Codex, Pi, OpenCode, Hermes). Defaults to current project + global for privacy; pass allProjects=true only when cross-project recall is explicitly needed.",
 			inputSchema: {
 				type: "object",
 				properties: {
-					query: { type: "string", description: "Search query in past conversations" },
+					query: { type: "string", description: "Search query in past conversations (fast indexed search for both CJK and English)" },
 					harness: { type: "string", enum: ["omp", "claude", "codex", "agy", "pi", "opencode", "hermes"] },
 					project: { type: "string", description: "Optional project key filter" },
+					allProjects: { type: "boolean", description: "Set true to search across other unrelated projects (default false)" },
 					cwd: { type: "string" },
 					since: { type: "string", description: 'Time window, e.g. "2d", "30d", or ISO date' },
 					limit: { type: "number", description: "Max results (1-30, default 8)" },
@@ -124,7 +125,7 @@ function listTools(worker: boolean): McpToolDef[] {
 			inputSchema: {
 				type: "object",
 				properties: {
-					sessionId: { type: "string", description: "Session ID or unique prefix from memory_recall" },
+					sessionId: { type: "string", description: "Session ID or unique prefix from memory_recall or memory evidence" },
 					around: { type: "number" },
 					window: { type: "number" },
 					offset: { type: "number" },
@@ -142,51 +143,58 @@ function listTools(worker: boolean): McpToolDef[] {
 		{
 			name: "memory_remember",
 			description:
-				"Save a new personal memory directly and commit to Git (reversible via memory_undo or memory_forget). Keep title crisp (6-24 chars) and body concise (1-3 sentences).",
+				"Save a new personal memory directly and commit to Git (reversible via memory_undo or memory_forget). Include `boundary` for preferences/rules that must not overgeneralize, and `evidence` (session#seq) when citing a specific conversation.",
 			inputSchema: {
 				type: "object",
 				properties: {
 					kind: { type: "string", enum: ["preference", "decision", "pitfall"] },
 					title: { type: "string", description: "Short 1-line title used in boot index and UI cards (<= 48 chars)" },
 					body: { type: "string", description: "Concise 1-3 sentence takeaway (root cause, rationale, or rule)" },
+					boundary: { type: "string", description: "Optional applicability boundary: when/where it applies or does NOT apply" },
+					paths: { type: "array", items: { type: "string" }, description: 'Optional file/topic scope hints, e.g. ["ui", "*.tsx"]' },
+					evidence: { type: "string", description: "Optional verbatim transcript pointer, e.g. agy:abc123#14" },
 					scope: { type: "string", description: '"global" or project key (defaults to global for preference, current project otherwise)' },
 					cwd: { type: "string" },
 					tags: { type: "array", items: { type: "string" }, description: "Optional short search aliases" },
-					pinned: { type: "boolean", description: "Pin to core boot context and protect against routine edits" },
 					source: { type: "string", description: "Optional provenance (session id, commit, or file)" },
+					session: { type: "string", description: "Optional explicit session ID override for multi-session MCP hosts" },
 				},
 				required: ["kind", "title", "body"],
 			},
 		},
 		{
 			name: "memory_update",
-			description: "Update an existing memory by ID and commit to Git. Pinned memories require forcePin: true.",
+			description:
+				"Update an existing non-pinned memory by ID and commit to Git. Pinned (📌) memories are protected against AI edits and can only be changed by the user via CLI.",
 			inputSchema: {
 				type: "object",
 				properties: {
 					id: { type: "number" },
 					title: { type: "string" },
 					body: { type: "string" },
+					boundary: { type: "string" },
+					paths: { type: "array", items: { type: "string" } },
+					evidence: { type: "string" },
 					kind: { type: "string", enum: ["preference", "decision", "pitfall"] },
 					scope: { type: "string" },
 					tags: { type: "array", items: { type: "string" } },
-					pinned: { type: "boolean" },
 					source: { type: "string" },
-					forcePin: { type: "boolean", description: "Required only when editing a pinned memory on explicit user request" },
+					session: { type: "string" },
 				},
 				required: ["id"],
 			},
 		},
 		{
 			name: "memory_forget",
-			description: "Archive a memory by ID (or restore it with restore: true) and commit to Git.",
+			description:
+				"Archive a non-pinned memory by ID (or restore it with restore: true) and commit to Git. Pinned (📌) memories cannot be archived via MCP.",
 			inputSchema: {
 				type: "object",
 				properties: {
 					id: { type: "number" },
 					restore: { type: "boolean", description: "Set true to unarchive a previously archived memory" },
 					reason: { type: "string" },
-					forcePin: { type: "boolean" },
+					session: { type: "string" },
 				},
 				required: ["id"],
 			},
@@ -202,6 +210,7 @@ function listTools(worker: boolean): McpToolDef[] {
 					goal: { type: "string", description: "What this project is aiming for (1 concise line)" },
 					checkpoint: { type: "string", description: "Where work currently stopped / next step (1 concise line)" },
 					clear: { type: "boolean" },
+					session: { type: "string" },
 				},
 			},
 		},
@@ -213,6 +222,7 @@ function listTools(worker: boolean): McpToolDef[] {
 				properties: {
 					cwd: { type: "string" },
 					project: { type: "string" },
+					session: { type: "string" },
 					since: { type: "string", description: 'Fallback window if no session id (e.g. "2h")' },
 					json: { type: "boolean", description: "Return structured JSON (schemaVersion: 2)" },
 				},
@@ -220,12 +230,13 @@ function listTools(worker: boolean): McpToolDef[] {
 		},
 		{
 			name: "memory_undo",
-			description: "Revert the last memory commit (or all commits from this session when scope='session').",
+			description: "Conflict-free logical undo of the last memory commit (or all commits from this session when scope='session').",
 			inputSchema: {
 				type: "object",
 				properties: {
 					scope: { type: "string", enum: ["last", "session"], description: 'Default: "last"' },
-					sha: { type: "string", description: "Optional specific commit SHA to revert" },
+					sha: { type: "string", description: "Optional specific commit SHA to undo" },
+					session: { type: "string" },
 				},
 			},
 		},
@@ -265,9 +276,10 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 	const worker = isWorkerRole();
 	const { config, paths } = resolveEnv(ctx);
 	const cwd = asStr(args.cwd) ?? ctx.defaultCwd ?? process.cwd();
-	const identity = resolveProjectIdentity(cwd, config.workspaceRoots);
+	const identity = resolveProjectIdentity(cwd, config.workspaceRoots, config.projectAliases);
 	const projectKey = asStr(args.project)?.toLowerCase() ?? identity.projectKey;
-	const invoker = { harness: ctx.harness || "mcp", session: ctx.session || "" };
+	const session = asStr(args.session) ?? ctx.session ?? "";
+	const invoker = { harness: ctx.harness || "mcp", session };
 
 	switch (name) {
 		case "memory_get": {
@@ -288,6 +300,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				query,
 				kind,
 				scope,
+				pathHint: asStr(args.pathHint),
 				limit,
 				includeArchived: asBool(args.includeArchived),
 				recordUsage: Boolean(query),
@@ -303,6 +316,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const out = [
 				`Project: ${projectKey ?? "global"}${identity.remoteKey ? ` (${identity.remoteKey})` : ""}`,
 				`Active: ${m.totalActive} (偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived})`,
+				`Pinned Budget: ${part.pinnedCharsUsed}/${config.limits.bootCoreChars} chars${part.pinnedOverflow > 0 ? ` (${part.pinnedOverflow} overflow)` : ""}`,
 				`Health: ${health.status}${health.reasons.length ? ` (${health.reasons.join("; ")})` : ""}`,
 				...(brief ? ["", "=== Brief ===", formatProjectBrief(brief)] : []),
 				...(part.core.length > 0 ? ["", "=== Core ===", ...part.core.map(x => `- [#${x.id}] ${x.body}`)] : []),
@@ -321,15 +335,20 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				workspaceRoots: config.workspaceRoots,
 			});
 			const limit = Math.max(1, Math.min(30, Math.floor(asNum(args.limit) ?? 8)));
+			const allProjects = asBool(args.allProjects);
 			const hits = recallSessions(paths.recallDbPath, {
 				query,
 				harness,
 				project: projectKey,
+				allProjects,
 				since: asStr(args.since),
 				limit,
 				includeNoise: asBool(args.includeNoise),
 			});
-			if (hits.length === 0) return toolText(`未检索到匹配 "${query}" 的历史原话。`);
+			if (hits.length === 0) {
+				const hint = projectKey && !allProjects ? "（当前默认仅检索本项目与全局对话；如需跨项目请传 allProjects: true）" : "";
+				return toolText(`未检索到匹配 "${query}" 的历史原话。${hint}`);
+			}
 			const lines = hits.map(h => {
 				const shortId = h.sessionId.length > 26 ? h.sessionId.slice(0, 26) : h.sessionId;
 				return `[${shortId} | ${h.harness} | proj=${h.project} | #${h.seq} ${h.role} | ${h.ts.slice(0, 10)}]\n  标题: ${h.title}\n  原话: ${h.snippet}`;
@@ -360,6 +379,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能写入记忆。", true);
 			const kind = asStr(args.kind)?.toLowerCase();
 			if (!isMemoryKind(kind)) return toolText("kind 必须是 preference | decision | pitfall。", true);
+			// Pinning is strictly a human CLI operation; AI writes create standard active memories.
 			const res = rememberMemory(
 				config,
 				paths,
@@ -367,9 +387,12 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					kind: kind as MemoryKind,
 					title: asStr(args.title) ?? "",
 					body: asStr(args.body) ?? "",
+					boundary: asStr(args.boundary),
+					paths: asStrArray(args.paths) ?? asStr(args.paths),
+					evidence: asStr(args.evidence),
 					scope: asStr(args.scope),
 					tags: asStrArray(args.tags) ?? asStr(args.tags),
-					pinned: typeof args.pinned === "boolean" ? args.pinned : undefined,
+					pinned: false,
 					source: asStr(args.source),
 				},
 				{ defaultScope: projectKey, invoker },
@@ -382,6 +405,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const id = asNum(args.id);
 			if (!id || !Number.isInteger(id)) return toolText("memory_update 需要整数 id。", true);
 			const kindRaw = asStr(args.kind)?.toLowerCase();
+			// Hardened security boundary: MCP callers can NEVER pass forcePin or alter pinned state.
 			const res = updateMemory(
 				config,
 				paths,
@@ -389,12 +413,14 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					id,
 					title: args.title !== undefined ? String(args.title) : undefined,
 					body: args.body !== undefined ? String(args.body) : undefined,
+					boundary: args.boundary !== undefined ? String(args.boundary) : undefined,
+					paths: asStrArray(args.paths) ?? (typeof args.paths === "string" ? args.paths : undefined),
+					evidence: args.evidence !== undefined ? String(args.evidence) : undefined,
 					kind: kindRaw && isMemoryKind(kindRaw) ? kindRaw : undefined,
 					scope: asStr(args.scope),
 					tags: asStrArray(args.tags) ?? (typeof args.tags === "string" ? args.tags : undefined),
-					pinned: typeof args.pinned === "boolean" ? args.pinned : undefined,
 					source: args.source !== undefined ? String(args.source) : undefined,
-					forcePin: asBool(args.forcePin),
+					forcePin: false,
 				},
 				{ invoker },
 			);
@@ -406,9 +432,10 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const id = asNum(args.id);
 			if (!id || !Number.isInteger(id)) return toolText("memory_forget 需要整数 id。", true);
 			const restore = asBool(args.restore);
+			// Hardened security boundary: MCP callers cannot archive pinned memories.
 			const res = setMemoryArchived(config, paths, id, !restore, {
 				invoker,
-				forcePin: asBool(args.forcePin),
+				forcePin: false,
 				reason: asStr(args.reason),
 			});
 			return toolText(res.message, !res.ok);
@@ -433,7 +460,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		case "memory_receipt": {
 			const data = buildReceiptData(paths, {
 				project: projectKey,
-				session: ctx.session || undefined,
+				session: session || undefined,
 				since: asStr(args.since),
 			});
 			return toolText(asBool(args.json) ? JSON.stringify(data, null, 2) : renderReceiptText(data));
@@ -445,18 +472,10 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const scope = asStr(args.scope)?.toLowerCase() ?? "last";
 			const sha = asStr(args.sha);
 			if (scope === "session" && !sha) {
-				const res = undoSessionCommits(paths.home, ctx.session ?? "", opts);
+				const res = undoSessionCommits(paths.home, session, opts);
 				return toolText(res.message, !res.ok);
 			}
 			const res = undoMemoryCommit(paths.home, { targetSha: sha, ...opts });
-			return toolText(res.message, !res.ok);
-		}
-
-		case "memory_pin": {
-			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能修改置顶状态。", true);
-			const id = asNum(args.id);
-			if (!id || !Number.isInteger(id)) return toolText("memory_pin 需要整数 id。", true);
-			const res = setMemoryPinned(config, paths, id, args.pinned !== false, { invoker });
 			return toolText(res.message, !res.ok);
 		}
 

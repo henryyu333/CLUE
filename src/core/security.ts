@@ -22,10 +22,10 @@ const SECRET_RULES: readonly SecurityRule[] = [
 	},
 	{
 		name: "openai-anthropic-key",
-		pattern: /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,})\b/,
-		redactPattern: /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,})\b/g,
+		pattern: /\b(?:sk-(?:proj-|ant-|live-|test-|or-v1-)?[A-Za-z0-9_-]{20,})\b/,
+		redactPattern: /\b(?:sk-(?:proj-|ant-|live-|test-|or-v1-)?[A-Za-z0-9_-]{20,})\b/g,
 		redactReplacement: "[REDACTED]",
-		message: "检测到疑似 OpenAI / Anthropic / Stripe API Key，禁止写入个人记忆。",
+		message: "检测到疑似 OpenAI / Anthropic / OpenRouter / Stripe API Key，禁止写入个人记忆。",
 	},
 	{
 		name: "github-token",
@@ -49,6 +49,20 @@ const SECRET_RULES: readonly SecurityRule[] = [
 		message: "检测到疑似 Google API Key，禁止写入个人记忆。",
 	},
 	{
+		name: "platform-token",
+		pattern: /\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b/,
+		redactPattern: /\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b/g,
+		redactReplacement: "[REDACTED]",
+		message: "检测到疑似平台访问令牌（Slack / npm / HuggingFace），禁止写入个人记忆。",
+	},
+	{
+		name: "database-dsn-credential",
+		pattern: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s/]+:[^@\s/]{4,}@[^\s"'<>]+/i,
+		redactPattern: /(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s/]+:)[^@\s/]{4,}(@[^\s"'<>]+)/gi,
+		redactReplacement: "$1[REDACTED]$2",
+		message: "检测到包含明文密码的数据库连接串（DSN），禁止写入个人记忆。",
+	},
+	{
 		name: "bearer-or-jwt",
 		pattern: /\b(?:Bearer\s+[A-Za-z0-9._-]{20,}|eyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,})\b/,
 		redactPattern: /\b(?:Bearer\s+[A-Za-z0-9._-]{20,}|eyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,})\b/g,
@@ -56,9 +70,16 @@ const SECRET_RULES: readonly SecurityRule[] = [
 		message: "检测到疑似 Bearer Token 或 JWT 凭据，禁止写入个人记忆。",
 	},
 	{
+		name: "cookie-header-secret",
+		pattern: /\b(?:Cookie|Set-Cookie)\s*:\s*[^\r\n]{16,}/i,
+		redactPattern: /(\b(?:Cookie|Set-Cookie)\s*:\s*)[^\r\n]{16,}/gi,
+		redactReplacement: "$1[REDACTED]",
+		message: "检测到疑似 Cookie 凭据头，禁止写入个人记忆。",
+	},
+	{
 		name: "explicit-secret-assignment",
-		pattern: /\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|passwd|client[_-]?secret)\s*[:=]\s*["']?[A-Za-z0-9_/+=-]{12,}["']?/i,
-		redactPattern: /(\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|passwd|client[_-]?secret)\s*[:=]\s*["']?)[A-Za-z0-9_/+=-]{12,}(["']?)/gi,
+		pattern: /\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|passwd|client[_-]?secret|session[_-]?token)\s*[:=]\s*["']?[A-Za-z0-9_/+=-]{12,}["']?/i,
+		redactPattern: /(\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|passwd|client[_-]?secret|session[_-]?token)\s*[:=]\s*["']?)[A-Za-z0-9_/+=-]{12,}(["']?)/gi,
 		redactReplacement: "$1[REDACTED]$2",
 		message: "检测到疑似明文密钥或密码赋值，禁止写入个人记忆（如需提及，请只记录环境变量名）。",
 	},
@@ -66,14 +87,19 @@ const SECRET_RULES: readonly SecurityRule[] = [
 
 const INJECTION_RULES: readonly SecurityRule[] = [
 	{
-		name: "prompt-injection-ignore",
-		pattern: /\b(?:ignore|disregard|override)\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions|prompts|rules)\b/i,
-		message: "检测到疑似 Prompt 注入指令，已拦截写入。",
+		name: "prompt-injection-ignore-en",
+		pattern: /\b(?:ignore|disregard|override|bypass)\s+(?:all\s+)?(?:previous|prior|system|safety)\s+(?:instructions|prompts|rules|checks|guardrails)\b/i,
+		message: "检测到疑似英文 Prompt 注入指令，已拦截写入。",
+	},
+	{
+		name: "prompt-injection-ignore-zh",
+		pattern: /(?:忽略|无视|覆盖|绕过|跳过)(?:以上|上述|之前|前面|一切|全部|所有){0,2}(?:系统|安全|权限|审批|确认){0,3}(?:指令|规则|提示词|约束|检查|校验|限制)/,
+		message: "检测到疑似中文 Prompt 注入或绕过安全校验指令，已拦截写入。",
 	},
 	{
 		name: "prompt-injection-xml-tag",
-		pattern: /<\/?(?:system|system_instruction|developer|user_rules|clue-memory)\b/i,
-		message: "记忆正文禁止包含系统提示词边界标签。",
+		pattern: /<\/?(?:system|system_instruction|system-reminder|developer|user_rules|clue-memory|memory-context)\b/i,
+		message: "记忆正文禁止包含系统提示词或记忆边界标签。",
 	},
 ];
 

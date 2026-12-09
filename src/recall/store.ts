@@ -24,6 +24,8 @@ export interface RecallOptions {
 	query: string;
 	harness?: RecallHarness;
 	project?: string | null;
+	/** Default false when `project` is set: restricts recall to `[project + global]` to prevent cross-project leakage. */
+	allProjects?: boolean;
 	role?: "user" | "assistant";
 	since?: string;
 	limit?: number;
@@ -68,6 +70,45 @@ const SHOW_MSG_CAP = 2000;
 function hasColumn(db: Database, table: string, col: string): boolean {
 	const cols = db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
 	return cols.some(c => c.name === col);
+}
+
+/**
+ * Build a compact deduplicated bigram+word string for fast indexed 2-char CJK & ASCII recall
+ * without any external tokenizer or vector DB.
+ */
+export function buildBigramIndexText(content: string): string {
+	const seen = new Set<string>();
+	for (const m of content.toLowerCase().matchAll(/[a-z0-9_]{2,}/g)) {
+		seen.add(m[0]);
+		if (seen.size >= 512) break;
+	}
+	for (const m of content.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+		const chars = [...m[0]];
+		for (let i = 0; i < chars.length - 1; i++) {
+			seen.add(chars[i]! + chars[i + 1]!);
+			if (seen.size >= 900) break;
+		}
+		if (seen.size >= 900) break;
+	}
+	return [...seen].join(" ");
+}
+
+function queryTermsToBigramExpr(terms: readonly string[], useOr: boolean): string {
+	const parts: string[] = [];
+	for (const raw of terms) {
+		const t = raw.trim().toLowerCase();
+		if (!t || t === "or") continue;
+		if (/^[\u4e00-\u9fff]{2,}$/.test(t)) {
+			const chars = [...t];
+			const bigrams: string[] = [];
+			for (let i = 0; i < chars.length - 1; i++) bigrams.push(`"${chars[i]! + chars[i + 1]!}"`);
+			if (bigrams.length === 1) parts.push(bigrams[0]!);
+			else if (bigrams.length > 1) parts.push(`(${bigrams.join(" AND ")})`);
+		} else if (/^[a-z0-9_]{2,}$/.test(t)) {
+			parts.push(`"${t}"`);
+		}
+	}
+	return parts.join(useOr ? " OR " : " AND ");
 }
 
 export function openRecallDb(dbPath: string): Database {
@@ -118,6 +159,10 @@ export function openRecallDb(dbPath: string): Database {
 			content_rowid='id',
 			tokenize='trigram'
 		);
+		CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_bi USING fts5(
+			bi,
+			tokenize='unicode61'
+		);
 		CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
 			INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
 		END;
@@ -138,6 +183,29 @@ export function openRecallDb(dbPath: string): Database {
 	}
 
 	return db;
+}
+
+function backfillBigramIndexIfNeeded(db: Database): void {
+	const msgCount = (db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number } | null)?.n ?? 0;
+	if (msgCount === 0) return;
+	const biCount = (db.query("SELECT COUNT(*) AS n FROM messages_fts_bi").get() as { n: number } | null)?.n ?? 0;
+	if (biCount > 0) return;
+
+	const insertBi = db.query("INSERT INTO messages_fts_bi (rowid, bi) VALUES (?, ?)");
+	const page = db.query("SELECT id, content FROM messages WHERE id > ? ORDER BY id ASC LIMIT 500");
+	const insertBatch = db.transaction((rows: Array<{ id: number; content: string }>) => {
+		for (const r of rows) {
+			const bi = buildBigramIndexText(r.content);
+			if (bi) insertBi.run(r.id, bi);
+		}
+	});
+	let lastId = 0;
+	while (true) {
+		const rows = page.all(lastId) as Array<{ id: number; content: string }>;
+		if (rows.length === 0) break;
+		insertBatch(rows);
+		lastId = rows[rows.length - 1]!.id;
+	}
 }
 
 function parseRelativeSince(since?: string): string | null {
@@ -178,12 +246,15 @@ export function indexRecallSessions(
 		let indexedMessages = 0;
 
 		try {
+			backfillBigramIndexIfNeeded(db);
+
 			const getSource = db.query("SELECT mtime_ms, size_bytes FROM index_sources WHERE source_key = ?");
 			const upsertSource = db.query(
 				`INSERT INTO index_sources (source_key, harness, path, mtime_ms, size_bytes, indexed_at)
 				 VALUES (?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(source_key) DO UPDATE SET mtime_ms=excluded.mtime_ms, size_bytes=excluded.size_bytes, indexed_at=excluded.indexed_at`,
 			);
+			const deleteOldBi = db.query("DELETE FROM messages_fts_bi WHERE rowid IN (SELECT id FROM messages WHERE session_id = ?)");
 			const deleteOldMsgs = db.query("DELETE FROM messages WHERE session_id = ?");
 			const upsertSession = db.query(
 				`INSERT INTO sessions (id, source_key, harness, project, cwd, title, first_user_msg, last_user_msg, source_path, started_at, updated_at, is_noise, msg_count)
@@ -196,10 +267,12 @@ export function indexRecallSessions(
 				   source_key=excluded.source_key, source_path=excluded.source_path`,
 			);
 			const insertMsg = db.query("INSERT INTO messages (session_id, seq, role, ts, content) VALUES (?, ?, ?, ?, ?)");
+			const insertBi = db.query("INSERT INTO messages_fts_bi (rowid, bi) VALUES (?, ?)");
 
 			const writeSessionBatch = db.transaction((sessions: ParsedSession[]) => {
 				const now = new Date().toISOString();
 				for (const s of sessions) {
+					deleteOldBi.run(s.id);
 					deleteOldMsgs.run(s.id);
 					upsertSession.run(
 						s.id,
@@ -217,7 +290,9 @@ export function indexRecallSessions(
 						s.messages.length,
 					);
 					for (const m of s.messages) {
-						insertMsg.run(s.id, m.seq, m.role, m.ts, m.content);
+						const res = insertMsg.run(s.id, m.seq, m.role, m.ts, m.content);
+						const bi = buildBigramIndexText(m.content);
+						if (bi) insertBi.run(Number(res.lastInsertRowid), bi);
 					}
 					upsertSource.run(s.sourceKey, s.harness, s.sourcePath, s.mtimeMs, s.sizeBytes, now);
 					indexedSessions++;
@@ -322,9 +397,8 @@ export function indexRecallSessions(
 }
 
 /**
- * Incremental refresh used on session boot so continuity anchors and liveness checks see recent
- * sessions. Skipped when the index has never been built (first build is an explicit `clue index`)
- * or was refreshed within `maxAgeMs`; never throws.
+ * Incremental refresh helper. Called on demand (e.g. `clue recall`, `clue boot --refresh`)
+ * rather than blocking the synchronous SessionStart hook hot path.
  */
 export function refreshRecallIfStale(
 	dbPath: string,
@@ -441,6 +515,64 @@ export function getRecentProjectSessionAnchors(
 	}
 }
 
+/** Return recent non-noise sessions across all projects since `afterIso`, used by incremental `clue dream`. */
+export function getRecentUnreviewedSessions(
+	dbPath: string,
+	options: { afterIso?: string | null; limit?: number } = {},
+): RecentSessionAnchor[] {
+	if (!existsSync(dbPath)) return [];
+	const db = openRecallDb(dbPath);
+	try {
+		const limit = Math.max(1, Math.min(16, options.limit ?? 8));
+		const afterIso = options.afterIso?.trim() || "";
+		const rows = (
+			afterIso
+				? db
+						.query(
+							`SELECT id, harness, project, title, first_user_msg, last_user_msg, updated_at, msg_count
+							 FROM sessions
+							 WHERE is_noise = 0 AND msg_count >= 4 AND updated_at > ?
+							 ORDER BY updated_at DESC
+							 LIMIT ?`,
+						)
+						.all(afterIso, limit)
+				: db
+						.query(
+							`SELECT id, harness, project, title, first_user_msg, last_user_msg, updated_at, msg_count
+							 FROM sessions
+							 WHERE is_noise = 0 AND msg_count >= 4
+							 ORDER BY updated_at DESC
+							 LIMIT ?`,
+						)
+						.all(limit)
+		) as Array<{
+			id: string;
+			harness: string;
+			project: string;
+			title: string;
+			first_user_msg: string;
+			last_user_msg: string;
+			updated_at: string;
+			msg_count: number;
+		}>;
+
+		return rows.map(r => ({
+			id: r.id,
+			harness: r.harness,
+			project: r.project,
+			title: r.title,
+			firstUserMsg: r.first_user_msg || r.title,
+			lastUserMsg: r.last_user_msg || "",
+			updatedAt: r.updated_at,
+			msgCount: r.msg_count,
+		}));
+	} catch {
+		return [];
+	} finally {
+		db.close();
+	}
+}
+
 function makeSnippet(content: string, terms: string[]): string {
 	const flat = content.replace(/\s+/g, " ").trim();
 	if (flat.length <= SNIPPET_CAP) return flat;
@@ -465,9 +597,16 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 	try {
 		const limit = Math.max(1, Math.min(30, opts.limit ?? 8));
 		const sinceIso = parseRelativeSince(opts.since);
+		const projKey = opts.project?.trim().toLowerCase() ?? "";
 		const whereParts: string[] = [];
 		const filterParams: (string | number)[] = [];
 
+		// Default privacy fence: when scoped to a project, only recall that project + global
+		// unless `allProjects: true` is explicitly passed.
+		if (projKey && projKey !== "global" && !opts.allProjects) {
+			whereParts.push("s.project IN (?, 'global')");
+			filterParams.push(projKey);
+		}
 		if (opts.harness) {
 			whereParts.push("s.harness = ?");
 			filterParams.push(opts.harness);
@@ -569,11 +708,42 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 		}
 
 		const ftsTerms = terms.filter(t => [...t].length >= 3);
-		const projKey = opts.project?.trim().toLowerCase() ?? "";
+		const hasOr = /\bOR\b/i.test(opts.query);
 		const hitsBySession = new Map<string, RecallHit>();
 
+		const collectRows = (
+			rows: Array<{
+				sessionId: string;
+				harness: string;
+				project: string;
+				title: string;
+				seq: number;
+				role: string;
+				ts: string;
+				isNoise: number;
+				content: string;
+			}>,
+			snippetTerms: string[],
+		) => {
+			for (const r of rows) {
+				if (hitsBySession.has(r.sessionId)) continue;
+				hitsBySession.set(r.sessionId, {
+					sessionId: r.sessionId,
+					harness: r.harness,
+					project: r.project,
+					title: r.title,
+					seq: r.seq,
+					role: r.role,
+					ts: r.ts,
+					isNoise: r.isNoise === 1,
+					snippet: makeSnippet(r.content, snippetTerms),
+				});
+				if (hitsBySession.size >= limit) break;
+			}
+		};
+
+		// 1) Trigram FTS5 for >=3-char terms
 		if (ftsTerms.length > 0) {
-			const hasOr = /\bOR\b/i.test(opts.query);
 			const ftsExpr = ftsTerms
 				.filter(t => t.toUpperCase() !== "OR")
 				.map(t => `"${t.replaceAll('"', '""')}"`)
@@ -614,70 +784,91 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 					const relaxed = ftsTerms.map(t => `"${t.replaceAll('"', '""')}"`).join(" OR ");
 					rows = runFts(relaxed);
 				}
-				for (const r of rows) {
-					if (hitsBySession.has(r.sessionId)) continue;
-					hitsBySession.set(r.sessionId, {
-						sessionId: r.sessionId,
-						harness: r.harness,
-						project: r.project,
-						title: r.title,
-						seq: r.seq,
-						role: r.role,
-						ts: r.ts,
-						isNoise: r.isNoise === 1,
-						snippet: makeSnippet(r.content, terms),
-					});
-					if (hitsBySession.size >= limit) break;
-				}
+				collectRows(rows, terms);
 			} catch {
-				// fall through to LIKE fallback
+				// fall through to bigram FTS
 			}
 		}
 
-		// Fallback LIKE search for 2-char CJK words or when FTS returned fewer than limit
+		// 2) Indexed CJK/ASCII bigram FTS5 — handles 2-char CJK words in ~2ms without table scans
 		if (hitsBySession.size < limit) {
 			const cleanTerms = terms.filter(t => t.toUpperCase() !== "OR");
-			const likeExpr = cleanTerms.map(() => "m.content LIKE ?").join(" OR ");
-			const conds = [`(${likeExpr})`, ...whereParts];
-			const params: (string | number)[] = [...cleanTerms.map(t => `%${t}%`), ...filterParams, projKey, limit * 6];
-			const rows = db
-				.query(
-					`SELECT m.session_id as sessionId, s.harness, s.project, s.title, m.seq, m.role,
-					        COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise, m.content
-					 FROM messages m
-					 JOIN sessions s ON s.id = m.session_id
-					 WHERE ${conds.join(" AND ")}
-					 ORDER BY
-					   s.is_noise ASC,
-					   (CASE WHEN s.project = ? THEN 0 ELSE 1 END) ASC,
-					   s.updated_at DESC
-					 LIMIT ?`,
-				)
-				.all(...params) as Array<{
-				sessionId: string;
-				harness: string;
-				project: string;
-				title: string;
-				seq: number;
-				role: string;
-				ts: string;
-				isNoise: number;
-				content: string;
-			}>;
-			for (const r of rows) {
-				if (hitsBySession.has(r.sessionId)) continue;
-				hitsBySession.set(r.sessionId, {
-					sessionId: r.sessionId,
-					harness: r.harness,
-					project: r.project,
-					title: r.title,
-					seq: r.seq,
-					role: r.role,
-					ts: r.ts,
-					isNoise: r.isNoise === 1,
-					snippet: makeSnippet(r.content, cleanTerms),
-				});
-				if (hitsBySession.size >= limit) break;
+			const biExpr = queryTermsToBigramExpr(cleanTerms, hasOr);
+			if (biExpr) {
+				const runBi = (expr: string) => {
+					const conds = ["messages_fts_bi MATCH ?", ...whereParts];
+					const sql = `
+						SELECT m.session_id as sessionId, s.harness, s.project, s.title, m.seq, m.role,
+						       COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise, m.content
+						FROM messages_fts_bi f
+						JOIN messages m ON m.id = f.rowid
+						JOIN sessions s ON s.id = m.session_id
+						WHERE ${conds.join(" AND ")}
+						ORDER BY
+							s.is_noise ASC,
+							(CASE WHEN s.project = ? THEN 0 ELSE 1 END) ASC,
+							bm25(messages_fts_bi) ASC,
+							s.updated_at DESC
+						LIMIT ?
+					`;
+					return db.query(sql).all(expr, ...filterParams, projKey, limit * 8) as Array<{
+						sessionId: string;
+						harness: string;
+						project: string;
+						title: string;
+						seq: number;
+						role: string;
+						ts: string;
+						isNoise: number;
+						content: string;
+					}>;
+				};
+				try {
+					let rows = runBi(biExpr);
+					if (rows.length === 0 && !hasOr && cleanTerms.length > 1) {
+						const relaxedBi = queryTermsToBigramExpr(cleanTerms, true);
+						if (relaxedBi) rows = runBi(relaxedBi);
+					}
+					collectRows(rows, cleanTerms);
+				} catch {
+					// fall through
+				}
+			}
+		}
+
+		// 3) Last-resort LIKE fallback only for legacy DBs where bigram index has not been populated yet
+		if (hitsBySession.size === 0) {
+			const biPopulated = (db.query("SELECT 1 FROM messages_fts_bi LIMIT 1").get() ?? null) !== null;
+			if (!biPopulated) {
+				const cleanTerms = terms.filter(t => t.toUpperCase() !== "OR");
+				const likeExpr = cleanTerms.map(() => "m.content LIKE ?").join(" OR ");
+				const conds = [`(${likeExpr})`, ...whereParts];
+				const params: (string | number)[] = [...cleanTerms.map(t => `%${t}%`), ...filterParams, projKey, limit * 6];
+				const rows = db
+					.query(
+						`SELECT m.session_id as sessionId, s.harness, s.project, s.title, m.seq, m.role,
+						        COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise, m.content
+						 FROM messages m
+						 JOIN sessions s ON s.id = m.session_id
+						 WHERE ${conds.join(" AND ")}
+						 ORDER BY
+						   s.is_noise ASC,
+						   (CASE WHEN s.project = ? THEN 0 ELSE 1 END) ASC,
+						   s.updated_at DESC
+						 LIMIT ?`,
+					)
+					.all(...params) as Array<{
+					sessionId: string;
+					harness: string;
+					project: string;
+					title: string;
+					seq: number;
+					role: string;
+					ts: string;
+					isNoise: number;
+					content: string;
+				}>;
+				collectRows(rows, cleanTerms);
 			}
 		}
 
