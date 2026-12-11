@@ -26,11 +26,12 @@ function shortExcerpt(text: string, maxLen: number): string {
 	return chars.length <= maxLen ? flat : `${chars.slice(0, maxLen).join("")}…`;
 }
 
-const BOOT_HEADER_MAIN =
-	"个人记忆快照（只读背景参考，优先级永远低于你此刻的明确指令、仓库实况与安全确认底线；遵守每条记忆的适用边界，不把局部偏好泛化到高风险操作）。按 ID 读正文：`memory_get` / `clue get`；查过往原话：`memory_recall` / `clue recall`；值得长期记住的新结论直接顺手用 `memory_remember` / `memory_update` / `memory_forget` / `memory_brief` 写入（自动提交、随时可撤回）。";
+const ID_RULE =
+	"记忆编号（如 #12）只用于调用记忆工具；对用户说话时不要用编号指代记忆（用户看不到编号对应的内容），直接用一句话写出那条记忆说了什么。";
 
-const BOOT_HEADER_WORKER =
-	"【只读执行窗格（CLUE_ROLE=worker）】以下记忆仅作背景与排障参考，不写入记忆；按 ID 读正文用 `memory_get` / `clue get`。";
+const BOOT_HEADER_MAIN = `个人记忆快照（只读背景参考，优先级永远低于你此刻的明确指令、仓库实况与安全确认底线；遵守每条记忆的适用边界，不把局部偏好泛化到高风险操作）。按 ID 读正文：\`memory_get\` / \`clue get\`；查过往原话：\`memory_recall\` / \`clue recall\`；值得长期记住的新结论直接顺手用 \`memory_remember\` / \`memory_update\` / \`memory_forget\` / \`memory_brief\` 写入（自动提交、随时可撤回）。${ID_RULE}`;
+
+const BOOT_HEADER_WORKER = `【只读执行窗格（CLUE_ROLE=worker）】以下记忆仅作背景与排障参考，不写入记忆；按 ID 读正文用 \`memory_get\` / \`clue get\`。${ID_RULE}`;
 
 /** Harnesses that worked before but have newer transcripts than their last clue hook call. */
 function staleHarnesses(paths: CluePaths): string[] {
