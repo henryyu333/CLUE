@@ -29,12 +29,27 @@ export interface Memory {
 	tags: string[];
 	pinned: boolean;
 	status: MemoryStatus;
+	superseded_by?: number;
 	source: string;
 	created_at: string;
 	updated_at: string;
 	boundary?: string;
 	paths?: string[];
 	evidence?: string;
+}
+
+export type MemoryBatchOperation =
+	| { type: "rescope"; id: number; toScope: string; reason?: string }
+	| { type: "supersede"; id: number; supersededBy: number; reason?: string }
+	| { type: "archive"; id: number; reason?: string };
+
+export interface MemoryBatchResult {
+	ok: boolean;
+	message: string;
+	applied: number;
+	skipped: string[];
+	commit?: string | null;
+	changedIds: number[];
 }
 
 /** A memory joined with its out-of-git usage telemetry. */
@@ -151,6 +166,8 @@ export function isMemoryKind(v: unknown): v is MemoryKind {
 export function normalizeMemory(raw: Record<string, unknown>): Memory {
 	const kind: MemoryKind = isMemoryKind(raw.kind) ? raw.kind : "decision";
 	const status: MemoryStatus = raw.status === "archived" ? "archived" : "active";
+	const supersededByNum = Number(raw.superseded_by);
+	const supersededBy = Number.isInteger(supersededByNum) && supersededByNum > 0 ? supersededByNum : undefined;
 	const boundary = typeof raw.boundary === "string" ? cleanLine(raw.boundary) : "";
 	const paths = normalizePaths(Array.isArray(raw.paths) ? (raw.paths as string[]) : typeof raw.paths === "string" ? raw.paths : []);
 	const evidence = typeof raw.evidence === "string" ? cleanLine(raw.evidence) : "";
@@ -167,6 +184,7 @@ export function normalizeMemory(raw: Record<string, unknown>): Memory {
 		created_at: typeof raw.created_at === "string" ? raw.created_at : "",
 		updated_at: typeof raw.updated_at === "string" ? raw.updated_at : "",
 	};
+	if (supersededBy) mem.superseded_by = supersededBy;
 	if (boundary) mem.boundary = boundary;
 	if (paths.length > 0) mem.paths = paths;
 	if (evidence) mem.evidence = evidence;
@@ -217,6 +235,7 @@ export function serializeMemories(rows: readonly Memory[]): string {
 		.map(r => {
 			const ordered: Record<string, unknown> = {};
 			for (const col of BASE_COLUMNS) ordered[col] = r[col];
+			if (r.superseded_by) ordered.superseded_by = r.superseded_by;
 			if (r.boundary) ordered.boundary = r.boundary;
 			if (r.paths && r.paths.length > 0) ordered.paths = r.paths;
 			if (r.evidence) ordered.evidence = r.evidence;
@@ -791,13 +810,13 @@ export function updateMemory(
 	});
 }
 
-/** Soft-archive (or restore) a memory by ID and commit to Git. */
+/** Soft-archive (or restore) a memory by ID and commit to Git. Supports `supersededBy` pointer. */
 export function setMemoryArchived(
 	config: ClueConfig,
 	paths: CluePaths,
 	id: number,
 	archived: boolean,
-	ctx: { invoker: InvokerInfo; forcePin?: boolean; reason?: string },
+	ctx: { invoker: InvokerInfo; forcePin?: boolean; reason?: string; supersededBy?: number },
 ): MemoryWriteResult {
 	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL };
 
@@ -818,26 +837,49 @@ export function setMemoryArchived(
 				message: `记忆 #${prev.id}（${prev.title}）已置顶保护，AI 不能直接归档；请用户本人在终端先 \`clue unpin ${prev.id}\` 或使用 \`--force-pin\`。`,
 			};
 		}
+
+		let supersededBy: number | undefined;
+		if (archived && ctx.supersededBy !== undefined) {
+			if (!Number.isInteger(ctx.supersededBy) || ctx.supersededBy <= 0) {
+				return { ok: false, message: `superseded_by 必须是正整数编号。` };
+			}
+			if (ctx.supersededBy === id) {
+				return { ok: false, message: `记忆 #${id} 不能被自己取代。` };
+			}
+			if (!rows.some(r => r.id === ctx.supersededBy)) {
+				return { ok: false, message: `取代目标记忆 #${ctx.supersededBy} 不存在。` };
+			}
+			supersededBy = ctx.supersededBy;
+		}
+
 		const targetStatus: MemoryStatus = archived ? "archived" : "active";
-		if (prev.status === targetStatus) {
+		if (prev.status === targetStatus && (!archived || prev.superseded_by === supersededBy)) {
 			return { ok: false, message: `记忆 #${prev.id} 已经是${archived ? "归档" : "活跃"}状态。` };
 		}
 		const next: Memory = { ...prev, status: targetStatus, updated_at: new Date().toISOString() };
+		if (archived && supersededBy) next.superseded_by = supersededBy;
+		else if (!archived) delete next.superseded_by;
+
 		const action = archived ? "archived" : "restored";
 		const verb = archived ? "归档" : "恢复";
+		const supersededNote = archived && supersededBy ? `（被 #${supersededBy} 取代）` : "";
+		const detailText = cleanLine(
+			[ctx.reason ?? "", archived && supersededBy ? `被 #${supersededBy} 取代` : ""].filter(Boolean).join("；"),
+		);
 		const commitRes = writeAndCommitMemories(
 			paths,
 			rows.map((r, i) => (i === idx ? next : r)),
 			config.readOnlyGuard,
-			`memory: ${archived ? "-" : "+"} #${next.id} ${verb} ${next.title}`,
-			ctx.reason ? [cleanLine(ctx.reason)] : [],
+			`memory: ${archived ? "-" : "+"} #${next.id} ${verb} ${next.title}${supersededNote}`,
+			detailText ? [detailText] : [],
 			{
 				"Clue-Action": action,
 				"Clue-Id": next.id,
 				"Clue-Kind": next.kind,
 				"Clue-Scope": next.scope,
 				"Clue-Title": next.title,
-				"Clue-Detail": ctx.reason ? cleanLine(ctx.reason).slice(0, 96) : undefined,
+				"Clue-Detail": detailText ? detailText.slice(0, 96) : undefined,
+				"Clue-Superseded-By": archived && supersededBy ? supersededBy : undefined,
 				"Clue-Harness": ctx.invoker.harness,
 				"Clue-Session": ctx.invoker.session,
 			},
@@ -848,7 +890,130 @@ export function setMemoryArchived(
 			ok: true,
 			memory: next,
 			commit: commitRes.sha,
-			message: `已${verb} #${next.id} ${next.title}${commitRes.sha ? ` (${commitRes.sha})` : ""}`,
+			message: `已${verb} #${next.id} ${next.title}${supersededNote}${commitRes.sha ? ` (${commitRes.sha})` : ""}`,
+		};
+	});
+}
+
+/**
+ * Apply an approved batch of tidy operations (rescope / supersede / archive) in ONE atomic Git commit,
+ * so `clue undo` / `memory_undo` can revert the entire batch cleanly without merge conflicts.
+ */
+export function applyMemoryBatch(
+	config: ClueConfig,
+	paths: CluePaths,
+	operations: readonly MemoryBatchOperation[],
+	ctx: { invoker: InvokerInfo; forcePin?: boolean; summary?: string },
+): MemoryBatchResult {
+	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL, applied: 0, skipped: [], changedIds: [] };
+	if (operations.length === 0) {
+		return { ok: false, message: "没有需要执行的整理操作。", applied: 0, skipped: [], changedIds: [] };
+	}
+
+	return withMemoryLock(paths.lockPath, () => {
+		const guardErr = checkWriteGuard(paths);
+		if (guardErr) return { ok: false, message: guardErr, applied: 0, skipped: [], changedIds: [] };
+
+		const strict = readMemoriesStrict(paths);
+		if (!strict.ok) return { ok: false, message: strict.message, applied: 0, skipped: [], changedIds: [] };
+
+		const rows = strict.rows.map(r => ({ ...r }));
+		const byId = new Map<number, Memory>(rows.map(r => [r.id, r]));
+		const now = new Date().toISOString();
+		const changedIds = new Set<number>();
+		const skipped: string[] = [];
+		const notes: string[] = [];
+
+		for (const op of operations) {
+			const row = byId.get(op.id);
+			if (!row) {
+				skipped.push(`#${op.id}: 不存在`);
+				continue;
+			}
+			if (row.pinned && !ctx.forcePin) {
+				skipped.push(`#${op.id}: 已置顶保护，跳过`);
+				continue;
+			}
+			if (op.type === "rescope") {
+				const toScope = normalizeScope(op.toScope, "");
+				if (!toScope) {
+					skipped.push(`#${op.id}: 目标 scope 为空`);
+					continue;
+				}
+				if (row.scope === toScope) {
+					skipped.push(`#${op.id}: 已在 ${toScope}`);
+					continue;
+				}
+				const prevScope = row.scope;
+				row.scope = toScope;
+				row.updated_at = now;
+				changedIds.add(row.id);
+				notes.push(`rescope #${row.id}: ${prevScope} -> ${toScope}`);
+			} else if (op.type === "supersede") {
+				if (!Number.isInteger(op.supersededBy) || op.supersededBy <= 0 || op.supersededBy === row.id || !byId.has(op.supersededBy)) {
+					skipped.push(`#${op.id}: 取代目标 #${op.supersededBy} 无效`);
+					continue;
+				}
+				if (row.status === "archived" && row.superseded_by === op.supersededBy) {
+					skipped.push(`#${op.id}: 已归档并指向 #${op.supersededBy}`);
+					continue;
+				}
+				row.status = "archived";
+				row.superseded_by = op.supersededBy;
+				row.updated_at = now;
+				changedIds.add(row.id);
+				notes.push(`supersede #${row.id} -> #${op.supersededBy}`);
+			} else if (op.type === "archive") {
+				if (row.status === "archived") {
+					skipped.push(`#${op.id}: 已归档`);
+					continue;
+				}
+				row.status = "archived";
+				row.updated_at = now;
+				changedIds.add(row.id);
+				notes.push(`archive #${row.id}`);
+			}
+		}
+
+		const idList = [...changedIds].sort((a, b) => a - b);
+		if (idList.length === 0) {
+			return {
+				ok: false,
+				message: `没有可执行的实质变更${skipped.length > 0 ? `（跳过：${skipped.join("；")}）` : ""}。`,
+				applied: 0,
+				skipped,
+				changedIds: [],
+			};
+		}
+
+		const summary = cleanLine(ctx.summary ?? `整理 ${idList.length} 条记忆`);
+		const commitRes = writeAndCommitMemories(
+			paths,
+			rows,
+			config.readOnlyGuard,
+			`memory: dream ${summary}`,
+			notes,
+			{
+				"Clue-Action": "dream-apply",
+				"Clue-Ids": idList.join(","),
+				"Clue-Scope": "global",
+				"Clue-Title": summary,
+				"Clue-Detail": notes.slice(0, 4).join("; ").slice(0, 96),
+				"Clue-Harness": ctx.invoker.harness,
+				"Clue-Session": ctx.invoker.session,
+			},
+		);
+		if (!commitRes.ok) {
+			return { ok: false, message: commitRes.message, applied: 0, skipped, changedIds: [] };
+		}
+
+		return {
+			ok: true,
+			applied: idList.length,
+			skipped,
+			commit: commitRes.sha,
+			changedIds: idList,
+			message: `已一次性整理 ${idList.length} 条记忆（#${idList.join(" #")}）${commitRes.sha ? ` (${commitRes.sha})` : ""}；随时可用 \`clue undo\` 一键撤回。`,
 		};
 	});
 }
@@ -913,7 +1078,12 @@ export function setMemoryPinned(
 
 export function formatMemoryDetail(m: MemoryWithStats): string {
 	const pin = m.pinned ? "📌 " : "";
-	const arch = m.status === "archived" ? " · 已归档" : "";
+	const arch =
+		m.status === "archived"
+			? m.superseded_by
+				? ` · 已归档（被 #${m.superseded_by} 取代）`
+				: " · 已归档"
+			: "";
 	const boundary = m.boundary ? `  边界：${m.boundary}` : "";
 	const paths = m.paths && m.paths.length > 0 ? `  范围：${m.paths.join(", ")}` : "";
 	const evidence = m.evidence ? `  原文：${m.evidence}` : "";

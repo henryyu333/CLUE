@@ -57,6 +57,8 @@ export interface RecentSessionAnchor {
 
 export interface ShowOptions {
 	idPrefix: string;
+	project?: string | null;
+	allProjects?: boolean;
 	around?: number;
 	window?: number;
 	offset?: number;
@@ -227,6 +229,7 @@ export function indexRecallSessions(
 		lockPath?: string;
 		worktreeSuffixes?: readonly string[];
 		workspaceRoots?: readonly string[];
+		projectAliases?: Readonly<Record<string, string>>;
 	} = {},
 ): IndexSummary {
 	const lockPath = options.lockPath ?? `${dbPath}.lock`;
@@ -303,6 +306,9 @@ export function indexRecallSessions(
 			const parseOpts = {
 				worktreeSuffixes: options.worktreeSuffixes,
 				workspaceRoots: options.workspaceRoots,
+				projectAliases: options.projectAliases,
+				projectCache: new Map<string, string>(),
+				homeDir,
 			};
 
 			// 1) File-based harnesses: AGY, Claude Code, Codex, OMP, pi
@@ -402,7 +408,13 @@ export function indexRecallSessions(
  */
 export function refreshRecallIfStale(
 	dbPath: string,
-	options: { lockPath: string; worktreeSuffixes?: readonly string[]; workspaceRoots?: readonly string[]; maxAgeMs?: number },
+	options: {
+		lockPath: string;
+		worktreeSuffixes?: readonly string[];
+		workspaceRoots?: readonly string[];
+		projectAliases?: Readonly<Record<string, string>>;
+		maxAgeMs?: number;
+	},
 ): void {
 	if (!existsSync(dbPath)) return;
 	try {
@@ -418,6 +430,7 @@ export function refreshRecallIfStale(
 			lockPath: options.lockPath,
 			worktreeSuffixes: options.worktreeSuffixes,
 			workspaceRoots: options.workspaceRoots,
+			projectAliases: options.projectAliases,
 		});
 	} catch {
 		// A busy or locked index just means stale anchors this time.
@@ -914,6 +927,16 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): {
 		}
 
 		const s = matches[0]!;
+		const projKey = opts.project?.trim().toLowerCase() ?? "";
+		if (projKey && projKey !== "global" && !opts.allProjects) {
+			const sessProj = (s.project || "global").trim().toLowerCase();
+			if (sessProj !== projKey && sessProj !== "global") {
+				return {
+					ok: false,
+					message: `会话 ${s.id} 属于其他项目（${s.project}），当前项目为 ${projKey}；如确需跨项目查看原话，请显式传 allProjects: true（CLI 传 --all-projects）。`,
+				};
+			}
+		}
 		let rows: Array<{ seq: number; role: string; ts: string; content: string }>;
 		if (typeof opts.around === "number" && Number.isFinite(opts.around)) {
 			const win = Math.max(1, Math.min(20, opts.window ?? 4));

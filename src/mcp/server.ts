@@ -1,15 +1,20 @@
 import {
+	buildDreamPacket,
+	buildDreamPlan,
 	buildReceiptData,
 	ensureClueStorage,
 	evaluateMemoryHealth,
+	executeDreamPlan,
 	formatMemoryList,
 	formatProjectBrief,
 	getMemoriesByIds,
 	getProjectBrief,
 	getReadOnlyGuardedFiles,
+	isHarnessInternalDir,
 	isMemoryKind,
 	isWorkerRole,
 	loadClueConfig,
+	markDreamDone,
 	partitionBootMemories,
 	rememberMemory,
 	renderReceiptText,
@@ -23,6 +28,7 @@ import {
 	updateProjectBrief,
 	type ClueConfig,
 	type CluePaths,
+	type MemoryBatchOperation,
 	type MemoryKind,
 } from "../core/index.ts";
 import { indexRecallSessions, recallSessions, showSessionWindow, type RecallHarness } from "../recall/index.ts";
@@ -121,11 +127,15 @@ function listTools(worker: boolean): McpToolDef[] {
 		},
 		{
 			name: "memory_show",
-			description: "Read verbatim messages around a sequence number from a recalled conversation.",
+			description:
+				"Read verbatim messages around a sequence number from a recalled conversation. Enforces the current project fence unless allProjects=true.",
 			inputSchema: {
 				type: "object",
 				properties: {
 					sessionId: { type: "string", description: "Session ID or unique prefix from memory_recall or memory evidence" },
+					project: { type: "string", description: "Optional project key override" },
+					cwd: { type: "string", description: "Working directory to resolve current project fence (pass workspace path in IDE/plugin hosts)" },
+					allProjects: { type: "boolean", description: "Set true to read a session from another project (default false)" },
 					around: { type: "number" },
 					window: { type: "number" },
 					offset: { type: "number" },
@@ -187,12 +197,13 @@ function listTools(worker: boolean): McpToolDef[] {
 		{
 			name: "memory_forget",
 			description:
-				"Archive a non-pinned memory by ID (or restore it with restore: true) and commit to Git. Pinned (📌) memories cannot be archived via MCP.",
+				"Archive a non-pinned memory by ID (optionally recording supersededBy) or restore it with restore: true. Pinned (📌) memories cannot be archived via MCP.",
 			inputSchema: {
 				type: "object",
 				properties: {
 					id: { type: "number" },
 					restore: { type: "boolean", description: "Set true to unarchive a previously archived memory" },
+					supersededBy: { type: "number", description: "Optional ID of the newer memory that supersedes this one" },
 					reason: { type: "string" },
 					session: { type: "string" },
 				},
@@ -240,6 +251,38 @@ function listTools(worker: boolean): McpToolDef[] {
 				},
 			},
 		},
+		{
+			name: "memory_dream",
+			description:
+				"Inspect or apply an actionable memory tidy plan (duplicates -> supersede, mis-scoped globals -> rescope, cold items -> archive) plus recent unreviewed sessions. Always show the plan and get user confirmation before calling action='apply'.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					action: { type: "string", enum: ["plan", "apply", "mark_done"], description: 'Default: "plan"' },
+					indices: { type: "array", items: { type: "number" }, description: "1-based action numbers from the plan to apply (omit to apply all)" },
+					operations: {
+						type: "array",
+						description: "Optional explicit batch operations to apply atomically",
+						items: {
+							type: "object",
+							properties: {
+								type: { type: "string", enum: ["rescope", "supersede", "archive"] },
+								id: { type: "number" },
+								toScope: { type: "string" },
+								supersededBy: { type: "number" },
+								reason: { type: "string" },
+							},
+							required: ["type", "id"],
+						},
+					},
+					markDone: { type: "boolean", description: "Record dream completion timestamp after applying" },
+					full: { type: "boolean", description: "Include all active memories in plan text" },
+					json: { type: "boolean", description: "Return structured JSON plan (schemaVersion: 2)" },
+					summary: { type: "string", description: "Optional summary when action='mark_done'" },
+					session: { type: "string" },
+				},
+			},
+		},
 	];
 
 	return [...readTools, ...writeTools];
@@ -275,8 +318,11 @@ function asStrArray(v: unknown): string[] | undefined {
 function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeContext) {
 	const worker = isWorkerRole();
 	const { config, paths } = resolveEnv(ctx);
-	const cwd = asStr(args.cwd) ?? ctx.defaultCwd ?? process.cwd();
-	const identity = resolveProjectIdentity(cwd, config.workspaceRoots, config.projectAliases);
+	const explicitCwd = asStr(args.cwd);
+	const fallbackCwd = ctx.defaultCwd ?? process.cwd();
+	const internalHostDir = !explicitCwd && isHarnessInternalDir(fallbackCwd);
+	const cwd = explicitCwd ?? fallbackCwd;
+	const identity = resolveProjectIdentity(cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 	const projectKey = asStr(args.project)?.toLowerCase() ?? identity.projectKey;
 	const session = asStr(args.session) ?? ctx.session ?? "";
 	const invoker = { harness: ctx.harness || "mcp", session };
@@ -313,8 +359,13 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const health = evaluateMemoryHealth(config, paths);
 			const part = partitionBootMemories(config, paths, projectKey);
 			const m = health.metrics;
+			const projectLabel = projectKey
+				? `${projectKey}${identity.remoteKey ? ` (${identity.remoteKey})` : ""}`
+				: internalHostDir
+					? "unknown (MCP 进程未附带工作目录，请传 cwd 或 project)"
+					: "global";
 			const out = [
-				`Project: ${projectKey ?? "global"}${identity.remoteKey ? ` (${identity.remoteKey})` : ""}`,
+				`Project: ${projectLabel}`,
 				`Active: ${m.totalActive} (偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived})`,
 				`Pinned Budget: ${part.pinnedCharsUsed}/${config.limits.bootCoreChars} chars${part.pinnedOverflow > 0 ? ` (${part.pinnedOverflow} overflow)` : ""}`,
 				`Health: ${health.status}${health.reasons.length ? ` (${health.reasons.join("; ")})` : ""}`,
@@ -327,15 +378,22 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		case "memory_recall": {
 			const query = asStr(args.query);
 			if (!query) return toolText("memory_recall 需要非空 query。", true);
+			const allProjects = asBool(args.allProjects);
+			if (internalHostDir && !projectKey && !allProjects) {
+				return toolText(
+					"当前 MCP 进程启动在插件目录，未附带工作区路径；请传 cwd（当前项目路径）或 project，或显式传 allProjects: true 进行跨项目检索。",
+					true,
+				);
+			}
 			const harness = asStr(args.harness)?.toLowerCase() as RecallHarness | undefined;
 			indexRecallSessions(paths.recallDbPath, {
 				harness,
 				lockPath: paths.recallLockPath,
 				worktreeSuffixes: config.worktreeSuffixes,
 				workspaceRoots: config.workspaceRoots,
+				projectAliases: config.projectAliases,
 			});
 			const limit = Math.max(1, Math.min(30, Math.floor(asNum(args.limit) ?? 8)));
-			const allProjects = asBool(args.allProjects);
 			const hits = recallSessions(paths.recallDbPath, {
 				query,
 				harness,
@@ -359,13 +417,17 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		case "memory_show": {
 			const sessionId = asStr(args.sessionId);
 			if (!sessionId) return toolText("memory_show 需要 sessionId。", true);
+			const allProjects = asBool(args.allProjects);
 			indexRecallSessions(paths.recallDbPath, {
 				lockPath: paths.recallLockPath,
 				worktreeSuffixes: config.worktreeSuffixes,
 				workspaceRoots: config.workspaceRoots,
+				projectAliases: config.projectAliases,
 			});
 			const res = showSessionWindow(paths.recallDbPath, {
 				idPrefix: sessionId,
+				project: projectKey ?? (internalHostDir ? "__global_only__" : null),
+				allProjects,
 				around: asNum(args.around),
 				window: asNum(args.window),
 				offset: asNum(args.offset),
@@ -379,6 +441,13 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能写入记忆。", true);
 			const kind = asStr(args.kind)?.toLowerCase();
 			if (!isMemoryKind(kind)) return toolText("kind 必须是 preference | decision | pitfall。", true);
+			const explicitScope = asStr(args.scope);
+			if (internalHostDir && kind !== "preference" && !explicitScope && !projectKey) {
+				return toolText(
+					"当前 MCP 进程启动在插件目录，未附带工作区路径；保存项目决定/踩坑请传 cwd（当前项目路径）或显式指定 scope（项目名或 \"global\"）。",
+					true,
+				);
+			}
 			// Pinning is strictly a human CLI operation; AI writes create standard active memories.
 			const res = rememberMemory(
 				config,
@@ -390,7 +459,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					boundary: asStr(args.boundary),
 					paths: asStrArray(args.paths) ?? asStr(args.paths),
 					evidence: asStr(args.evidence),
-					scope: asStr(args.scope),
+					scope: explicitScope,
 					tags: asStrArray(args.tags) ?? asStr(args.tags),
 					pinned: false,
 					source: asStr(args.source),
@@ -432,11 +501,13 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const id = asNum(args.id);
 			if (!id || !Number.isInteger(id)) return toolText("memory_forget 需要整数 id。", true);
 			const restore = asBool(args.restore);
+			const supersededBy = asNum(args.supersededBy);
 			// Hardened security boundary: MCP callers cannot archive pinned memories.
 			const res = setMemoryArchived(config, paths, id, !restore, {
 				invoker,
 				forcePin: false,
 				reason: asStr(args.reason),
+				supersededBy: supersededBy !== undefined ? Math.floor(supersededBy) : undefined,
 			});
 			return toolText(res.message, !res.ok);
 		}
@@ -477,6 +548,48 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			}
 			const res = undoMemoryCommit(paths.home, { targetSha: sha, ...opts });
 			return toolText(res.message, !res.ok);
+		}
+
+		case "memory_dream": {
+			const action = asStr(args.action)?.toLowerCase() ?? "plan";
+			if (action === "plan") {
+				if (asBool(args.json)) {
+					const plan = buildDreamPlan(config, paths);
+					return toolText(
+						JSON.stringify(
+							{
+								...plan.health,
+								schemaVersion: plan.schemaVersion,
+								actions: plan.actions,
+								unreviewedSessions: plan.unreviewedSessions,
+							},
+							null,
+							2,
+						),
+					);
+				}
+				return toolText(buildDreamPacket(config, paths, { full: asBool(args.full) }));
+			}
+			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能执行记忆整理。", true);
+			if (action === "mark_done") {
+				const meta = markDreamDone(paths, asStr(args.summary));
+				return toolText(`已记录本次记忆体检完成时间：${meta.lastDreamAt}`);
+			}
+			if (action === "apply") {
+				const indices = Array.isArray(args.indices)
+					? args.indices.map(Number).filter(n => Number.isInteger(n) && n > 0)
+					: undefined;
+				const operations = Array.isArray(args.operations) ? (args.operations as MemoryBatchOperation[]) : undefined;
+				const res = executeDreamPlan(config, paths, {
+					invoker,
+					indices,
+					operations,
+					markDone: asBool(args.markDone),
+					forcePin: false,
+				});
+				return toolText(res.message, !res.ok);
+			}
+			return toolText(`未知 dream action：${action}（可选：plan | apply | mark_done）。`, true);
 		}
 
 		default:

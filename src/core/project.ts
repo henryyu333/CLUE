@@ -2,7 +2,67 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { DEFAULT_WORKSPACE_ROOTS, type BriefSlot, type ClueConfig, type ProjectWorkflowRule } from "./config.ts";
+import {
+	DEFAULT_WORKSPACE_ROOTS,
+	DEFAULT_WORKTREE_SUFFIXES,
+	type BriefSlot,
+	type ClueConfig,
+	type ProjectWorkflowRule,
+} from "./config.ts";
+
+const HARNESS_INTERNAL_SUBDIRS = [
+	".gemini",
+	".claude",
+	".codex",
+	".hermes",
+	".omp",
+	".pi",
+	join(".config", "opencode"),
+	join(".local", "share", "clue"),
+] as const;
+
+/**
+ * Returns true when `cwd` sits inside an AI harness's internal config/plugin directory
+ * (e.g. `~/.gemini/config/plugins/clue`) rather than a user project workspace.
+ */
+export function isHarnessInternalDir(cwd: string, homeDir = homedir()): boolean {
+	const home = resolve(homeDir);
+	const resolvedCwd = resolve(cwd);
+	for (const rel of HARNESS_INTERNAL_SUBDIRS) {
+		const base = join(home, rel);
+		if (resolvedCwd === base || resolvedCwd.startsWith(`${base}/`) || resolvedCwd.startsWith(`${base}\\`)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function stripWorktreeSuffix(name: string, worktreeSuffixes: readonly string[] = DEFAULT_WORKTREE_SUFFIXES): string {
+	const lower = name.trim().toLowerCase();
+	if (!lower || worktreeSuffixes.length === 0) return lower;
+	const escaped = worktreeSuffixes.map(s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+	const re = new RegExp(`^([a-z0-9_][a-z0-9_-]*)-(?:${escaped})[0-9]*$`);
+	const m = lower.match(re);
+	return m ? m[1]! : lower;
+}
+
+/**
+ * For non-git directories nested under a non-workspace folder inside `$HOME` (e.g. `~/AIProjects/test`
+ * vs `~/workspace/TEST`), qualify with the parent folder name so unrelated same-name folders stay separate.
+ */
+export function disambiguateNonGitProjectKey(
+	resolvedCwd: string,
+	rawKey: string,
+	home: string,
+	rootNames: ReadonlySet<string>,
+): string {
+	const parent = dirname(resolvedCwd);
+	if (parent === home || parent === resolvedCwd) return rawKey;
+	if (!parent.startsWith(`${home}/`) && !parent.startsWith(`${home}\\`)) return rawKey;
+	const parentBase = basename(parent).trim().toLowerCase();
+	if (!parentBase || rootNames.has(parentBase) || parentBase.startsWith(".")) return rawKey;
+	return `${parentBase}/${rawKey}`;
+}
 
 export interface GitRemoteIdentity {
 	/** Normalized host/owner/repo key (e.g. "github.com/alice/clue"). */
@@ -59,13 +119,18 @@ export function resolveProjectIdentity(
 	cwd: string,
 	workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS,
 	projectAliases: Readonly<Record<string, string>> = {},
+	worktreeSuffixes: readonly string[] = DEFAULT_WORKTREE_SUFFIXES,
+	homeDir = homedir(),
 ): ProjectIdentity {
-	const home = resolve(homedir());
+	const home = resolve(homeDir);
 	const resolvedCwd = resolve(cwd);
 	const rootNames = new Set(workspaceRoots.map(r => r.toLowerCase()));
 	if (resolvedCwd === home) return { projectKey: null, remoteKey: null };
 	for (const r of rootNames) {
 		if (resolvedCwd === join(home, r)) return { projectKey: null, remoteKey: null };
+	}
+	if (isHarnessInternalDir(resolvedCwd, home) && !existsSync(join(resolvedCwd, ".git"))) {
+		return { projectKey: null, remoteKey: null };
 	}
 
 	let remoteKey: string | null = null;
@@ -101,18 +166,27 @@ export function resolveProjectIdentity(
 		// Fall back to directory name normalization outside git
 	}
 
-	const rawBase = basename(resolvedCwd).trim().toLowerCase();
+	const origBase = basename(resolvedCwd).trim();
+	const rawBase = origBase.toLowerCase();
 	if (!rawBase || rootNames.has(rawBase)) return { projectKey: null, remoteKey };
-	const dashIdx = rawBase.indexOf("-");
-	if (dashIdx > 0) {
+
+	const stripped = stripWorktreeSuffix(rawBase, worktreeSuffixes);
+	if (stripped !== rawBase && !rootNames.has(stripped)) {
+		return { projectKey: disambiguateNonGitProjectKey(resolvedCwd, stripped, home, rootNames), remoteKey };
+	}
+
+	// Walk hyphens right-to-left so `demo-app-feature` matches sibling `demo-app` before `demo`.
+	let dashIdx = rawBase.lastIndexOf("-");
+	while (dashIdx > 0) {
 		const prefix = rawBase.slice(0, dashIdx);
 		const sibling = join(dirname(resolvedCwd), prefix);
-		const siblingOrig = join(dirname(resolvedCwd), basename(resolvedCwd).slice(0, dashIdx));
+		const siblingOrig = join(dirname(resolvedCwd), origBase.slice(0, dashIdx));
 		if (existsSync(sibling) || existsSync(siblingOrig)) {
-			return { projectKey: prefix, remoteKey };
+			return { projectKey: disambiguateNonGitProjectKey(resolvedCwd, prefix, home, rootNames), remoteKey };
 		}
+		dashIdx = rawBase.lastIndexOf("-", dashIdx - 1);
 	}
-	return { projectKey: rawBase, remoteKey };
+	return { projectKey: disambiguateNonGitProjectKey(resolvedCwd, rawBase, home, rootNames), remoteKey };
 }
 
 /**
@@ -123,8 +197,10 @@ export function resolveProjectKey(
 	cwd: string,
 	workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS,
 	projectAliases: Readonly<Record<string, string>> = {},
+	worktreeSuffixes: readonly string[] = DEFAULT_WORKTREE_SUFFIXES,
+	homeDir = homedir(),
 ): string | null {
-	return resolveProjectIdentity(cwd, workspaceRoots, projectAliases).projectKey;
+	return resolveProjectIdentity(cwd, workspaceRoots, projectAliases, worktreeSuffixes, homeDir).projectKey;
 }
 
 /**

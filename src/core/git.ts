@@ -22,6 +22,7 @@ export interface ParsedMemoryCommit {
 	body: string;
 	action: string;
 	id?: number;
+	ids?: number[];
 	kind?: string;
 	scope: string;
 	title: string;
@@ -235,6 +236,13 @@ function parseRawCommitRecord(rec: string): ParsedMemoryCommit | null {
 	const action = trailerFirst(body, "Clue-Action");
 	const idStr = trailerFirst(body, "Clue-Id");
 	const idNum = idStr ? Number.parseInt(idStr, 10) : NaN;
+	const idsRaw = trailerFirst(body, "Clue-Ids");
+	const ids = idsRaw
+		? idsRaw
+				.split(",")
+				.map(s => Number.parseInt(s.trim(), 10))
+				.filter(n => Number.isInteger(n) && n > 0)
+		: undefined;
 
 	return {
 		sha,
@@ -244,6 +252,7 @@ function parseRawCommitRecord(rec: string): ParsedMemoryCommit | null {
 		body,
 		action,
 		id: Number.isInteger(idNum) ? idNum : undefined,
+		ids: ids && ids.length > 0 ? ids : undefined,
 		kind: trailerFirst(body, "Clue-Kind") || undefined,
 		scope: trailerFirst(body, "Clue-Scope") || "global",
 		title: trailerFirst(body, "Clue-Title") || subject.replace(/^memory:\s*/i, ""),
@@ -323,6 +332,7 @@ export function describeCommitsSince(memDir: string, sinceSha: string, filter?: 
 		pinned: "置顶",
 		unpinned: "取消置顶",
 		brief: "现状",
+		"dream-apply": "整理",
 	};
 	return commits
 		.map(c => {
@@ -377,8 +387,15 @@ function tryLogicalUndo(
 ): { handled: boolean; ok: boolean; message: string; commit?: string } {
 	const parentRef = `${targetCommit.sha}^`;
 
-	// 1. Single-record logical undo on memories.jsonl (100% conflict-free under interleaved concurrent writes)
-	if (MEMORY_RECORD_ACTIONS.has(targetCommit.action) && targetCommit.id !== undefined) {
+	// 1. Record-level logical undo on memories.jsonl (single record OR atomic dream batch; 100% conflict-free)
+	const targetIds =
+		targetCommit.action === "dream-apply" && targetCommit.ids && targetCommit.ids.length > 0
+			? targetCommit.ids
+			: MEMORY_RECORD_ACTIONS.has(targetCommit.action) && targetCommit.id !== undefined
+				? [targetCommit.id]
+				: [];
+
+	if (targetIds.length > 0) {
 		const memPath = join(memDir, "memories.jsonl");
 		const currentRaw = existsSync(memPath) ? readFileSync(memPath, "utf8") : "";
 		const current = parseJsonlById(currentRaw);
@@ -392,29 +409,38 @@ function tryLogicalUndo(
 
 		const parentRaw = readFileAtGitRef(memDir, parentRef, "memories.jsonl");
 		const parent = parentRaw !== null ? parseJsonlById(parentRaw) : { byId: new Map<number, string>(), corruptLine: null };
-		const prevLine = parent.byId.get(targetCommit.id);
 
 		const nextMap = new Map(current.byId);
-		if (prevLine === undefined) {
-			// Commit added this record -> remove only this ID
-			if (!nextMap.has(targetCommit.id)) {
-				return { handled: true, ok: false, message: `记忆 #${targetCommit.id} 已不存在，无需重复撤回。` };
+		let touched = 0;
+		for (const id of targetIds) {
+			const prevLine = parent.byId.get(id);
+			if (prevLine === undefined) {
+				if (nextMap.delete(id)) touched++;
+			} else if (nextMap.get(id) !== prevLine) {
+				nextMap.set(id, prevLine);
+				touched++;
 			}
-			nextMap.delete(targetCommit.id);
-		} else {
-			// Commit modified/archived/pinned this record -> restore only this ID's exact pre-commit line
-			nextMap.set(targetCommit.id, prevLine);
+		}
+		if (touched === 0) {
+			return {
+				handled: true,
+				ok: false,
+				message: targetIds.length === 1 ? `记忆 #${targetIds[0]} 已无需重复撤回。` : "该整理提交涉及的记忆已与提交前一致，无需重复撤回。",
+			};
 		}
 
 		const nextRaw = serializeJsonlById(nextMap);
 		atomicWriteFileSync(memPath, nextRaw, { readOnly });
+		const isBatch = targetIds.length > 1 || targetCommit.action === "dream-apply";
 		const res = commitMemoryGitStrict(
 			memDir,
-			`memory: undo ${targetCommit.shortSha} (#${targetCommit.id} ${targetCommit.title})`,
+			isBatch
+				? `memory: undo ${targetCommit.shortSha} (dream ${targetIds.length} items)`
+				: `memory: undo ${targetCommit.shortSha} (#${targetIds[0]} ${targetCommit.title})`,
 			[`Logical undo of ${targetCommit.sha} (${targetCommit.subject})`],
 			{
 				"Clue-Reverts": targetCommit.sha,
-				"Clue-Id": targetCommit.id,
+				...(isBatch ? { "Clue-Ids": targetIds.join(",") } : { "Clue-Id": targetIds[0] }),
 				"Clue-Scope": targetCommit.scope,
 			},
 		);

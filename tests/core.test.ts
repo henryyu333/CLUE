@@ -9,6 +9,7 @@ import {
 	acceptManualEdits,
 	buildBootSnapshot,
 	buildDreamPacket,
+	buildDreamPlan,
 	buildProactiveFlashback,
 	buildReceiptData,
 	buildTurnNotice,
@@ -20,10 +21,13 @@ import {
 	detectUnauthorizedChanges,
 	ensureClueStorage,
 	evaluateMemoryHealth,
+	executeDreamPlan,
+	formatMemoryDetail,
 	getHeadSha,
 	getMemoriesByIds,
 	getProjectBrief,
 	getReadOnlyGuardedFiles,
+	isHarnessInternalDir,
 	listActiveMemories,
 	loadClueConfig,
 	partitionBootMemories,
@@ -41,11 +45,13 @@ import {
 	setMemoryPinned,
 	skippedBriefSlots,
 	undoLastMemoryCommit,
+	undoMemoryCommit,
 	undoSessionCommits,
 	unlockFilesWritable,
 	updateMemory,
 	updateProjectBrief,
 } from "../src/core/index.ts";
+import { deriveProjectFromPath } from "../src/recall/parsers.ts";
 
 function makeTempStore(extraConfig?: Record<string, unknown>) {
 	const dir = mkdtempSync(join(tmpdir(), "clue-test-"));
@@ -672,5 +678,208 @@ describe("v0.10 hardening: conflict-free undo, corruption guard, pinned budget, 
 		expect(scanMemoryContent("Cookie: session_id=abcdef1234567890xyz").ok).toBe(false);
 		expect(redactSecrets("connect postgres://admin:supersecret99@db.internal:5432/prod")).toContain("[REDACTED]");
 		expect(redactSecrets("Cookie: session_id=abcdef1234567890xyz")).toContain("[REDACTED]");
+	});
+});
+
+describe("v0.11.0 project identity unification, superseded_by, actionable dream & Codex repair", () => {
+	test("ignores harness internal dirs, unifies hyphenated worktrees, and disambiguates non-git folders", () => {
+		const fakeHome = mkdtempSync(join(tmpdir(), "clue-proj-home-"));
+		try {
+			const agyPluginDir = join(fakeHome, ".gemini", "config", "plugins", "clue");
+			const wsTest = join(fakeHome, "workspace", "TEST");
+			const aiTest = join(fakeHome, "AIProjects", "test");
+			const appRepo = join(fakeHome, "workspace", "demo-app");
+			const appWorktree = join(fakeHome, "workspace", "demo-app-fix");
+			mkdirSync(agyPluginDir, { recursive: true });
+			mkdirSync(wsTest, { recursive: true });
+			mkdirSync(aiTest, { recursive: true });
+			mkdirSync(appRepo, { recursive: true });
+			mkdirSync(appWorktree, { recursive: true });
+
+			// Harness internal plugin directory must NEVER resolve as project "clue"
+			expect(isHarnessInternalDir(agyPluginDir, fakeHome)).toBe(true);
+			expect(resolveProjectIdentity(agyPluginDir, undefined, {}, undefined, fakeHome).projectKey).toBeNull();
+			expect(deriveProjectFromPath(agyPluginDir, undefined, undefined, {}, undefined, fakeHome)).toBe("global");
+
+			// Same-basename non-git folders under different non-workspace parents stay separate
+			const wsTestKey = resolveProjectIdentity(wsTest, undefined, {}, undefined, fakeHome).projectKey;
+			const aiTestKey = resolveProjectIdentity(aiTest, undefined, {}, undefined, fakeHome).projectKey;
+			expect(wsTestKey).toBe("test");
+			expect(aiTestKey).toBe("aiprojects/test");
+			expect(deriveProjectFromPath(aiTest, undefined, undefined, {}, undefined, fakeHome)).toBe("aiprojects/test");
+
+			// Hyphenated worktree collapses to primary repo key both live and during indexing
+			expect(resolveProjectIdentity(appWorktree, undefined, {}, undefined, fakeHome).projectKey).toBe("demo-app");
+			expect(deriveProjectFromPath(appWorktree, undefined, undefined, {}, undefined, fakeHome)).toBe("demo-app");
+			// Even when the directory has since been deleted, suffix stripping still matches
+			const goneWorktree = join(fakeHome, "workspace", "demo-app-fix2");
+			expect(deriveProjectFromPath(goneWorktree, undefined, undefined, {}, undefined, fakeHome)).toBe("demo-app");
+		} finally {
+			rmSync(fakeHome, { recursive: true, force: true });
+		}
+	});
+
+	test("records superseded_by on archive, validates target, and clears it on restore", () => {
+		const { config, paths, cleanup } = makeTempStore();
+		try {
+			const oldMem = rememberMemory(
+				config,
+				paths,
+				{ kind: "preference", title: "旧构建偏好", body: "旧版使用脚本 A 打包。" },
+				{ invoker: INV },
+			);
+			const newMem = rememberMemory(
+				config,
+				paths,
+				{ kind: "preference", title: "新构建偏好", body: "新版统一用脚本 B 打包。" },
+				{ invoker: INV },
+			);
+			expect(oldMem.ok && newMem.ok).toBe(true);
+
+			// Invalid targets rejected
+			expect(setMemoryArchived(config, paths, 1, true, { invoker: INV, supersededBy: 1 }).ok).toBe(false);
+			expect(setMemoryArchived(config, paths, 1, true, { invoker: INV, supersededBy: 999 }).ok).toBe(false);
+
+			const sup = setMemoryArchived(config, paths, 1, true, { invoker: INV, supersededBy: 2, reason: "已被新方案替代" });
+			expect(sup.ok).toBe(true);
+			expect(sup.memory?.superseded_by).toBe(2);
+			expect(sup.message).toContain("被 #2 取代");
+
+			const reloaded = getMemoriesByIds(paths, [1], false);
+			expect(reloaded[0]?.superseded_by).toBe(2);
+			expect(formatMemoryDetail(reloaded[0]!)).toContain("被 #2 取代");
+
+			// Restoring clears superseded_by
+			const restored = setMemoryArchived(config, paths, 1, false, { invoker: INV });
+			expect(restored.ok).toBe(true);
+			expect(readMemories(paths).find(r => r.id === 1)?.superseded_by).toBeUndefined();
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("dream builds actionable rescope/supersede plan, applies atomically, and batch-undoes conflict-free", () => {
+		const { config, paths, cleanup } = makeTempStore();
+		try {
+			// Seed a known project ("aurora") and a mis-scoped global pitfall pointing to aurora
+			rememberMemory(
+				config,
+				paths,
+				{ kind: "decision", scope: "aurora", title: "aurora 使用统一构建管线", body: "aurora 全平台走单一构建入口。" },
+				{ invoker: INV },
+			);
+			rememberMemory(
+				config,
+				paths,
+				{
+					kind: "pitfall",
+					scope: "global",
+					title: "aurora 签名缓存失效导致报错",
+					body: "在 aurora 打包签名时会遇到旧缓存失效，需要重置钥匙串。",
+					tags: ["aurora", "codesign"],
+				},
+				{ invoker: INV },
+			);
+			// Two near-duplicate decisions in scope "aurora" (similarity between 0.52 and 0.78)
+			rememberMemory(
+				config,
+				paths,
+				{
+					kind: "decision",
+					scope: "aurora",
+					title: "aurora 窗口渲染统一走 GPU 图层合成方案",
+					body: "aurora 窗口渲染统一走 GPU 图层合成方案，避免透明背景在缩放动画期间闪烁。",
+				},
+				{ invoker: INV },
+			);
+			rememberMemory(
+				config,
+				paths,
+				{
+					kind: "decision",
+					scope: "aurora",
+					title: "aurora 窗口渲染统一走 GPU 图层合成方案（补充边界）",
+					body: "aurora 窗口渲染统一走 GPU 图层合成方案，避免透明背景在缩放动画期间闪烁，并记录低配显卡回退路径与诊断日志。",
+				},
+				{ invoker: INV },
+			);
+
+			const plan = buildDreamPlan(config, paths);
+			expect(plan.actions.some(a => a.type === "rescope" && a.id === 2 && a.toScope === "aurora")).toBe(true);
+			expect(plan.actions.some(a => a.type === "supersede" && (a.id === 3 || a.id === 4))).toBe(true);
+
+			const applied = executeDreamPlan(config, paths, { invoker: INV, markDone: true });
+			expect(applied.ok).toBe(true);
+			expect(applied.changedIds.length).toBeGreaterThanOrEqual(2);
+			const dreamSha = applied.commit!;
+
+			const afterDream = readMemories(paths);
+			expect(afterDream.find(r => r.id === 2)?.scope).toBe("aurora");
+			const archivedDup = afterDream.find(r => (r.id === 3 || r.id === 4) && r.status === "archived");
+			expect(archivedDup?.superseded_by).not.toBeUndefined();
+
+			// Interleaved write after dream-apply from another session
+			const extra = rememberMemory(
+				config,
+				paths,
+				{ kind: "preference", title: "并发新增保留", body: "这条在整理之后写入，撤回整理时不能丢失。" },
+				{ invoker: { harness: "omp", session: "other-sess" } },
+			);
+			expect(extra.ok).toBe(true);
+
+			// Conflict-free logical undo of the entire dream batch must restore IDs 2 & dup while keeping extra (#5)
+			const undone = undoMemoryCommit(paths.home, {
+				targetSha: dreamSha,
+				guardedFiles: getReadOnlyGuardedFiles(paths),
+				restoreReadOnly: config.readOnlyGuard,
+			});
+			expect(undone.ok).toBe(true);
+			const afterUndo = readMemories(paths);
+			expect(afterUndo.find(r => r.id === 2)?.scope).toBe("global");
+			expect(afterUndo.find(r => r.id === archivedDup!.id)?.status).toBe("active");
+			expect(afterUndo.find(r => r.id === extra.memory!.id)?.title).toBe("并发新增保留");
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("Codex adapter repairs broken [mcp_servers.clue] block with backup, and AGY/Hermes install cleanly", () => {
+		const fakeHome = mkdtempSync(join(tmpdir(), "clue-adapter-"));
+		try {
+			const codexDir = join(fakeHome, ".codex");
+			const codexToml = join(codexDir, "config.toml");
+			mkdirSync(codexDir, { recursive: true });
+			writeFileSync(
+				codexToml,
+				'[model]\nname = "gpt-5"\n\n[mcp_servers.clue]\ncommand = "/broken/old/clue"\nargs = ["wrong"]\n\n[mcp_servers.other]\ncommand = "/usr/bin/other"\n',
+				"utf8",
+			);
+
+			const repaired = installHarnessAdapter({ target: "codex", homeDir: fakeHome, clueBin: "/opt/bin/clue" });
+			expect(repaired.ok).toBe(true);
+			expect(repaired.changes.some(c => c.startsWith("backup "))).toBe(true);
+			expect(repaired.changes.some(c => c.startsWith("repair clue MCP"))).toBe(true);
+			const updatedToml = readFileSync(codexToml, "utf8");
+			expect(updatedToml).toContain('command = "/opt/bin/clue"');
+			expect(updatedToml).toContain('args = ["mcp"]');
+			expect(updatedToml).toContain('CLUE_HARNESS = "codex"');
+			expect(updatedToml).toContain('[mcp_servers.other]');
+
+			// Second install must be idempotent (no repair, no new backup)
+			const second = installHarnessAdapter({ target: "codex", homeDir: fakeHome, clueBin: "/opt/bin/clue" });
+			expect(second.changes.some(c => c.includes("clue MCP"))).toBe(false);
+
+			// AGY and Hermes installs
+			const agyRes = installHarnessAdapter({ target: "agy", homeDir: fakeHome, clueBin: "/opt/bin/clue" });
+			expect(agyRes.ok).toBe(true);
+			expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "clue", "mcp_config.json"))).toBe(true);
+
+			const hermesRes = installHarnessAdapter({ target: "hermes", homeDir: fakeHome, clueBin: "/opt/bin/clue" });
+			expect(hermesRes.ok).toBe(true);
+			expect(existsSync(join(fakeHome, ".hermes", "skills", "clue", "SKILL.md"))).toBe(true);
+			expect(hermesRes.notes.join("\n")).toContain("config.yaml");
+		} finally {
+			rmSync(fakeHome, { recursive: true, force: true });
+		}
 	});
 });

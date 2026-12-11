@@ -2,6 +2,7 @@
 import {
 	buildBootSnapshot,
 	buildDreamPacket,
+	buildDreamPlan,
 	buildProactiveFlashback,
 	buildReceiptData,
 	buildTurnNotice,
@@ -9,6 +10,7 @@ import {
 	detectInvoker,
 	ensureClueStorage,
 	evaluateMemoryHealth,
+	executeDreamPlan,
 	formatMemoryList,
 	formatProjectBrief,
 	getHeadSha,
@@ -17,6 +19,7 @@ import {
 	getReadOnlyGuardedFiles,
 	isWorkerRole,
 	loadClueConfig,
+	markDreamDone,
 	noteHarnessSeen,
 	partitionBootMemories,
 	rememberMemory,
@@ -30,6 +33,7 @@ import {
 	undoSessionCommits,
 	updateMemory,
 	updateProjectBrief,
+	type MemoryBatchOperation,
 	type MemoryKind,
 } from "__CLUE_CORE__";
 import { indexRecallSessions, recallSessions, showSessionWindow, type RecallHarness } from "__CLUE_RECALL__";
@@ -264,12 +268,15 @@ export default function clueMemory(pi: HostApi) {
 			_u: unknown,
 			ctx: HostContext,
 		) {
-			const projectKey = params.project?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases);
+			const projectKey =
+				params.project?.trim().toLowerCase() ||
+				resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			indexRecallSessions(paths.recallDbPath, {
 				harness: params.harness,
 				lockPath: paths.recallLockPath,
 				worktreeSuffixes: config.worktreeSuffixes,
 				workspaceRoots: config.workspaceRoots,
+				projectAliases: config.projectAliases,
 			});
 			const hits = recallSessions(paths.recallDbPath, {
 				query: params.query,
@@ -294,11 +301,12 @@ export default function clueMemory(pi: HostApi) {
 	pi.registerTool({
 		name: "memory_show",
 		label: "Read past conversation window (clue)",
-		description: "Read verbatim messages around a sequence number from a recalled conversation.",
+		description: "Read verbatim messages around a sequence number from a recalled conversation. Enforces current project fence unless allProjects=true.",
 		loadMode: "discoverable",
 		approval: "read",
 		parameters: z.object({
 			sessionId: z.string(),
+			allProjects: z.boolean().optional(),
 			around: z.number().optional(),
 			window: z.number().optional(),
 			offset: z.number().optional(),
@@ -307,15 +315,30 @@ export default function clueMemory(pi: HostApi) {
 		}),
 		async execute(
 			_id: string,
-			params: { sessionId: string; around?: number; window?: number; offset?: number; limit?: number; full?: boolean },
+			params: {
+				sessionId: string;
+				allProjects?: boolean;
+				around?: number;
+				window?: number;
+				offset?: number;
+				limit?: number;
+				full?: boolean;
+			},
+			_s: unknown,
+			_u: unknown,
+			ctx: HostContext,
 		) {
 			indexRecallSessions(paths.recallDbPath, {
 				lockPath: paths.recallLockPath,
 				worktreeSuffixes: config.worktreeSuffixes,
 				workspaceRoots: config.workspaceRoots,
+				projectAliases: config.projectAliases,
 			});
+			const projectKey = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const res = showSessionWindow(paths.recallDbPath, {
 				idPrefix: params.sessionId,
+				project: projectKey,
+				allProjects: params.allProjects === true,
 				around: params.around,
 				window: params.window,
 				offset: params.offset,
@@ -421,19 +444,27 @@ export default function clueMemory(pi: HostApi) {
 	pi.registerTool({
 		name: "memory_forget",
 		label: "Archive memory (clue)",
-		description: "Archive (or restore) a non-pinned memory by ID and commit to Git.",
+		description: "Archive (optionally recording supersededBy) or restore a non-pinned memory by ID and commit to Git.",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({
 			id: z.number(),
 			restore: z.boolean().optional(),
+			supersededBy: z.number().optional(),
 			reason: z.string().optional(),
 		}),
-		async execute(_id: string, params: { id: number; restore?: boolean; reason?: string }, _s: unknown, _u: unknown, ctx: HostContext) {
+		async execute(
+			_id: string,
+			params: { id: number; restore?: boolean; supersededBy?: number; reason?: string },
+			_s: unknown,
+			_u: unknown,
+			ctx: HostContext,
+		) {
 			const res = setMemoryArchived(config, paths, params.id, !params.restore, {
 				invoker: invokerOf(ctx),
 				forcePin: false,
 				reason: params.reason,
+				supersededBy: params.supersededBy,
 			});
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},
@@ -500,6 +531,81 @@ export default function clueMemory(pi: HostApi) {
 				return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 			}
 			const res = undoMemoryCommit(paths.home, { targetSha: params.sha, ...opts });
+			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
+		},
+	});
+
+	pi.registerTool({
+		name: "memory_dream",
+		label: "Audit & apply memory tidy plan (clue)",
+		description:
+			"Inspect or apply an actionable tidy plan (supersede duplicates, rescope mis-scoped globals, archive cold items) plus unreviewed sessions. Confirm with user before action='apply'.",
+		loadMode: "discoverable",
+		approval: "allow",
+		parameters: z.object({
+			action: z.enum(["plan", "apply", "mark_done"]).optional(),
+			indices: z.array(z.number()).optional(),
+			operations: z
+				.array(
+					z.object({
+						type: z.enum(["rescope", "supersede", "archive"]),
+						id: z.number(),
+						toScope: z.string().optional(),
+						supersededBy: z.number().optional(),
+						reason: z.string().optional(),
+					}),
+				)
+				.optional(),
+			markDone: z.boolean().optional(),
+			full: z.boolean().optional(),
+			json: z.boolean().optional(),
+			summary: z.string().optional(),
+		}),
+		async execute(
+			_id: string,
+			params: {
+				action?: "plan" | "apply" | "mark_done";
+				indices?: number[];
+				operations?: MemoryBatchOperation[];
+				markDone?: boolean;
+				full?: boolean;
+				json?: boolean;
+				summary?: string;
+			},
+			_s: unknown,
+			_u: unknown,
+			ctx: HostContext,
+		) {
+			const action = params.action ?? "plan";
+			if (action === "plan") {
+				if (params.json) {
+					const plan = buildDreamPlan(config, paths);
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									{ ...plan.health, schemaVersion: plan.schemaVersion, actions: plan.actions, unreviewedSessions: plan.unreviewedSessions },
+									null,
+									2,
+								),
+							},
+						],
+					};
+				}
+				return { content: [{ type: "text", text: buildDreamPacket(config, paths, { full: params.full === true }) }] };
+			}
+			if (action === "mark_done") {
+				const meta = markDreamDone(paths, params.summary);
+				return { content: [{ type: "text", text: `已记录本次记忆体检完成时间：${meta.lastDreamAt}` }] };
+			}
+			const res = executeDreamPlan(config, paths, {
+				invoker: invokerOf(ctx),
+				indices: params.indices,
+				operations: params.operations,
+				markDone: params.markDone === true,
+				forcePin: false,
+			});
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},
 	});

@@ -175,19 +175,66 @@ function mergeJsonMcpServer(path: string, command: string, harness: string, dryR
 	return changes;
 }
 
+function extractTomlSection(src: string, header: string): string | null {
+	const lines = src.split("\n");
+	const start = lines.findIndex(l => l.trim() === header);
+	if (start === -1) return null;
+	let end = lines.length;
+	for (let i = start + 1; i < lines.length; i++) {
+		if (/^\s*\[[^\]]+\]\s*$/.test(lines[i]!)) {
+			end = i;
+			break;
+		}
+	}
+	return lines.slice(start, end).join("\n");
+}
+
+function stripTomlSection(src: string, header: string): string {
+	const lines = src.split("\n");
+	const out: string[] = [];
+	let skipping = false;
+	for (const line of lines) {
+		const trimmed = line.trim();
+		if (trimmed === header) {
+			skipping = true;
+			continue;
+		}
+		if (skipping && /^\s*\[[^\]]+\]\s*$/.test(line)) {
+			skipping = false;
+		}
+		if (!skipping) out.push(line);
+	}
+	return out.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd();
+}
+
 function mergeCodexTomlMcp(path: string, command: string, dryRun: boolean): string[] {
 	const changes: string[] = [];
 	const current = existsSync(path) ? readFileSync(path, "utf8") : "";
-	if (/^\[mcp_servers\.clue\]\s*$/m.test(current)) return changes;
+	const existingMain = extractTomlSection(current, "[mcp_servers.clue]");
+	const existingEnv = extractTomlSection(current, "[mcp_servers.clue.env]");
+	const cmdLine = `command = ${JSON.stringify(command)}`;
+	const hasValidMain =
+		existingMain !== null &&
+		existingMain.includes(cmdLine) &&
+		/^\s*args\s*=\s*\[\s*"mcp"\s*\]\s*$/m.test(existingMain);
+	const hasValidEnv =
+		existingEnv !== null && /^\s*CLUE_HARNESS\s*=\s*"codex"\s*$/m.test(existingEnv);
+
+	if (hasValidMain && hasValidEnv) return changes;
+
+	const hadExisting = existingMain !== null || existingEnv !== null;
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
-	const block = `[mcp_servers.clue]\ncommand = ${JSON.stringify(command)}\nargs = ["mcp"]\n\n[mcp_servers.clue.env]\nCLUE_HARNESS = "codex"\n`;
-	const sep = current && !current.endsWith("\n") ? "\n\n" : current ? "\n" : "";
+	const cleaned = hadExisting
+		? stripTomlSection(stripTomlSection(current, "[mcp_servers.clue.env]"), "[mcp_servers.clue]")
+		: current.trimEnd();
+	const block = `[mcp_servers.clue]\n${cmdLine}\nargs = ["mcp"]\n\n[mcp_servers.clue.env]\nCLUE_HARNESS = "codex"\n`;
+	const nextContent = cleaned ? `${cleaned}\n\n${block}` : block;
 	if (!dryRun) {
 		mkdirSync(dirname(path), { recursive: true });
-		writeFileSync(path, `${current}${sep}${block}`, "utf8");
+		writeFileSync(path, nextContent, "utf8");
 	}
-	changes.push(`wire clue MCP -> ${path}`);
+	changes.push(`${hadExisting ? "repair" : "wire"} clue MCP -> ${path}`);
 	return changes;
 }
 

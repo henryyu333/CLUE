@@ -7,6 +7,7 @@ import {
 	acceptManualEdits,
 	buildBootSnapshot,
 	buildDreamPacket,
+	buildDreamPlan,
 	buildProactiveFlashback,
 	buildReceiptData,
 	buildTurnNotice,
@@ -15,6 +16,7 @@ import {
 	detectUnauthorizedChanges,
 	ensureClueStorage,
 	evaluateMemoryHealth,
+	executeDreamPlan,
 	formatAgyPreInvocation,
 	formatAgySessionStart,
 	formatClaudeHookOutput,
@@ -51,6 +53,7 @@ import {
 	unlockFilesWritable,
 	updateMemory,
 	updateProjectBrief,
+	type MemoryBatchOperation,
 	type MemoryKind,
 } from "./core/index.ts";
 import {
@@ -63,7 +66,7 @@ import {
 import { ADAPTER_TARGETS, inspectHarnessAdapters, installHarnessAdapter, type InstallTarget } from "./adapters/install.ts";
 import { runMcpStdioServer } from "./mcp/server.ts";
 
-const VERSION = "0.10.0";
+const VERSION = "0.11.0";
 
 function parseArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
 	const positionals: string[] = [];
@@ -333,7 +336,7 @@ async function main(): Promise<void> {
 	const config = loadClueConfig(getFlagStr(flags, "home"));
 	const paths = ensureClueStorage(config);
 	const cwd = getFlagStr(flags, "cwd") ?? process.cwd();
-	const identity = resolveProjectIdentity(cwd, config.workspaceRoots, config.projectAliases);
+	const identity = resolveProjectIdentity(cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 	const projectKey = getFlagStr(flags, "project")?.trim().toLowerCase() || identity.projectKey;
 	const invoker = detectInvoker();
 	const json = getFlagBool(flags, "json");
@@ -517,10 +520,16 @@ async function main(): Promise<void> {
 		case "unarchive": {
 			const id = Number.parseInt((positionals[1] ?? "").replace(/^#/, ""), 10);
 			if (!Number.isInteger(id) || id <= 0) fail(`用法：clue ${cmd} <id>`);
+			const supRaw = getFlagStr(flags, "superseded-by");
+			const supersededBy = supRaw ? Number.parseInt(supRaw.replace(/^#/, ""), 10) : undefined;
+			if (supRaw && (!Number.isInteger(supersededBy) || (supersededBy ?? 0) <= 0)) {
+				fail("`--superseded-by` 必须是有效的正整数记忆编号。");
+			}
 			const res = setMemoryArchived(config, paths, id, cmd === "forget", {
 				invoker,
 				forcePin: getFlagBool(flags, "force-pin"),
 				reason: getFlagStr(flags, "reason"),
+				supersededBy,
 			});
 			if (!res.ok) fail(res.message);
 			console.log(json ? JSON.stringify(res, null, 2) : res.message);
@@ -612,6 +621,7 @@ async function main(): Promise<void> {
 				lockPath: paths.recallLockPath,
 				worktreeSuffixes: config.worktreeSuffixes,
 				workspaceRoots: config.workspaceRoots,
+				projectAliases: config.projectAliases,
 			});
 			if (json) {
 				console.log(JSON.stringify(summary, null, 2));
@@ -653,6 +663,7 @@ async function main(): Promise<void> {
 					lockPath: paths.recallLockPath,
 					worktreeSuffixes: config.worktreeSuffixes,
 					workspaceRoots: config.workspaceRoots,
+					projectAliases: config.projectAliases,
 				});
 			}
 			const query = positionals.slice(1).join(" ").trim();
@@ -691,17 +702,20 @@ async function main(): Promise<void> {
 
 		case "show": {
 			const idPrefix = positionals[1]?.trim() ?? "";
-			if (!idPrefix) fail("用法：clue show <session-id-prefix> [--around <seq>] [--window 4] [--full]");
+			if (!idPrefix) fail("用法：clue show <session-id-prefix> [--around <seq>] [--window 4] [--all-projects] [--full]");
 			if (!getFlagBool(flags, "no-refresh")) {
 				indexRecallSessions(paths.recallDbPath, {
 					lockPath: paths.recallLockPath,
 					worktreeSuffixes: config.worktreeSuffixes,
 					workspaceRoots: config.workspaceRoots,
+					projectAliases: config.projectAliases,
 				});
 			}
 			const num = (k: string) => (getFlagStr(flags, k) ? Number.parseInt(getFlagStr(flags, k)!, 10) : undefined);
 			const res = showSessionWindow(paths.recallDbPath, {
 				idPrefix,
+				project: getFlagStr(flags, "project")?.trim().toLowerCase() ?? projectKey,
+				allProjects: getFlagBool(flags, "all-projects"),
 				around: num("around"),
 				window: num("window"),
 				offset: num("offset"),
@@ -714,16 +728,49 @@ async function main(): Promise<void> {
 		}
 
 		case "dream": {
+			if (getFlagBool(flags, "apply")) {
+				const stdinObj = parseJsonOrNull(await readStdinText());
+				const onlyRaw = getFlagStr(flags, "only");
+				const indices = onlyRaw
+					? onlyRaw
+							.split(",")
+							.map(s => Number.parseInt(s.trim(), 10))
+							.filter(n => Number.isInteger(n) && n > 0)
+					: undefined;
+				const operations = Array.isArray(stdinObj?.operations) ? (stdinObj.operations as MemoryBatchOperation[]) : undefined;
+				const res = executeDreamPlan(config, paths, {
+					invoker,
+					indices,
+					operations,
+					markDone: getFlagBool(flags, "mark-done"),
+					forcePin: getFlagBool(flags, "force-pin"),
+				});
+				if (!res.ok) fail(res.message);
+				console.log(json ? JSON.stringify(res, null, 2) : res.message);
+				return;
+			}
 			if (getFlagBool(flags, "mark-done")) {
 				const meta = markDreamDone(paths, getFlagStr(flags, "summary"));
 				console.log(`已记录本次记忆体检完成时间：${meta.lastDreamAt}`);
 				return;
 			}
-			console.log(
-				json
-					? JSON.stringify(evaluateMemoryHealth(config, paths), null, 2)
-					: buildDreamPacket(config, paths, { full: getFlagBool(flags, "full") }),
-			);
+			if (json) {
+				const plan = buildDreamPlan(config, paths);
+				console.log(
+					JSON.stringify(
+						{
+							...plan.health,
+							schemaVersion: plan.schemaVersion,
+							actions: plan.actions,
+							unreviewedSessions: plan.unreviewedSessions,
+						},
+						null,
+						2,
+					),
+				);
+				return;
+			}
+			console.log(buildDreamPacket(config, paths, { full: getFlagBool(flags, "full") }));
 			return;
 		}
 

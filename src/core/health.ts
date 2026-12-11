@@ -1,17 +1,19 @@
 import { existsSync, readFileSync } from "node:fs";
-import { getRecentUnreviewedSessions } from "../recall/store.ts";
+import { getRecentUnreviewedSessions, type RecentSessionAnchor } from "../recall/store.ts";
 import { formatProjectBrief, readBriefStore } from "./brief.ts";
-import type { ClueConfig, CluePaths } from "./config.ts";
+import type { ClueConfig, CluePaths, InvokerInfo } from "./config.ts";
 import { countCommitsSince, getRecentMemoryCommits } from "./git.ts";
 import { atomicWriteFileSync } from "./lock.ts";
 import {
 	MEMORY_KIND_LABEL,
+	applyMemoryBatch,
 	inspectMemoriesFile,
 	listActiveMemories,
 	partitionBootMemories,
-	readMemories,
 	summarizeMemoryCounts,
 	textSimilarity,
+	type MemoryBatchOperation,
+	type MemoryBatchResult,
 	type MemoryKind,
 	type MemoryWithStats,
 } from "./memory.ts";
@@ -47,6 +49,33 @@ export interface PromotionCandidate {
 	similarity: number;
 }
 
+export interface MisScopedCandidate {
+	id: number;
+	kind: MemoryKind;
+	title: string;
+	currentScope: string;
+	suggestedScope: string;
+	matchedIn: string;
+}
+
+export interface DreamPlanAction {
+	index: number;
+	type: "rescope" | "supersede" | "archive";
+	id: number;
+	title: string;
+	fromScope?: string;
+	toScope?: string;
+	supersededBy?: number;
+	reason: string;
+}
+
+export interface DreamPlan {
+	schemaVersion: 2;
+	health: MemoryHealthReport;
+	actions: DreamPlanAction[];
+	unreviewedSessions: RecentSessionAnchor[];
+}
+
 export interface MemoryHealthReport {
 	status: "healthy" | "attention";
 	reasons: string[];
@@ -63,6 +92,7 @@ export interface MemoryHealthReport {
 		duplicateCandidates: DuplicateCandidate[];
 		coldItems: ColdMemoryItem[];
 		promotionCandidates: PromotionCandidate[];
+		misScopedCandidates: MisScopedCandidate[];
 	};
 }
 
@@ -191,9 +221,12 @@ export function evaluateMemoryHealth(config: ClueConfig, paths: CluePaths): Memo
 		}
 	}
 
+	const misScopedCandidates = detectMisScopedGlobals(all, active, readBriefStore(paths.briefsPath));
+
 	const reasons: string[] = [];
 	if (corruptLines.length > 0) reasons.push(`memories.jsonl 存在 ${corruptLines.length} 行格式损坏`);
 	if (duplicateCandidates.length > 0) reasons.push(`发现 ${duplicateCandidates.length} 组高度相似条目`);
+	if (misScopedCandidates.length > 0) reasons.push(`${misScopedCandidates.length} 条全局记忆疑似属于特定项目`);
 	if (coldItems.length > 0) reasons.push(`${coldItems.length} 条超过 ${coldThreshold} 天未命中`);
 	if (promotionCandidates.length > 0) reasons.push(`${promotionCandidates.length} 项跨项目经验可升为全局`);
 	if (writesSinceDream >= config.limits.dreamMaxWrites) reasons.push(`距上次整理已累计 ${writesSinceDream} 次写入`);
@@ -218,8 +251,196 @@ export function evaluateMemoryHealth(config: ClueConfig, paths: CluePaths): Memo
 			duplicateCandidates,
 			coldItems,
 			promotionCandidates,
+			misScopedCandidates,
 		},
 	};
+}
+
+const GENERIC_PROJECT_TOKENS = new Set(["global", "test", "tmp", "temp", "app", "web", "src", "dev", "docs"]);
+
+function escapeRegExp(s: string): string {
+	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function detectMisScopedGlobals(
+	all: readonly { scope: string }[],
+	active: readonly MemoryWithStats[],
+	briefs: Readonly<Record<string, unknown>>,
+): MisScopedCandidate[] {
+	const projectKeys = new Set<string>();
+	for (const r of all) {
+		const s = r.scope.trim().toLowerCase();
+		if (s && s.length >= 3 && !GENERIC_PROJECT_TOKENS.has(s)) projectKeys.add(s);
+	}
+	for (const k of Object.keys(briefs)) {
+		const s = k.trim().toLowerCase();
+		if (s && s.length >= 3 && !GENERIC_PROJECT_TOKENS.has(s)) projectKeys.add(s);
+	}
+	if (projectKeys.size === 0) return [];
+
+	const matchers = [...projectKeys]
+		.sort((a, b) => b.length - a.length)
+		.map(key => ({
+			key,
+			re: new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(key)}(?:$|[^a-z0-9_-])`, "i"),
+		}));
+
+	const crossProjectRe = /(?:所有项目|跨项目|全局|通用|all projects|cross-project|global)/i;
+	const out: MisScopedCandidate[] = [];
+	for (const m of active) {
+		if (m.pinned || m.scope !== "global") continue;
+		if (m.kind !== "pitfall" && m.kind !== "decision") continue;
+		if (crossProjectRe.test(m.title) || crossProjectRe.test(m.body)) continue;
+
+		const hits = new Map<string, string>();
+		const tagText = m.tags.join(" ");
+		for (const { key, re } of matchers) {
+			// Match only title or tags (NOT `source`, which records where a general lesson was discovered).
+			if (re.test(m.title)) {
+				hits.set(key, "title");
+			} else if (m.tags.some(t => t.toLowerCase() === key) || re.test(tagText)) {
+				hits.set(key, "tags");
+			}
+		}
+		if (hits.size === 0) continue;
+
+		// Collapse prefix families (e.g. `foo-app` implies `foo`; keep only the most specific key).
+		const matchedKeys = [...hits.keys()];
+		const specific = matchedKeys.filter(k => !matchedKeys.some(other => other !== k && other.startsWith(`${k}-`)));
+		if (specific.length !== 1) continue;
+
+		const suggestedScope = specific[0]!;
+		out.push({
+			id: m.id,
+			kind: m.kind,
+			title: m.title,
+			currentScope: "global",
+			suggestedScope,
+			matchedIn: hits.get(suggestedScope)!,
+		});
+	}
+	return out;
+}
+
+/**
+ * Build a deterministic, executable tidy plan from current health signals:
+ * - Duplicate pairs -> supersede the weaker/older duplicate into the stronger one
+ * - Mis-scoped global pitfalls/decisions -> rescope to the matched project
+ * - Stale cold items -> archive
+ * Plus recent unreviewed sessions for on-demand review.
+ */
+export function buildDreamPlan(config: ClueConfig, paths: CluePaths): DreamPlan {
+	const health = evaluateMemoryHealth(config, paths);
+	const m = health.metrics;
+	const meta = readClueMeta(paths);
+	const active = listActiveMemories(paths);
+	const byId = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
+	const actions: DreamPlanAction[] = [];
+	const claimedIds = new Set<number>();
+
+	for (const d of m.duplicateCandidates) {
+		const a = byId.get(d.idA);
+		const b = byId.get(d.idB);
+		if (!a || !b) continue;
+		if (a.pinned && b.pinned) continue;
+		let keep = a;
+		let drop = b;
+		if (b.pinned && !a.pinned) {
+			keep = b;
+			drop = a;
+		} else if (!a.pinned && !b.pinned) {
+			if (b.hit_count > a.hit_count || (b.hit_count === a.hit_count && b.updated_at > a.updated_at)) {
+				keep = b;
+				drop = a;
+			}
+		}
+		if (drop.pinned || claimedIds.has(drop.id)) continue;
+		claimedIds.add(drop.id);
+		actions.push({
+			index: actions.length + 1,
+			type: "supersede",
+			id: drop.id,
+			title: drop.title,
+			supersededBy: keep.id,
+			reason: `与 #${keep.id}（${keep.title}）相似度 ${d.similarity}`,
+		});
+	}
+
+	for (const ms of m.misScopedCandidates) {
+		if (claimedIds.has(ms.id)) continue;
+		claimedIds.add(ms.id);
+		actions.push({
+			index: actions.length + 1,
+			type: "rescope",
+			id: ms.id,
+			title: ms.title,
+			fromScope: ms.currentScope,
+			toScope: ms.suggestedScope,
+			reason: `${ms.matchedIn} 指向项目 ${ms.suggestedScope}`,
+		});
+	}
+
+	for (const c of m.coldItems) {
+		if (claimedIds.has(c.id)) continue;
+		claimedIds.add(c.id);
+		actions.push({
+			index: actions.length + 1,
+			type: "archive",
+			id: c.id,
+			title: c.title,
+			reason: `${c.ageDays} 天前更新，${c.daysSinceHit === null ? "从未命中" : `${c.daysSinceHit} 天未命中`}`,
+		});
+	}
+
+	const unreviewedSessions = getRecentUnreviewedSessions(paths.recallDbPath, {
+		afterIso: meta.lastDreamAt ?? null,
+		limit: 8,
+	});
+
+	return {
+		schemaVersion: 2,
+		health,
+		actions,
+		unreviewedSessions,
+	};
+}
+
+export function executeDreamPlan(
+	config: ClueConfig,
+	paths: CluePaths,
+	opts: {
+		invoker: InvokerInfo;
+		indices?: readonly number[];
+		operations?: readonly MemoryBatchOperation[];
+		markDone?: boolean;
+		forcePin?: boolean;
+	},
+): MemoryBatchResult {
+	let ops: MemoryBatchOperation[];
+	if (opts.operations && opts.operations.length > 0) {
+		ops = [...opts.operations];
+	} else {
+		const plan = buildDreamPlan(config, paths);
+		const wanted = opts.indices && opts.indices.length > 0 ? new Set(opts.indices) : null;
+		const selected = wanted ? plan.actions.filter(a => wanted.has(a.index)) : plan.actions;
+		ops = selected.map((a): MemoryBatchOperation => {
+			if (a.type === "rescope") return { type: "rescope", id: a.id, toScope: a.toScope ?? "global", reason: a.reason };
+			if (a.type === "supersede") {
+				return { type: "supersede", id: a.id, supersededBy: a.supersededBy ?? 0, reason: a.reason };
+			}
+			return { type: "archive", id: a.id, reason: a.reason };
+		});
+	}
+
+	const res = applyMemoryBatch(config, paths, ops, {
+		invoker: opts.invoker,
+		forcePin: opts.forcePin,
+		summary: `整理 ${ops.length} 项建议`,
+	});
+	if (res.ok && opts.markDone) {
+		markDreamDone(paths, res.message);
+	}
+	return res;
 }
 
 function shortExcerpt(text: string, maxLen: number): string {
@@ -236,34 +457,46 @@ function shortExcerpt(text: string, maxLen: number): string {
  * Pass `{ full: true }` to include the complete active memory list.
  */
 export function buildDreamPacket(config: ClueConfig, paths: CluePaths, opts: { full?: boolean } = {}): string {
-	const health = evaluateMemoryHealth(config, paths);
+	const plan = buildDreamPlan(config, paths);
+	const health = plan.health;
 	const m = health.metrics;
-	const meta = readClueMeta(paths);
 	const briefs = readBriefStore(paths.briefsPath);
 	const active = listActiveMemories(paths);
 	const byId = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
 	const globalPart = partitionBootMemories(config, paths, null);
 	const commits = getRecentMemoryCommits(paths.home, 10);
-	const unreviewed = getRecentUnreviewedSessions(paths.recallDbPath, {
-		afterIso: meta.lastDreamAt ?? null,
-		limit: 8,
-	});
+	const unreviewed = plan.unreviewedSessions;
 
 	const out: string[] = [
-		"=== CLUE 记忆增量体检包 ===",
+		"=== CLUE 记忆增量体检包（含可执行整理方案） ===",
 		`活跃记忆：${m.totalActive} 条（偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived}）`,
 		`置顶核心预算：${globalPart.pinnedCharsUsed}/${config.limits.bootCoreChars} 字${globalPart.pinnedOverflow > 0 ? `（⚠️ ${globalPart.pinnedOverflow} 条置顶被挤出 CORE，建议精简或用 \`clue unpin\`）` : "（正常）"}`,
 		`主动查阅累计：${m.totalHits} 次 | 距上次整理：${m.daysSinceDream === null ? "从未" : `${m.daysSinceDream} 天`} / ${m.writesSinceDream} 次提交`,
 		"",
 		"【整理原则】",
-		"1. 置顶（📌）条目受用户保护，AI 无权直接修改或归档；如需精简置顶，只列出建议由用户在终端执行 `clue unpin` / `clue update --force-pin`。",
-		"2. 重复条目合并为更精炼的一条（`memory_update` + `memory_forget`）；过时条目归档；为容易泛化的偏好补上适用边界 `boundary`。",
-		"3. 对照下方「近期未复盘对话」，必要时用 `memory_show` 核对原话，修正记错的旧笔记或补记漏掉的硬结论。",
+		"1. 置顶（📌）条目受用户保护，未经用户确认不直接改动；如需精简置顶，请列清单让用户确认。",
+		"2. 下方「可执行整理方案」需用户确认后再执行：`clue dream --apply`（全部）或 `clue dream --apply --only 1,3`（按序号），整批只生成 1 个提交，随时 `clue undo` 一键撤回。",
+		"3. 对照下方「近期未复盘对话」，按需用 `memory_show` 读原话，补记漏掉的硬结论或用 `memory_forget --superseded-by` 淘汰过时条目。",
 		"4. 整理完运行 `clue receipt` 输出 3~5 行清单，再执行 `clue dream --mark-done`。",
 	];
 
 	if (m.corruptLines.length > 0) {
 		out.push("", `⚠️ memories.jsonl 第 ${m.corruptLines.join(", ")} 行损坏，请先运行 \`clue restore\` 修复。`);
+	}
+
+	if (plan.actions.length > 0) {
+		out.push("", `--- 可执行整理方案（共 ${plan.actions.length} 项；确认后执行 \`clue dream --apply [--only 序号]\`） ---`);
+		for (const a of plan.actions) {
+			if (a.type === "rescope") {
+				out.push(`${a.index}. [改范围] #${a.id}「${a.title}」：${a.fromScope} → ${a.toScope}（${a.reason}）`);
+			} else if (a.type === "supersede") {
+				out.push(`${a.index}. [合并取代] #${a.id}「${a.title}」→ 归档并指向 #${a.supersededBy}（${a.reason}）`);
+			} else {
+				out.push(`${a.index}. [归档冷条] #${a.id}「${a.title}」（${a.reason}）`);
+			}
+		}
+	} else {
+		out.push("", "--- 可执行整理方案 ---", "（当前无自动整理建议，库状态干净。）");
 	}
 
 	if (globalPart.pinnedOverflow > 0) {
@@ -296,25 +529,14 @@ export function buildDreamPacket(config: ClueConfig, paths: CluePaths, opts: { f
 		);
 	}
 
-	if (m.coldItems.length > 0) {
-		out.push(
-			"",
-			`--- 长期未命中条目 (${m.coldItems.length} 条，展示前 15 条) ---`,
-			...m.coldItems.slice(0, 15).map(
-				c =>
-					`- #${c.id} [${MEMORY_KIND_LABEL[c.kind]} · ${c.scope}] ${c.title}（${c.ageDays} 天前更新，${c.daysSinceHit === null ? "从未命中" : `${c.daysSinceHit} 天未命中`}）`,
-			),
-		);
-	}
-
 	if (unreviewed.length > 0) {
 		out.push(
 			"",
-			`--- 近期未复盘对话 (${unreviewed.length} 场，可用 \`memory_show <id>\` 核对原话) ---`,
-			...unreviewed.map(s => {
+			`--- 近期未复盘对话 (${unreviewed.length} 场，按需说「复盘第 N 场」并用 \`memory_show <id>\` 核对原话) ---`,
+			...unreviewed.map((s, idx) => {
 				const shortId = s.id.length > 24 ? s.id.slice(0, 24) : s.id;
 				const tail = s.lastUserMsg && s.lastUserMsg !== s.firstUserMsg ? ` → 「${shortExcerpt(s.lastUserMsg, 44)}」` : "";
-				return `- [${s.updatedAt.slice(5, 16).replace("T", " ")} | ${s.harness} | ${s.project} | ${shortId} | ${s.msgCount}条] 「${shortExcerpt(s.firstUserMsg, 52)}」${tail}`;
+				return `${idx + 1}. [${s.updatedAt.slice(5, 16).replace("T", " ")} | ${s.harness} | ${s.project} | ${shortId} | ${s.msgCount}条] 「${shortExcerpt(s.firstUserMsg, 52)}」${tail}`;
 			}),
 		);
 	}

@@ -302,5 +302,34 @@ describe("cross-harness recall & redaction", () => {
 		// Explicit allProjects: true unlocks cross-project recall
 		const cross = recallSessions(recallDb, { query: "回滚", project: "alpha", allProjects: true });
 		expect(cross.map(h => h.project).sort()).toEqual(["alpha", "beta"]);
+
+		// showSessionWindow must also enforce the project fence
+		const betaHit = cross.find(h => h.project === "beta")!;
+		const blockedShow = showSessionWindow(recallDb, { idPrefix: betaHit.sessionId, project: "alpha" });
+		expect(blockedShow.ok).toBe(false);
+		expect(blockedShow.message).toContain("属于其他项目");
+
+		const allowedShow = showSessionWindow(recallDb, { idPrefix: betaHit.sessionId, project: "alpha", allProjects: true });
+		expect(allowedShow.ok).toBe(true);
+		expect(allowedShow.message).toContain("私有商业报价");
+	});
+
+	test("collapses hyphenated worktrees to primary repo project during indexing", () => {
+		const wtDir = join(fakeHome, ".claude", "projects", "-Users-alice-workspace-demo-app-fix");
+		mkdirSync(wtDir, { recursive: true });
+		writeFileSync(
+			join(wtDir, "wt-chat.jsonl"),
+			JSON.stringify({
+				type: "user",
+				cwd: "/Users/alice/workspace/demo-app-fix",
+				timestamp: "2026-12-09T10:00:00.000Z",
+				message: { role: "user", content: "修复窗口阴影异常 worktree_unify_sentinel" },
+			}),
+		);
+
+		indexRecallSessions(recallDb, { homeDir: fakeHome, harness: "claude", rebuild: true });
+		const hits = recallSessions(recallDb, { query: "worktree_unify_sentinel", project: "demo-app" });
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.project).toBe("demo-app");
 	});
 });

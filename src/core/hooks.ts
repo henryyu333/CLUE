@@ -60,12 +60,13 @@ export function buildBootSnapshot(
 	opts: { refreshRecall?: boolean } = {},
 ): BootSnapshot {
 	const worker = isWorkerRole();
-	const projectKey = resolveProjectKey(cwd, config.workspaceRoots, config.projectAliases);
+	const projectKey = resolveProjectKey(cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 	if (opts.refreshRecall) {
 		refreshRecallIfStale(paths.recallDbPath, {
 			lockPath: paths.recallLockPath,
 			worktreeSuffixes: config.worktreeSuffixes,
 			workspaceRoots: config.workspaceRoots,
+			projectAliases: config.projectAliases,
 		});
 	}
 
@@ -177,9 +178,9 @@ export function buildTurnNotice(
 	if (intent.isDream) {
 		notices.push(
 			[
-				"【clue 记忆增量体检】",
-				"1. 运行 `clue dream` 查看置顶超额项、重复项、冷条目与近期未复盘对话（必要时 `memory_show` 对照原话核对）。",
-				"2. 直接用 `memory_update` / `memory_forget` 合并精简、补充适用边界（置顶条目不动），最后运行 `clue receipt` 与 `clue dream --mark-done`。",
+				"【clue 记忆体检与整理】",
+				"1. 先运行 `memory_dream`（或 `clue dream`）拿编号整理方案（重复取代 / 疑似标错范围的全局条目 / 长期未命中冷条目）和近期未复盘对话。",
+				"2. 先把方案列给用户确认，用户说「照做 / 执行第 N 项」后再用 `memory_dream(action: \"apply\")` 或 `clue dream --apply [--only ...]` 一次性提交（支持 `clue undo` 一键撤回）；如用户要求复盘未复盘对话，按需 `memory_show` 读原文后补记。",
 			].join("\n"),
 		);
 	} else if (intent.isWrapUp) {

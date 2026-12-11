@@ -1,9 +1,23 @@
 import { Database } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { DEFAULT_WORKSPACE_ROOTS, DEFAULT_WORKTREE_SUFFIXES } from "../core/config.ts";
+import {
+	disambiguateNonGitProjectKey,
+	isHarnessInternalDir,
+	resolveProjectIdentity,
+	stripWorktreeSuffix,
+} from "../core/project.ts";
 import { redactSecrets } from "../core/security.ts";
+
+export interface ProjectDerivationOptions {
+	worktreeSuffixes?: readonly string[];
+	workspaceRoots?: readonly string[];
+	projectAliases?: Readonly<Record<string, string>>;
+	projectCache?: Map<string, string>;
+	homeDir?: string;
+}
 
 export { redactSecrets };
 
@@ -76,11 +90,6 @@ function makeAnchorExcerpt(text: string): string {
 	return `${flat.slice(0, ANCHOR_MSG_CAP)}…`;
 }
 
-function buildWorktreeSuffixRegex(suffixes: readonly string[]): RegExp {
-	const escaped = suffixes.map(s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-	return new RegExp(`^([a-z0-9_]+)-(?:${escaped})[0-9]*$`);
-}
-
 export function isTempDirectory(dir: string): boolean {
 	const normalized = dir.trim().replace(/\\/g, "/");
 	if (!normalized) return false;
@@ -95,11 +104,58 @@ export function deriveProjectFromPath(
 	cwdOrDir: string,
 	worktreeSuffixes: readonly string[] = DEFAULT_WORKTREE_SUFFIXES,
 	workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS,
+	projectAliases: Readonly<Record<string, string>> = {},
+	projectCache?: Map<string, string>,
+	homeDir = homedir(),
 ): string {
 	const raw = cwdOrDir.trim();
 	if (!raw) return "global";
-	let seg = basename(raw.replace(/[/\\]+$/, ""));
+	const cached = projectCache?.get(raw);
+	if (cached !== undefined) return cached;
+
+	const finish = (key: string): string => {
+		projectCache?.set(raw, key);
+		return key;
+	};
+
 	const rootNames = new Set(workspaceRoots.map(r => r.toLowerCase()));
+	const home = resolve(homeDir);
+
+	if (isAbsolute(raw)) {
+		const resolved = resolve(raw);
+		if (resolved === home || isHarnessInternalDir(resolved, home)) {
+			if (!existsSync(join(resolved, ".git"))) return finish("global");
+		}
+		for (const r of rootNames) {
+			if (resolved === join(home, r)) return finish("global");
+		}
+		// Unify indexing with live query resolution whenever the directory still exists on disk.
+		if (existsSync(resolved)) {
+			const id = resolveProjectIdentity(resolved, workspaceRoots, projectAliases, worktreeSuffixes, home);
+			return finish(id.projectKey ?? "global");
+		}
+		const origBase = basename(resolved).trim();
+		const lower = origBase.toLowerCase();
+		if (!lower || rootNames.has(lower) || lower === basename(home).toLowerCase()) {
+			return finish("global");
+		}
+		const stripped = stripWorktreeSuffix(lower, worktreeSuffixes);
+		if (stripped !== lower && !rootNames.has(stripped)) {
+			return finish(disambiguateNonGitProjectKey(resolved, stripped, home, rootNames));
+		}
+		let dash = origBase.lastIndexOf("-");
+		while (dash > 0) {
+			const prefixOrig = origBase.slice(0, dash);
+			const prefix = prefixOrig.toLowerCase();
+			if (existsSync(join(dirname(resolved), prefix)) || existsSync(join(dirname(resolved), prefixOrig))) {
+				return finish(disambiguateNonGitProjectKey(resolved, prefix, home, rootNames));
+			}
+			dash = origBase.lastIndexOf("-", dash - 1);
+		}
+		return finish(disambiguateNonGitProjectKey(resolved, lower, home, rootNames));
+	}
+
+	let seg = basename(raw.replace(/[/\\]+$/, ""));
 	if (seg.startsWith("-")) {
 		for (const root of rootNames) {
 			const marker = `${root}-`;
@@ -113,18 +169,14 @@ export function deriveProjectFromPath(
 		seg = seg.slice(2, -2).split("-").pop() ?? seg;
 	}
 	const lower = seg.trim().toLowerCase();
-	if (!lower || rootNames.has(lower) || lower === basename(homedir()).toLowerCase()) {
-		return "global";
+	if (!lower || rootNames.has(lower) || lower === basename(home).toLowerCase()) {
+		return finish("global");
 	}
-	const suffixRe = buildWorktreeSuffixRegex(worktreeSuffixes);
-	const m = lower.match(suffixRe);
-	if (m) return m[1]!;
-	// Ad-hoc worktrees like `demo-feature` or `demo-issue6` next to the primary `demo` checkout.
-	const dash = seg.indexOf("-");
-	if (dash > 0 && isAbsolute(raw) && existsSync(join(dirname(raw.replace(/[/\\]+$/, "")), seg.slice(0, dash)))) {
-		return seg.slice(0, dash).toLowerCase();
+	const stripped = stripWorktreeSuffix(lower, worktreeSuffixes);
+	if (stripped !== lower && !rootNames.has(stripped)) {
+		return finish(stripped);
 	}
-	return lower;
+	return finish(lower);
 }
 
 /**
@@ -133,9 +185,9 @@ export function deriveProjectFromPath(
  */
 function inferProjectFromMentions(
 	messages: readonly ParsedMessage[],
-	worktreeSuffixes: readonly string[] | undefined,
-	workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS,
+	opts?: ProjectDerivationOptions,
 ): string {
+	const workspaceRoots = opts?.workspaceRoots ?? DEFAULT_WORKSPACE_ROOTS;
 	const rootAlt = workspaceRoots.map(r => r.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
 	const re = new RegExp(`(?:/Users|/home)/[^/\\s]+/(?:${rootAlt})/[^/\\s"'\`)<>]+`, "g");
 	const counts = new Map<string, number>();
@@ -148,7 +200,14 @@ function inferProjectFromMentions(
 	}
 	const byProject = new Map<string, number>();
 	for (const [path, n] of counts) {
-		const key = deriveProjectFromPath(path, worktreeSuffixes, workspaceRoots);
+		const key = deriveProjectFromPath(
+			path,
+			opts?.worktreeSuffixes,
+			opts?.workspaceRoots,
+			opts?.projectAliases,
+			opts?.projectCache,
+			opts?.homeDir,
+		);
 		byProject.set(key, (byProject.get(key) ?? 0) + n);
 	}
 	const [best, n] = [...byProject].sort((a, b) => b[1] - a[1])[0] ?? ["global", 0];
@@ -275,7 +334,7 @@ function readLinesFlexible(filePath: string): string[] {
 
 export function parseFileSession(
 	file: DiscoveredFile,
-	opts?: { worktreeSuffixes?: readonly string[]; workspaceRoots?: readonly string[] },
+	opts?: ProjectDerivationOptions,
 ): ParsedSession | null {
 	let lines: string[];
 	try {
@@ -417,8 +476,15 @@ export function parseFileSession(
 		harness: file.harness,
 		project:
 			file.harness === "agy" && !cwd
-				? inferProjectFromMentions(messages, opts?.worktreeSuffixes, opts?.workspaceRoots)
-				: deriveProjectFromPath(cwd || basename(join(file.path, "..")), opts?.worktreeSuffixes, opts?.workspaceRoots),
+				? inferProjectFromMentions(messages, opts)
+				: deriveProjectFromPath(
+						cwd || basename(join(file.path, "..")),
+						opts?.worktreeSuffixes,
+						opts?.workspaceRoots,
+						opts?.projectAliases,
+						opts?.projectCache,
+						opts?.homeDir,
+					),
 		cwd,
 		title: title || basename(file.path),
 		firstUserMsg,
@@ -436,7 +502,7 @@ export function parseFileSession(
 export function loadOpenCodeSessions(
 	homeDir = homedir(),
 	existingUpdated?: Map<string, string>,
-	opts?: { worktreeSuffixes?: readonly string[]; workspaceRoots?: readonly string[] },
+	opts?: ProjectDerivationOptions,
 ): {
 	dbPath: string;
 	mtimeMs: number;
@@ -535,7 +601,14 @@ export function loadOpenCodeSessions(
 				sourceKey: `opencode:${s.id}`,
 				id: `opencode:${s.id}`,
 				harness: "opencode",
-				project: deriveProjectFromPath(s.directory || "", opts?.worktreeSuffixes, opts?.workspaceRoots),
+				project: deriveProjectFromPath(
+					s.directory || "",
+					opts?.worktreeSuffixes,
+					opts?.workspaceRoots,
+					opts?.projectAliases,
+					opts?.projectCache,
+					opts?.homeDir ?? homeDir,
+				),
 				cwd: s.directory || "",
 				title: s.title || messages[0]!.content.slice(0, 80),
 				firstUserMsg,
@@ -558,7 +631,7 @@ export function loadOpenCodeSessions(
 export function loadHermesSessions(
 	homeDir = homedir(),
 	existingUpdated?: Map<string, string>,
-	opts?: { worktreeSuffixes?: readonly string[]; workspaceRoots?: readonly string[] },
+	opts?: ProjectDerivationOptions,
 ): {
 	dbPath: string;
 	mtimeMs: number;
@@ -633,7 +706,14 @@ export function loadHermesSessions(
 				sourceKey: `hermes:${s.id}`,
 				id: `hermes:${s.id}`,
 				harness: "hermes",
-				project: deriveProjectFromPath(s.cwd || "", opts?.worktreeSuffixes, opts?.workspaceRoots),
+				project: deriveProjectFromPath(
+					s.cwd || "",
+					opts?.worktreeSuffixes,
+					opts?.workspaceRoots,
+					opts?.projectAliases,
+					opts?.projectCache,
+					opts?.homeDir ?? homeDir,
+				),
 				cwd: s.cwd || "",
 				title: s.display_name || messages[0]!.content.slice(0, 80),
 				firstUserMsg,

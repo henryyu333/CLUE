@@ -192,4 +192,105 @@ describe("clue stdio MCP server (v0.9)", () => {
 			cleanup();
 		}
 	});
+
+	test("protects plugin-dir MCP hosts (e.g. AGY) from misidentifying project as clue, and supports supersededBy + memory_dream", () => {
+		const { dir, paths, cleanup } = makeTempEnv();
+		const home = process.env.HOME || tmpdir();
+		const pluginCwd = join(home, ".gemini", "config", "plugins", "clue");
+		const agyCtx = { version: "0.11.0", explicitHome: dir, defaultCwd: pluginCwd, harness: "agy", session: "agy-s1" };
+		try {
+			// memory_context must NOT claim Project: clue
+			const ctxRes = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_context", arguments: {} } }, agyCtx);
+			const ctxText = (ctxRes?.result as { content: Array<{ text: string }> }).content[0]!.text;
+			expect(ctxText).toContain("Project: unknown");
+			expect(ctxText).not.toContain("Project: clue");
+
+			// memory_remember without cwd or scope must refuse project-scoped decision/pitfall
+			const blockedWrite = handleMcpRequest(
+				{
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: { name: "memory_remember", arguments: { kind: "pitfall", title: "缺少目录", body: "不应默默写进 clue。" } },
+				},
+				agyCtx,
+			);
+			expect((blockedWrite?.result as { isError?: boolean }).isError).toBe(true);
+
+			// Passing cwd lets it save under the real project
+			const okWrite = handleMcpRequest(
+				{
+					jsonrpc: "2.0",
+					id: 3,
+					method: "tools/call",
+					params: {
+						name: "memory_remember",
+						arguments: { kind: "decision", cwd: "/tmp/workspace/nebula", title: "nebula 用统一日志格式", body: "nebula 全服务输出 JSON 日志。" },
+					},
+				},
+				agyCtx,
+			);
+			expect((okWrite?.result as { isError?: boolean }).isError).toBeUndefined();
+			expect(readMemories(paths)[0]?.scope).toBe("nebula");
+
+			// memory_recall without cwd/project/allProjects refuses instead of leaking across projects
+			const blockedRecall = handleMcpRequest(
+				{
+					jsonrpc: "2.0",
+					id: 4,
+					method: "tools/call",
+					params: { name: "memory_recall", arguments: { query: "日志" } },
+				},
+				agyCtx,
+			);
+			expect((blockedRecall?.result as { isError?: boolean }).isError).toBe(true);
+
+			// Add a mis-scoped global pitfall for nebula + test memory_dream plan/apply + supersededBy
+			handleMcpRequest(
+				{
+					jsonrpc: "2.0",
+					id: 5,
+					method: "tools/call",
+					params: {
+						name: "memory_remember",
+						arguments: {
+							kind: "pitfall",
+							scope: "global",
+							title: "nebula 启动端口冲突",
+							body: "nebula 调试端口与本地代理冲突。",
+							tags: ["nebula"],
+						},
+					},
+				},
+				agyCtx,
+			);
+			const dreamPlan = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_dream", arguments: { action: "plan", json: true } } },
+				agyCtx,
+			);
+			const parsedPlan = JSON.parse((dreamPlan?.result as { content: Array<{ text: string }> }).content[0]!.text) as {
+				schemaVersion: number;
+				actions: Array<{ index: number; type: string; id: number; toScope?: string }>;
+			};
+			expect(parsedPlan.schemaVersion).toBe(2);
+			expect(parsedPlan.actions.some(a => a.type === "rescope" && a.id === 2 && a.toScope === "nebula")).toBe(true);
+
+			const dreamApply = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "memory_dream", arguments: { action: "apply", indices: [1] } } },
+				agyCtx,
+			);
+			expect((dreamApply?.result as { isError?: boolean }).isError).toBeUndefined();
+			expect(readMemories(paths).find(r => r.id === 2)?.scope).toBe("nebula");
+
+			// memory_forget with supersededBy
+			const fgt = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "memory_forget", arguments: { id: 2, supersededBy: 1 } } },
+				agyCtx,
+			);
+			expect((fgt?.result as { isError?: boolean }).isError).toBeUndefined();
+			expect(readMemories(paths).find(r => r.id === 2)?.superseded_by).toBe(1);
+		} finally {
+			cleanup();
+		}
+	});
 });
