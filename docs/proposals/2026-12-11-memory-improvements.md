@@ -1,6 +1,7 @@
 # clue 记忆改进提案（2026-12-11，修订版）
 
 > 状态：提案，未实现。只加文档，不改代码，供本地 Agent 评审。
+> 给评审者的说明：这是一份讨论稿，不是实施指令。请独立核查代码，质疑每一项建议，不要直接按推荐修复或合并。下面的“分析过程”就是这份提案是怎么来的，哪里是推测、哪里是核查过的、哪里还不确定。
 > 修订说明：初版把新功能排在前面，顺序错了。经代码核查后修订：先修安全边界和兼容性，再谈新功能。另纠正两处：P6 回执、P7 导出已有实现，不是新功能。
 
 ## 背景
@@ -8,6 +9,68 @@
 clue v0.10 已有：`memories.jsonl`（preference / decision / pitfall）、`briefs.json`、FTS5 全文检索的 `recall.db`、置顶硬预算、事务写入与逻辑撤回、项目隐私围栏、人类独占置顶锁。
 
 对比了以下系统后整理：Magpie（yetone/magpie）、Hermes Agent + Hindsight、ChatGPT 记忆、Claude Code 记忆、Muse。
+
+## 分析过程：这份提案是怎么来的
+
+### 1. 最初的对比：没通读代码，主观排名不可当结论
+
+一开始的对比只读了 README、目录结构和外部系统文档，没有逐行审 clue 代码。给出的排名（例如 Magpie、Hermes+Hindsight、Muse、CLUE 的分数）是主观判断，没有统一基准，换个标准就会变，只能当方向参考。
+
+这个阶段得出的方向是对的，但细节不可信：哪些功能已有、哪些是新功能、优先级怎么排，都没经过代码验证。
+
+### 2. 外部评价：GPT 的评价，不是用户的结论
+
+之后收到一份 GPT 对 CLUE 的评价（注意：这是 GPT 的结论，不是用户的结论）。它给的分数是公开标准 5.5/10、自用潜力 7/10，核心判断是：设计思路好于一般个人记忆项目，但还不能称为可靠的跨 Harness 记忆基础设施；最大问题不是功能不够，而是安全边界和兼容性承诺还没被证明。
+
+它指出的问题包括：项目隔离 Fail-open、memory_show 无检查、七个 Harness 兼容性承诺过大、FTS 无语义检索、秘密过滤只是正则、recall.db 明文且无 Git 备份、性能数字无独立基准、README 没写 PATH 安装。
+
+### 3. 代码核查：逐项对照，查实了大部分，也纠正了一处
+
+针对上面那份评价，逐项对照了代码（main 分支，v0.10.0，HEAD 99fc6c7）：
+
+查实了的：
+
+- Fail-open：`project.ts` 在 home 或工作区根目录返回 `projectKey: null`；`store.ts` 的 `recallSessions` 只有 projKey 非空才加 `s.project IN (?, 'global')`，null 时不加过滤。
+- memory_show 无检查：`showSessionWindow` 没有 project 参数，`server.ts` 的 `memory_show` 只按 sessionId 查。
+- Hermes 只装 Skill 文件：`install.ts:258`，config.yaml 和 Hook 要手动改。
+- Codex 不校验已有配置：`mergeCodexTomlMcp` 只要已有 `[mcp_servers.clue]` 就直接返回。
+- 无 Adapter 测试、无 GitHub Actions，只有 core / mcp / recall 三组测试。
+- 无语义检索，只有 FTS5 trigram + 中文 bigram；单条消息截断 8000 字符。
+- README 写 clone 后直接 `clue install --all`，没写 PATH 安装步骤。
+
+纠正了一处：
+
+- GPT 说 recall.db 被 .gitignore 排除，位置不精确。仓库根目录的 .gitignore 里没有，是 `~/.clue` 下生成的 gitignore（`config.ts:100`）排除了 recall.db。结论相同（memories.jsonl 有 Git 历史，recall.db 没有），但位置要说准。
+
+### 4. 初版 PR 的错误：优先级反了，两条撞了已有功能
+
+初版 PR 的问题是在这一步才发现的：
+
+- 优先级反了：先写了 reflect、混合检索等新功能，没把修隔离放最前面。
+- P6 写成“新增回执”，实际 clue 已有 `clue receipt` 和 `src/core/receipt.ts` 的 `buildReceiptData`。
+- P7 写成“新增导出”，实际 clue 已有 `clue export / restore` 和 `src/core/export.ts`。
+
+所以修订版把 P0 / P0b 放最前面，P6 / P7 改成“已有功能补齐”。
+
+### 5. Hermes + Hindsight 为什么值得借鉴：分析过程
+
+Hermes 自带记忆很小（`MEMORY.md` 约 2200 字符，会话开始就冻结），所以它用 `MemoryProvider` 接口挂外部记忆，Hindsight 是其中效果较好的一个。
+
+Hindsight 好在三点：四张网（world / experience / observation / opinion）分开存；retain / recall / reflect 三个动作，其中 reflect 能跨会话合成观察和心智模型；TEMPR 四路检索（语义 + BM25 + 实体图 + 时间）再重排、按 token 预算裁剪。
+
+但它的数字要打折：LongMemEval 91.4%（Gemini-3）、LoCoMo 89.61% 都是论文 / 厂商自报，模型依赖强，不能直接横向比较。它的代价是 Postgres + pgvector 重栈、LLM 抽事实的成本、reflect 合成错的风险。clue 借鉴时只取 reflect、时间有效期、可选混合检索这三点，不要照搬重栈。
+
+## 未决问题：需要评审者自己判断的
+
+以下问题这份提案没有定论，请评审者核查后决定，不要直接照抄：
+
+- Fail-closed 的具体 UX：无法识别项目时，是直接拒绝、只给 global、还是提示授权？哪种对日常使用影响最小？
+- Hermes 自动写 config.yaml 的风险：自动改用户配置文件，备份和回滚怎么做才安全？还是只明确手动边界就够了？
+- Codex 修复错误配置时：怎么判断“错误”，备份后修复的边界在哪？
+- P4 混合检索是否值得：增加语义层会不会违背 clue 轻量、零向量库的卖点？可选依赖的维护成本谁来承担？
+- P5 reflect 合成错的风险：产物走 candidate 确认够不够？有没有更严格的校验？
+- 性能数字要什么规模的基准才算可信：多少会话、多大数据库、多进程并发，才算证明了 <50ms / 毫秒级检索？
+- P3 kind 扩到 7 类：是真的需要，还是只加标签就够了？会不会让记忆模型变复杂？
 
 ## P0：先修项目隔离 Fail-open 和 memory_show 绕过（最优先）
 
