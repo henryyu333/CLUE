@@ -162,7 +162,9 @@ describe("cross-platform adapter wiring and standalone binary behavior", () => {
 				execPath: simpleExe,
 			});
 			const codexHooks = JSON.parse(readFileSync(join(fakeHome, ".codex", "hooks.json"), "utf8"));
-			const expectedCodexHomeArg = ` --home ${join(fakeHome, ".clue").replaceAll("/", "\\")}`;
+			const codexHome = join(fakeHome, ".clue").replaceAll("/", "\\");
+			const formattedCodexHome = /^[a-zA-Z0-9_.:\\-]+$/.test(codexHome) ? codexHome : `"${codexHome}"`;
+			const expectedCodexHomeArg = ` --home ${formattedCodexHome}`;
 			expect(codexHooks.hooks.UserPromptSubmit[0].hooks[0].command).toBe(
 				`C:\\Tools\\clue.exe hook prompt --harness codex --with-boot${expectedCodexHomeArg}`,
 			);

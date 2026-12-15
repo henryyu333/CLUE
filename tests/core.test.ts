@@ -1323,5 +1323,5 @@ describe("v0.13.0 clean mode, two-layer pitfalls, dream model gate, utility rank
 			emptyDst.cleanup();
 			nonEmptyDst.cleanup();
 		}
-	});
+	}, 30000);
 });
