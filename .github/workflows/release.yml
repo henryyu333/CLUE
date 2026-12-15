@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun run typecheck
+      - run: bun test
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: bun-linux-x64, asset_os: linux, arch: x64, archive: tar.gz, native: true }
+          - { os: ubuntu-latest, target: bun-linux-arm64, asset_os: linux, arch: arm64, archive: tar.gz, native: false }
+          - { os: macos-15-intel, target: bun-darwin-x64, asset_os: darwin, arch: x64, archive: tar.gz, native: true }
+          - { os: macos-15-intel, target: bun-darwin-arm64, asset_os: darwin, arch: arm64, archive: tar.gz, native: false }
+          - { os: windows-latest, target: bun-windows-x64, asset_os: windows, arch: x64, archive: zip, native: true }
+          - { os: windows-latest, target: bun-windows-arm64, asset_os: windows, arch: arm64, archive: zip, native: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun run typecheck
+      - run: bun test
+      - run: bun run build:extension
+      - name: Compile target
+        shell: bash
+        run: |
+          bun build --compile --target=${{ matrix.target }} \
+            --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+            --asset dist/generated/clue-extension.txt \
+            src/cli.ts --outfile dist/clue
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          binary="dist/clue"
+          if [ "${{ matrix.asset_os }}" = "windows" ]; then binary="dist/clue.exe"; fi
+          if [ "${{ matrix.native }}" = "true" ]; then
+            test "$("$binary" version)" = "clue $version"
+          else
+            echo "Cross-compiled ${{ matrix.target }}; native execution is not available on this runner."
+          fi
+          stage="dist/package"
+          mkdir -p "$stage"
+          cp "$binary" "$stage/"
+          asset="clue_${version}_${{ matrix.asset_os }}_${{ matrix.arch }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            powershell.exe -NoProfile -NonInteractive -Command "Compress-Archive -LiteralPath 'dist/package/clue.exe' -DestinationPath 'dist/$asset.zip' -Force"
+          else
+            tar -czf "dist/$asset.tar.gz" -C "$stage" ./clue
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum clue_* > SHA256SUMS)
+          else
+            (cd dist && shasum -a 256 clue_* > SHA256SUMS)
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clue-${{ matrix.asset_os }}-${{ matrix.arch }}
+          path: |
+            dist/clue_*
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          test "$version" = "$(jq -r .version package.json)"
+          mkdir -p release
+          find artifacts -type f \( -name 'clue_*' -o -name 'SHA256SUMS' \) -exec cp {} release/ \;
+          cp install/install.sh install/install.ps1 release/
+          (cd release && sha256sum clue_* > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" release/clue_* release/SHA256SUMS release/install.sh release/install.ps1 \
+            --verify-tag --draft --title "$GITHUB_REF_NAME" \
+            --notes "Draft release for clue $version. Review installation and compatibility before publishing."

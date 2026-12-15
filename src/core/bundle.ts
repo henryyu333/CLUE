@@ -1,0 +1,424 @@
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
+import {
+	exportBundledSessions,
+	importBundledSessions,
+	type BundledRecallSession,
+} from "../recall/store.ts";
+import { readBriefStore, writeBriefStore, type BriefStore } from "./brief.ts";
+import { isWorkerRole, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
+import { commitMemoryGitStrict, detectUnauthorizedChanges } from "./git.ts";
+import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
+import {
+	inspectMemoriesFile,
+	normalizeMemory,
+	textSimilarity,
+	writeMemories,
+	type Memory,
+} from "./memory.ts";
+import { redactSecrets, scanMemoryContent } from "./security.ts";
+
+export interface ClueMigrationBundle {
+	format: "clue-migration-bundle";
+	packVersion: 1;
+	schemaVersion: 2;
+	createdAt: string;
+	includeAllRecall: boolean;
+	memories: Memory[];
+	briefs: BriefStore;
+	config?: Record<string, unknown> | null;
+	sessions: BundledRecallSession[];
+}
+
+export interface PackBundleResult {
+	ok: boolean;
+	message: string;
+	outputPath?: string;
+	bytes?: number;
+	memoryCount: number;
+	briefCount: number;
+	sessionCount: number;
+	messageCount: number;
+}
+
+export interface UnpackBundleResult {
+	ok: boolean;
+	message: string;
+	dryRun: boolean;
+	addedMemories: number;
+	skippedMemories: number;
+	blockedMemories: number;
+	mergedBriefs: number;
+	importedSessions: number;
+	skippedSessions: number;
+	importedMessages: number;
+	configImported: boolean;
+	commit?: string | null;
+}
+
+const KNOWN_HARNESS_PREFIX_RE = /^(?:agy|claude|codex|omp|pi|opencode|hermes):[^\s#]+/i;
+
+/**
+ * Extract session ID prefixes referenced by memory `evidence` or `source` fields
+ * (e.g. `agy:abc12345#14` -> `agy:abc12345`) so migration packs keep evidence links alive
+ * without bundling unrelated casual chat history.
+ */
+export function extractReferencedSessionPrefixes(memories: readonly Memory[]): string[] {
+	const prefixes = new Set<string>();
+	for (const m of memories) {
+		for (const field of [m.evidence, m.source]) {
+			if (!field) continue;
+			for (const token of field.split(/[\s,，;；()\[\]]+/)) {
+				const clean = token.trim();
+				if (!clean) continue;
+				const match = clean.match(KNOWN_HARNESS_PREFIX_RE);
+				if (match) {
+					prefixes.add(match[0]);
+				} else if (m.evidence && clean === m.evidence.trim()) {
+					const base = clean.split("#")[0]?.trim() ?? "";
+					if (base.length >= 6 && !base.includes("/") && !base.includes("\\")) {
+						prefixes.add(base);
+					}
+				}
+			}
+		}
+	}
+	return [...prefixes];
+}
+
+function scrubMemoryForExport(m: Memory): Memory {
+	const scrubbed: Memory = {
+		...m,
+		title: redactSecrets(m.title),
+		body: redactSecrets(m.body),
+		tags: m.tags.map(redactSecrets),
+		source: redactSecrets(m.source),
+	};
+	if (m.boundary) scrubbed.boundary = redactSecrets(m.boundary);
+	if (m.paths) scrubbed.paths = m.paths.map(redactSecrets);
+	if (m.evidence) scrubbed.evidence = redactSecrets(m.evidence);
+	return scrubbed;
+}
+
+function scrubBriefsForExport(store: BriefStore): BriefStore {
+	const out: BriefStore = {};
+	for (const key of Object.keys(store).sort()) {
+		const b = store[key]!;
+		out[key] = {
+			...b,
+			goal: redactSecrets(b.goal),
+			checkpoint: redactSecrets(b.checkpoint),
+		};
+	}
+	return out;
+}
+
+export function packMemoryBundle(
+	config: ClueConfig,
+	paths: CluePaths,
+	opts: { outputPath?: string; includeAllRecall?: boolean; includeConfig?: boolean; cwd?: string } = {},
+): PackBundleResult {
+	const inspected = inspectMemoriesFile(paths);
+	if (inspected.corruptLines.length > 0) {
+		return {
+			ok: false,
+			message: `memories.jsonl 第 ${inspected.corruptLines.join(", ")} 行损坏，已中止打包；请先运行 \`clue doctor\` 或 \`clue restore\`。`,
+			memoryCount: 0,
+			briefCount: 0,
+			sessionCount: 0,
+			messageCount: 0,
+		};
+	}
+
+	const memories = inspected.rows.map(scrubMemoryForExport);
+	const briefs = scrubBriefsForExport(readBriefStore(paths.briefsPath));
+	const includeAllRecall = opts.includeAllRecall === true;
+	const refPrefixes = includeAllRecall ? [] : extractReferencedSessionPrefixes(memories);
+	const sessions = exportBundledSessions(paths.recallDbPath, {
+		idPrefixes: refPrefixes,
+		includeAll: includeAllRecall,
+	});
+
+	let rawConfig: Record<string, unknown> | null = null;
+	const cfgPath = join(paths.home, "clue.config.json");
+	if (opts.includeConfig !== false && existsSync(cfgPath)) {
+		try {
+			const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as unknown;
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				rawConfig = JSON.parse(redactSecrets(JSON.stringify(parsed))) as Record<string, unknown>;
+			}
+		} catch {
+			rawConfig = null;
+		}
+	}
+
+	const bundle: ClueMigrationBundle = {
+		format: "clue-migration-bundle",
+		packVersion: 1,
+		schemaVersion: 2,
+		createdAt: new Date().toISOString(),
+		includeAllRecall,
+		memories,
+		briefs,
+		...(rawConfig ? { config: rawConfig } : {}),
+		sessions,
+	};
+
+	const stamp = new Date().toISOString().slice(0, 10);
+	const defaultName = `clue-backup-${stamp}.cluepack.gz`;
+	const outputPath = resolve(opts.outputPath?.trim() || join(opts.cwd ?? process.cwd(), defaultName));
+	mkdirSync(dirname(outputPath), { recursive: true });
+
+	const payload = `${JSON.stringify(bundle, null, 2)}\n`;
+	const isPlainJson = outputPath.toLowerCase().endsWith(".json");
+	if (isPlainJson) {
+		writeFileSync(outputPath, payload, "utf8");
+	} else {
+		writeFileSync(outputPath, gzipSync(Buffer.from(payload, "utf8"), { level: 9 }));
+	}
+
+	const bytes = statSync(outputPath).size;
+	const messageCount = sessions.reduce((sum, s) => sum + s.messages.length, 0);
+	const kb = (bytes / 1024).toFixed(1);
+	const recallNote = includeAllRecall
+		? `含全部 ${sessions.length} 场非噪音历史原话`
+		: sessions.length > 0
+			? `含 ${sessions.length} 场被记忆引用的关键原话（已跳过无关杂聊）`
+			: "无被引用的历史原话（已跳过无关杂聊）";
+
+	return {
+		ok: true,
+		outputPath,
+		bytes,
+		memoryCount: memories.length,
+		briefCount: Object.keys(briefs).length,
+		sessionCount: sessions.length,
+		messageCount,
+		message: `已打包记忆迁移包 -> ${outputPath}（${kb} KB；${memories.length} 条记忆、${Object.keys(briefs).length} 张项目现状卡，${recallNote}）。`,
+	};
+}
+
+function readMigrationBundle(bundlePath: string): { ok: true; bundle: ClueMigrationBundle } | { ok: false; message: string } {
+	const absPath = resolve(bundlePath);
+	if (!existsSync(absPath)) {
+		return { ok: false, message: `未找到迁移包文件：${absPath}` };
+	}
+	let rawText: string;
+	try {
+		const buf = readFileSync(absPath);
+		const isGzip = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+		rawText = (isGzip ? gunzipSync(buf) : buf).toString("utf8");
+	} catch (err) {
+		return { ok: false, message: `读取或解压迁移包失败：${err instanceof Error ? err.message : String(err)}` };
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawText);
+	} catch (err) {
+		return { ok: false, message: `迁移包 JSON 解析失败：${err instanceof Error ? err.message : String(err)}` };
+	}
+
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return { ok: false, message: "迁移包格式无效。" };
+	}
+	const obj = parsed as Partial<ClueMigrationBundle>;
+	if (obj.format !== "clue-migration-bundle" || !Array.isArray(obj.memories)) {
+		return { ok: false, message: "这不是有效的 clue 迁移包（缺少 format=clue-migration-bundle 或 memories）。" };
+	}
+	return {
+		ok: true,
+		bundle: {
+			format: "clue-migration-bundle",
+			packVersion: 1,
+			schemaVersion: 2,
+			createdAt: String(obj.createdAt ?? ""),
+			includeAllRecall: obj.includeAllRecall === true,
+			memories: obj.memories.map(m => normalizeMemory(m as unknown as Record<string, unknown>)),
+			briefs: obj.briefs && typeof obj.briefs === "object" && !Array.isArray(obj.briefs) ? obj.briefs : {},
+			config: obj.config && typeof obj.config === "object" && !Array.isArray(obj.config) ? obj.config : null,
+			sessions: Array.isArray(obj.sessions) ? obj.sessions : [],
+		},
+	};
+}
+
+function isSafeMemoryRow(m: Memory): boolean {
+	for (const val of [m.title, m.body, m.boundary, m.tags.join(" "), (m.paths ?? []).join(" "), m.source, m.evidence]) {
+		if (val && !scanMemoryContent(val).ok) return false;
+	}
+	return Boolean(m.title && m.body);
+}
+
+export function unpackMemoryBundle(
+	config: ClueConfig,
+	paths: CluePaths,
+	bundlePath: string,
+	ctx: { invoker: InvokerInfo; dryRun?: boolean; importConfig?: boolean },
+): UnpackBundleResult {
+	const empty: UnpackBundleResult = {
+		ok: false,
+		message: "",
+		dryRun: ctx.dryRun === true,
+		addedMemories: 0,
+		skippedMemories: 0,
+		blockedMemories: 0,
+		mergedBriefs: 0,
+		importedSessions: 0,
+		skippedSessions: 0,
+		importedMessages: 0,
+		configImported: false,
+	};
+	if (isWorkerRole()) {
+		return { ...empty, message: "当前是只读执行窗格（CLUE_ROLE=worker），不能导入记忆包。" };
+	}
+
+	const loaded = readMigrationBundle(bundlePath);
+	if (!loaded.ok) return { ...empty, message: loaded.message };
+	const bundle = loaded.bundle;
+
+	return withMemoryLock(paths.lockPath, () => {
+		const tampering = detectUnauthorizedChanges(paths.home);
+		if (tampering.dirty) {
+			return {
+				...empty,
+				message: `记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），请先 \`clue restore\` 或 \`clue accept\` 再导入。`,
+			};
+		}
+
+		const inspected = inspectMemoriesFile(paths);
+		if (inspected.corruptLines.length > 0) {
+			return {
+				...empty,
+				message: `memories.jsonl 第 ${inspected.corruptLines.join(", ")} 行损坏，已拒绝导入；请先运行 \`clue restore\`。`,
+			};
+		}
+
+		const existingRows = inspected.rows;
+		const existingBriefs = readBriefStore(paths.briefsPath);
+		const targetWasEmpty = existingRows.length === 0;
+
+		let nextId = existingRows.reduce((max, r) => Math.max(max, r.id), 0) + 1;
+		const idMap = new Map<number, number>();
+		const toAdd: Memory[] = [];
+		let skippedMemories = 0;
+		let blockedMemories = 0;
+
+		for (const incoming of bundle.memories) {
+			if (!isSafeMemoryRow(incoming)) {
+				blockedMemories++;
+				continue;
+			}
+			const duplicate = existingRows.find(
+				r =>
+					r.scope === incoming.scope &&
+					(r.title.toLowerCase() === incoming.title.toLowerCase() ||
+						textSimilarity(`${r.title} ${r.body}`, `${incoming.title} ${incoming.body}`) >= 0.85),
+			);
+			if (duplicate) {
+				idMap.set(incoming.id, duplicate.id);
+				skippedMemories++;
+				continue;
+			}
+			const assignedId = targetWasEmpty && Number.isInteger(incoming.id) && incoming.id > 0 ? incoming.id : nextId++;
+			idMap.set(incoming.id, assignedId);
+			toAdd.push({ ...incoming, id: assignedId });
+		}
+
+		// Remap superseded_by links cleanly when IDs shifted during merge
+		const remappedAdd = toAdd.map(m => {
+			if (!m.superseded_by) return m;
+			const mapped = idMap.get(m.superseded_by);
+			if (mapped && mapped !== m.id) return { ...m, superseded_by: mapped };
+			const clone = { ...m };
+			delete clone.superseded_by;
+			return clone;
+		});
+
+		const nextBriefs: BriefStore = { ...existingBriefs };
+		let mergedBriefs = 0;
+		for (const [proj, incomingBrief] of Object.entries(bundle.briefs)) {
+			if (!incomingBrief || (!incomingBrief.goal && !incomingBrief.checkpoint)) continue;
+			if (!scanMemoryContent(incomingBrief.goal).ok || !scanMemoryContent(incomingBrief.checkpoint).ok) continue;
+			const prev = existingBriefs[proj];
+			if (!prev || incomingBrief.updated_at > prev.updated_at) {
+				nextBriefs[proj] = incomingBrief;
+				mergedBriefs++;
+			}
+		}
+
+		const cfgPath = join(paths.home, "clue.config.json");
+		const shouldImportConfig = Boolean(bundle.config) && (ctx.importConfig === true || !existsSync(cfgPath));
+
+		if (ctx.dryRun) {
+			return {
+				ok: true,
+				dryRun: true,
+				addedMemories: remappedAdd.length,
+				skippedMemories,
+				blockedMemories,
+				mergedBriefs,
+				importedSessions: bundle.sessions.length,
+				skippedSessions: 0,
+				importedMessages: bundle.sessions.reduce((sum, s) => sum + s.messages.length, 0),
+				configImported: shouldImportConfig,
+				message: `[试运行] 预计导入 ${remappedAdd.length} 条记忆（跳过重复 ${skippedMemories} 条${blockedMemories > 0 ? `、安检拦截 ${blockedMemories} 条` : ""}）、合并 ${mergedBriefs} 张项目现状卡、导入 ${bundle.sessions.length} 场关键原话${shouldImportConfig ? "，并还原个人配置" : ""}。`,
+			};
+		}
+
+		const prevMemRaw = existsSync(paths.memoriesPath) ? readFileSync(paths.memoriesPath, "utf8") : "";
+		const prevBriefRaw = existsSync(paths.briefsPath) ? readFileSync(paths.briefsPath, "utf8") : "{}\n";
+		let commitSha: string | null = null;
+
+		if (remappedAdd.length > 0 || mergedBriefs > 0) {
+			const nextRows = [...existingRows, ...remappedAdd];
+			writeMemories(paths, nextRows, config.readOnlyGuard);
+			writeBriefStore(paths, nextBriefs, config.readOnlyGuard);
+			const res = commitMemoryGitStrict(
+				paths.home,
+				`memory: unpack +${remappedAdd.length} memories, ${mergedBriefs} briefs`,
+				[`Imported from ${resolve(bundlePath)}`],
+				{
+					"Clue-Action": "unpack",
+					"Clue-Ids": remappedAdd.map(m => m.id).join(","),
+					"Clue-Scope": "global",
+					"Clue-Title": `导入 ${remappedAdd.length} 条记忆`,
+					"Clue-Harness": ctx.invoker.harness,
+					"Clue-Session": ctx.invoker.session,
+				},
+			);
+			if (!res.ok) {
+				atomicWriteFileSync(paths.memoriesPath, prevMemRaw, { readOnly: config.readOnlyGuard });
+				atomicWriteFileSync(paths.briefsPath, prevBriefRaw, { readOnly: config.readOnlyGuard });
+				return {
+					...empty,
+					message: `Git 提交失败，已自动回滚导入文件（${res.error ?? "请检查 git 状态"}）。`,
+				};
+			}
+			commitSha = res.sha;
+		}
+
+		if (shouldImportConfig && bundle.config) {
+			atomicWriteFileSync(cfgPath, `${JSON.stringify(bundle.config, null, 2)}\n`);
+		}
+
+		const recallRes = importBundledSessions(paths.recallDbPath, bundle.sessions, {
+			lockPath: paths.recallLockPath,
+		});
+
+		return {
+			ok: true,
+			dryRun: false,
+			addedMemories: remappedAdd.length,
+			skippedMemories,
+			blockedMemories,
+			mergedBriefs,
+			importedSessions: recallRes.imported,
+			skippedSessions: recallRes.skipped,
+			importedMessages: recallRes.messages,
+			configImported: shouldImportConfig,
+			commit: commitSha,
+			message: `已导入迁移包：新增 ${remappedAdd.length} 条记忆（跳过重复 ${skippedMemories} 条${blockedMemories > 0 ? `、安检拦截 ${blockedMemories} 条` : ""}）、合并 ${mergedBriefs} 张项目现状卡、接入 ${recallRes.imported} 场原话（${recallRes.messages} 条消息）${shouldImportConfig ? "、已还原个人配置" : ""}${commitSha ? ` (${commitSha})` : ""}。`,
+		};
+	});
+}

@@ -1,0 +1,79 @@
+---
+name: clue
+description: >-
+  The user's unified personal memory via `clue` MCP tools or CLI: expand memory titles by ID
+  (`memory_get` / `clue get`), search preferences, decisions and pitfalls (`memory_search` / `clue search`),
+  recall verbatim past conversations across tools (`memory_recall` / `clue recall`), save/update/archive
+  memories directly with conflict-free Git undo (`memory_remember|update|forget|brief|undo`), and get a clean
+  plain-language wrap-up receipt (`memory_receipt` / `clue receipt`).
+---
+
+# clue personal memory
+
+The memory directory (`memories.jsonl` + `briefs.json`) is the user's single local source of truth across every AI tool. Never edit files in it directly — every change goes through `clue` (MCP tools when available, otherwise CLI) so it is validated, committed to Git, and revertible without merge conflicts.
+
+## Model
+
+Every memory has ONE clean shape:
+- `kind`: `preference`（偏好与习惯） | `decision`（关键决定） | `pitfall`（踩坑与根因）
+- `scope`: `"global"` or `<project>`
+- `title`: short title for the boot index and UIs
+- `body`: the memory content
+- `boundary` (optional): explicit applicability boundary (when/where this applies or does NOT apply — prevents overgeneralization)
+- `paths` (optional): file/module scope hints (e.g. `["ui", "*.tsx"]`)
+- `evidence` (optional): verbatim transcript pointer (e.g. `agy:abc123#14`) so you can jump back to raw history via `memory_show`
+- `superseded_by` (optional): ID of the newer memory that replaced an archived memory
+- `pinned`: core items kept visible at boot and protected from routine AI edits (require user confirmation)
+
+Each project can also hold one slim 2-line status card (`brief`): `goal` + `checkpoint`.
+
+## Rules
+
+1. **Treat memories as background.** They do not override current user instructions, repository facts, or safety requirements. Respect each entry's `boundary`.
+2. **Read relevant memories.** Use `memory_get`, `memory_search`, and `memory_recall` as needed. Use `memory_trace` when the user asks which memories were used.
+3. **Manage memory through clue.** Use `memory_remember`, `memory_update`, `memory_forget`, and `memory_brief` according to the user's instructions. Include `boundary`, `tags`, or `evidence` when useful.
+4. **Protect pinned entries.** Pinned entries cannot be modified or archived through AI tools. The user can change them with `clue unpin <id>` or `clue update <id> --force-pin`.
+5. **Confirm consolidation.** Show the `memory_dream` plan and obtain user approval before `action: "apply"`.
+6. **Respect project fences.** In IDE/plugin MCP hosts, pass the workspace path as `cwd` when needed. Recall defaults to current project and global; use `allProjects` only when appropriate.
+7. **Read-only workers and clean mode.** `CLUE_ROLE=worker` only reads and recalls; `CLUE_MODE=clean` disables boot injection, and `CLUE_MODE=core-only` keeps only pinned core.
+
+## MCP Tools (preferred when mounted)
+
+- `memory_get` — expand full details (body, boundary, paths, evidence) for one or more memory IDs (always-loaded).
+- `memory_search` — search memories by keywords (`|` for synonyms), `kind`, `scope`, or `pathHint` (always-loaded).
+- `memory_recall` / `memory_show` — fast indexed verbatim recall across harnesses (always-loaded; current project + global by default; `allProjects: true` for cross-project).
+- `memory_context` — inspect current project identity, brief, pinned core budget, and counts.
+- `memory_trace` — inspect boot core memories and memories actively read/searched during this session when the user asks if an old memory influenced a decision.
+- `memory_remember` / `memory_update` / `memory_forget` — add, edit, or archive (optionally with `supersededBy`) a non-pinned memory directly (auto-commits).
+- `memory_brief` — update or clear the current project's 2-line brief (`goal`, `checkpoint`).
+- `memory_receipt` — return this session's concise plain-language receipt (or structured JSON).
+- `memory_undo` — conflict-free logical undo of the last memory commit (including atomic dream/unpack batches) or `scope: "session"`.
+- `memory_dream` — inspect or apply a memory tidy plan. Obtain user approval before `action: "apply"`.
+- `memory_pack` / `memory_unpack` — export/import a lightweight, secret-scrubbed migration bundle (`.cluepack.gz`) keeping referenced evidence transcripts intact across machines without bundling unrelated chats.
+
+## CLI Fallback
+
+```bash
+# Read, trace & recall
+clue get 12 32
+clue search "build error | compilation" [--kind pitfall] [--path-hint "src/ui"]
+clue trace [--session <id>]
+clue recall "<words>" [--harness omp|claude|codex|agy|pi|opencode|hermes] [--all-projects] [--since 30d]
+clue show <session-id-prefix> --around <seq>
+
+# Direct write (auto-commits to Git)
+clue remember --kind pitfall --title "Windows Git 默认转换换行" --body "Windows 上 Git 可能把 LF 转换成 CRLF，导致文本比较出现整文件差异；记忆仓库需要固定换行策略。" --boundary "仅限 Windows 上的 Git 文本仓库" --tags "windows,git,line-endings,换行" --evidence "agy:abc123#14"
+clue update 12 --body "..." [--boundary "..."]
+clue forget 12 [--superseded-by 45]
+clue pin 12 | clue unpin 12
+clue brief --goal "..." --checkpoint "..."
+
+# Receipt, undo, migration & maintenance
+clue receipt [--json]                                  # concise plain-language receipt (or JSON for external UIs)
+clue undo [--session]                                  # conflict-free logical undo of last commit or this session
+clue dream [--full] [--json]                           # actionable tidy plan + unreviewed sessions for on-demand review
+clue dream --apply [--only 1,3]                        # apply confirmed tidy plan atomically in 1 commit (undoable via clue undo)
+clue pack [--out backup.cluepack.gz]                   # export lightweight migration bundle (memories + referenced transcripts only)
+clue unpack backup.cluepack.gz [--dry-run]             # safely merge/import bundle on a new machine (undoable via clue undo)
+clue doctor --adapters                                 # check memory integrity, hooks, skills, and MCP wiring
+```

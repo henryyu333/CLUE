@@ -1,0 +1,93 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { zstdCompressSync } from "node:zlib";
+
+const [repoRoot, sandbox] = process.argv.slice(2);
+if (!repoRoot || !sandbox) throw new Error("expected repository root and sandbox");
+const home = join(sandbox, "home");
+const clueHome = join(sandbox, "memory");
+const load = (path: string) => import(pathToFileURL(path).href);
+
+const core = await load(join(repoRoot, "src", "core", "index.ts"));
+const recall = await load(join(repoRoot, "src", "recall", "index.ts"));
+const config = core.loadClueConfig(clueHome);
+const paths = core.ensureClueStorage(config);
+const write = core.rememberMemory(config, paths, {
+	kind: "preference",
+	title: "Node runtime smoke",
+	body: "A memory written through the Node-compatible core remains retrievable.",
+}, { invoker: { harness: "node", session: "node-runtime-session" } });
+if (!write.ok) throw new Error(write.message);
+
+const piSession = join(home, ".pi", "agent", "sessions", "sandbox", "node-runtime.jsonl");
+mkdirSync(join(piSession, ".."), { recursive: true });
+writeFileSync(piSession, [
+	JSON.stringify({ type: "session", version: 3, id: "node-runtime-session", timestamp: new Date().toISOString(), cwd: sandbox }),
+	JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: new Date().toISOString(), message: { role: "user", content: [{ type: "text", text: "nodezstduniquemarker" }], timestamp: Date.now() } }),
+	JSON.stringify({ type: "message", id: "m2", parentId: "m1", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "The Node runtime retrieved this original conversation." }], api: "test", provider: "test", model: "test", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() } }),
+].join("\n") + "\n");
+
+const codexSession = join(home, ".codex", "sessions", "2026", "12", "16", "rollout-node-runtime.jsonl.zst");
+mkdirSync(join(codexSession, ".."), { recursive: true });
+writeFileSync(codexSession, zstdCompressSync(Buffer.from([
+	JSON.stringify({ type: "session_meta", payload: { id: "node-runtime-codex", cwd: sandbox, timestamp: new Date().toISOString() } }),
+	JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "nodezstduniquemarker" }] } }),
+].join("\n") + "\n")));
+
+recall.indexRecallSessions(paths.recallDbPath, { homeDir: home });
+const hits = recall.recallSessions(paths.recallDbPath, { query: "nodezstduniquemarker", project: null, allProjects: true, includeNoise: true });
+if (hits.length !== 2) throw new Error(`expected file and Zstandard recall, got ${hits.length}`);
+
+interface HostContext {
+	cwd: string;
+	model: string;
+	sessionManager: { getSessionId(): string };
+}
+interface ToolResult {
+	content: Array<{ type: string; text: string }>;
+	isError?: boolean;
+}
+interface ToolDefinition {
+	name: string;
+	execute(id: string, params: Record<string, unknown>, signal: unknown, onUpdate: unknown, ctx: HostContext): Promise<ToolResult>;
+}
+type EventHandler = (event: Record<string, unknown>, ctx: HostContext) => unknown;
+
+const extension = await load(process.argv[4] || join(home, ".pi", "agent", "extensions", "clue-memory.ts"));
+const tools = new Map<string, ToolDefinition>();
+const events = new Map<string, EventHandler>();
+const host = {
+	on(name: string, handler: EventHandler) { events.set(name, handler); },
+	registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); },
+	registerCommand() {},
+	sendMessage() {},
+	setLabel() {},
+};
+extension.default(host);
+if (tools.size < 15) throw new Error(`expected at least 15 tools, got ${tools.size}`);
+const ctx = { cwd: sandbox, model: "test", sessionManager: { getSessionId: () => "node-runtime-session" } };
+events.get("session_start")?.({}, ctx);
+const turn = events.get("before_agent_start")?.({ prompt: "hello", systemPrompt: "base" }, ctx);
+if (!turn || typeof turn !== "object" || !("systemPrompt" in turn) || typeof turn.systemPrompt !== "string" || !turn.systemPrompt.includes("<clue-memory")) {
+	throw new Error("boot memory was not injected");
+}
+const search = await tools.get("memory_search")!.execute("test", { query: "Node runtime smoke" }, undefined, undefined, ctx);
+if (!search.content[0]!.text.includes("Node runtime smoke")) throw new Error("memory_search failed");
+const remembered = await tools.get("memory_remember")!.execute("test", {
+	kind: "decision",
+	title: "Pi tool smoke",
+	body: "The pi extension writes through the shared core.",
+}, undefined, undefined, ctx);
+if (!remembered.content[0]!.text.includes("已记住")) throw new Error("memory_remember failed");
+const recalled = await tools.get("memory_recall")!.execute("test", { query: "nodezstduniquemarker", allProjects: true, includeNoise: true }, undefined, undefined, ctx);
+if (!recalled.content[0]!.text.includes("nodezstduniquemarker")) throw new Error("memory_recall failed");
+
+console.log(JSON.stringify({
+	runtime: "node",
+	memoryWrite: write.message,
+	recall: hits.length,
+	tools: tools.size,
+	bootInjected: true,
+	searchFound: true,
+}));
