@@ -210,6 +210,28 @@ describe("cross-platform adapter wiring and standalone binary behavior", () => {
 		}
 	});
 
+	test("source extension install keeps the Pi TUI loader out of OMP and OpenCode", () => {
+		const fakeHome = mkdtempSync(join(tmpdir(), "clue-source-ext-"));
+		try {
+			const common = { homeDir: fakeHome, clueHome: join(fakeHome, ".clue"), platform: process.platform, compiled: false };
+			expect(installHarnessAdapter({ ...common, target: "omp" }).ok).toBe(true);
+			expect(installHarnessAdapter({ ...common, target: "pi" }).ok).toBe(true);
+			expect(installHarnessAdapter({ ...common, target: "opencode" }).ok).toBe(true);
+			const ompExtension = readFileSync(join(fakeHome, ".omp", "agent", "extensions", "clue-memory.ts"), "utf8");
+			expect(ompExtension).toContain('const HARNESS = "omp";');
+			expect(ompExtension).not.toContain("@earendil-works/pi-tui");
+			expect(ompExtension).not.toContain("__CLUE_PI_TUI_IMPORT__");
+			const piExtension = readFileSync(join(fakeHome, ".pi", "agent", "extensions", "clue-memory.ts"), "utf8");
+			expect(piExtension).toContain('const HARNESS = "pi";');
+			expect(piExtension).toContain('import("@earendil-works/pi-tui")');
+			expect(piExtension).not.toContain("__CLUE_PI_TUI_IMPORT__");
+			const opencodePlugin = readFileSync(join(fakeHome, ".config", "opencode", "plugins", "clue-memory.js"), "utf8");
+			expect(opencodePlugin).not.toContain("@earendil-works/pi-tui");
+		} finally {
+			rmSync(fakeHome, { recursive: true, force: true });
+		}
+	});
+
 	test("switches generated extensions between source and bundled modes without duplicates", () => {
 		const fakeHome = mkdtempSync(join(tmpdir(), "clue-extension-switch-"));
 		try {
@@ -371,7 +393,16 @@ describe("cross-platform adapter wiring and standalone binary behavior", () => {
 				expect(readFileSync(join(home, ".claude", "skills", "clue", "SKILL.md"), "utf8")).toContain("clue");
 				const piExtension = readFileSync(join(home, ".pi", "agent", "extensions", "clue-memory.js"), "utf8");
 				expect(piExtension).toContain('var HARNESS = "pi"');
+				expect(piExtension).toContain('import("@earendil-works/pi-tui")');
+				expect(piExtension).not.toContain("__CLUE_PI_TUI_IMPORT__");
 				expect(piExtension).not.toContain(REPO_ROOT);
+				const ompExtension = readFileSync(join(home, ".omp", "agent", "extensions", "clue-memory.js"), "utf8");
+				expect(ompExtension).toContain('var HARNESS = "omp"');
+				expect(ompExtension).not.toContain("@earendil-works/pi-tui");
+				expect(ompExtension).not.toContain("__CLUE_PI_TUI_IMPORT__");
+				expect(ompExtension).not.toContain(REPO_ROOT);
+				const opencodePlugin = readFileSync(join(home, ".config", "opencode", "plugins", "clue-memory.js"), "utf8");
+				expect(opencodePlugin).not.toContain("@earendil-works/pi-tui");
 				const nodeSmoke = JSON.parse(execFileSync("node", [join(REPO_ROOT, "tests", "helpers", "node-runtime-smoke.ts"), REPO_ROOT, sandbox, join(home, ".pi", "agent", "extensions", "clue-memory.js")], {
 					cwd: sandbox,
 					env,

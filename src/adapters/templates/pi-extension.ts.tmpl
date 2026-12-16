@@ -242,9 +242,10 @@ export default function clueMemory(pi: HostApi) {
 	});
 
 	// Pi only: render persisted receipts in the TUI without touching OMP's loader or context.
+	const loadPiTui = (__CLUE_PI_TUI_IMPORT__) as (() => Promise<{ Text: new (text: string) => unknown }>) | undefined;
 	const piRendererReady =
-		HARNESS === "pi" && pi.registerEntryRenderer
-			? import("@earendil-works/pi-tui")
+		HARNESS === "pi" && loadPiTui && pi.registerEntryRenderer
+			? loadPiTui()
 					.then(({ Text }) => {
 						pi.registerEntryRenderer?.("clue-receipt", entry => {
 							const data = entry.data;
