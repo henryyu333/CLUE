@@ -217,8 +217,8 @@ export default function clueMemory(pi: HostApi) {
 		const content = `✦ clue 本轮已记下（说「撤掉 #编号」或「撤回记忆」可撤回）\n${receipt}`;
 		if (HARNESS === "omp") {
 			pi.sendMessage({ customType: "clue-receipt", content, display: true, excludeFromContext: true, attribution: "agent" });
-		} else {
-			pi.sendMessage({ customType: "clue-receipt", content, display: true, details: {} });
+		} else if (pi.appendEntry) {
+			pi.appendEntry("clue-receipt", { content });
 		}
 	});
 
@@ -241,8 +241,25 @@ export default function clueMemory(pi: HostApi) {
 		},
 	});
 
+	// Pi only: render persisted receipts in the TUI without touching OMP's loader or context.
+	const piRendererReady =
+		HARNESS === "pi" && pi.registerEntryRenderer
+			? import("@earendil-works/pi-tui")
+					.then(({ Text }) => {
+						pi.registerEntryRenderer?.("clue-receipt", entry => {
+							const data = entry.data;
+							if (!data || typeof data !== "object") return undefined;
+							const content = (data as { content?: unknown }).content;
+							if (typeof content !== "string") return undefined;
+							return new Text(content);
+						});
+					})
+					.catch(error => {
+						console.error("clue: Pi receipt renderer unavailable:", error);
+					})
+			: undefined;
 	const z = pi.zod ?? jsonSchemaBuilder();
-	if (!pi.registerTool) return;
+	if (!pi.registerTool) return piRendererReady;
 	const registerMemoryTool = (spec: Record<string, unknown> & { parameters: SchemaNode }) => {
 		const exposure = spec.loadMode === "discoverable"
 			? HARNESS === "pi" ? { exposure: "direct", defaultActive: true } : { exposure: "deferred", defaultActive: false }
@@ -451,7 +468,7 @@ export default function clueMemory(pi: HostApi) {
 		},
 	});
 
-	if (worker) return;
+	if (worker) return piRendererReady;
 
 	const invokerOf = (ctx: HostContext) => ({ harness: HARNESS, session: sessionId(ctx) || detectInvoker().session });
 
@@ -768,4 +785,5 @@ export default function clueMemory(pi: HostApi) {
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},
 	});
+	return piRendererReady;
 }
