@@ -57,11 +57,14 @@ type EventHandler = (event: Record<string, unknown>, ctx: HostContext) => unknow
 const extension = await load(process.argv[4] || join(home, ".pi", "agent", "extensions", "clue-memory.ts"));
 const tools = new Map<string, ToolDefinition>();
 const events = new Map<string, EventHandler>();
+const appendedEntries: Array<{ customType: string; data: unknown }> = [];
+const sentMessages: Array<Record<string, unknown>> = [];
 const host = {
 	on(name: string, handler: EventHandler) { events.set(name, handler); },
 	registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); },
 	registerCommand() {},
-	sendMessage() {},
+	sendMessage(message: Record<string, unknown>) { sentMessages.push(message); },
+	appendEntry(customType: string, data?: unknown) { appendedEntries.push({ customType, data }); },
 	setLabel() {},
 };
 extension.default(host);
@@ -80,6 +83,14 @@ const remembered = await tools.get("memory_remember")!.execute("test", {
 	body: "The pi extension writes through the shared core.",
 }, undefined, undefined, ctx);
 if (!remembered.content[0]!.text.includes("已记住")) throw new Error("memory_remember failed");
+events.get("agent_end")?.({}, ctx);
+const receiptEntries = appendedEntries.filter(e => e.customType === "clue-receipt");
+if (receiptEntries.length !== 1) throw new Error(`expected exactly one clue-receipt entry, got ${receiptEntries.length}`);
+const receiptContent = (receiptEntries[0]!.data as { content?: unknown } | undefined)?.content;
+if (typeof receiptContent !== "string" || !receiptContent.includes("✦ clue 本轮已记下")) throw new Error("receipt entry content missing clue marker");
+if (sentMessages.length !== 0) throw new Error(`receipt must not use sendMessage, got ${sentMessages.length} messages`);
+events.get("agent_end")?.({}, ctx);
+if (appendedEntries.filter(e => e.customType === "clue-receipt").length !== 1) throw new Error("empty second agent_end must not duplicate the receipt");
 const recalled = await tools.get("memory_recall")!.execute("test", { query: "nodezstduniquemarker", allProjects: true, includeNoise: true }, undefined, undefined, ctx);
 if (!recalled.content[0]!.text.includes("nodezstduniquemarker")) throw new Error("memory_recall failed");
 
@@ -89,5 +100,8 @@ console.log(JSON.stringify({
 	recall: hits.length,
 	tools: tools.size,
 	bootInjected: true,
+	receiptEntries: receiptEntries.length,
+	receiptContent,
+	sendMessageCalls: sentMessages.length,
 	searchFound: true,
 }));

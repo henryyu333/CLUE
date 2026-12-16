@@ -62,6 +62,8 @@ interface HostApi {
 	sendUserMessage?(content: string): void;
 	registerCommand(name: string, spec: { description: string; handler: (args: string | undefined, ctx: HostContext) => unknown }): void;
 	registerTool?(spec: Record<string, unknown>): void;
+	appendEntry?(customType: string, data?: unknown): void;
+	registerEntryRenderer?(customType: string, renderer: (entry: { data?: unknown }, options: unknown, theme: unknown) => unknown): void;
 	setLabel?(label: string): void;
 	zod?: SchemaBuilder;
 }
