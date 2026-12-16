@@ -29,13 +29,13 @@ The installer supports macOS, Windows, and Linux on x64 and arm64. It verifies S
 To install a specific version:
 
 ```bash
-export CLUE_VERSION=v0.1.0
-curl -fsSL https://github.com/henryyu333/CLUE/releases/download/v0.1.0/install.sh | sh
+export CLUE_VERSION=v0.1.1
+curl -fsSL https://github.com/henryyu333/CLUE/releases/download/v0.1.1/install.sh | sh
 ```
 
 ```powershell
-$env:CLUE_VERSION = "v0.1.0"
-irm https://github.com/henryyu333/CLUE/releases/download/v0.1.0/install.ps1 | iex
+$env:CLUE_VERSION = "v0.1.1"
+irm https://github.com/henryyu333/CLUE/releases/download/v0.1.1/install.ps1 | iex
 ```
 
 ## Use
