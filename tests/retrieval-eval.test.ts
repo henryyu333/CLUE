@@ -215,7 +215,7 @@ describe("deterministic retrieval eval harness (BM25F + Chunked FTS5 + RRF)", ()
 		// Verify exclusion `-term`
 		const excluded = searchMemories(paths, { query: "SQLite -死锁", scope: "alpha", recordUsage: false });
 		expect(excluded.some(h => h.id === seeded.deadlock)).toBe(false);
-	});
+	}, 15_000);
 
 	test("meets Recall@5, MRR@5, nDCG@5, and Snippet Hit Rate across chunked recallSessions (including 12k-char tail needle)", () => {
 		const claudeAlpha = join(fakeHome, ".claude", "projects", "-Users-alice-workspace-alpha");

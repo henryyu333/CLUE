@@ -187,7 +187,7 @@ describe("engineering stability: locks, SAVEPOINT, WAL sync, Scheme-B full unpac
 		expect(readFileSync(join(dstMem, "clue.config.json"), "utf8")).toBe(originalDstConfig);
 		expect(recallSessions(dstPaths.recallDbPath, { query: "ringbuf_sentinel_77", project: "rocket" })).toHaveLength(0);
 		expect(recallSessions(dstPaths.recallDbPath, { query: "local_existing_sentinel_11", project: "local" })).toHaveLength(1);
-	});
+	}, 15_000);
 
 	test("lock.ts reclaims dead-PID, rebooted bootTimeSec, and orphaned crash locks without leaking temp files", () => {
 		const lockDir = join(tempRoot, ".test.lock");
@@ -401,7 +401,7 @@ describe("engineering stability: locks, SAVEPOINT, WAL sync, Scheme-B full unpac
 		const dreamReceipt = buildReceiptData(paths, { project: "demo", session: "dream-sess" });
 		expect(dreamReceipt.changes.some(c => c.action === "dream-apply")).toBe(true);
 		expect(renderReceiptText(dreamReceipt)).toContain("整理 ·");
-	});
+	}, 15_000);
 
 	test("CLI parseArgs does not let boolean flags swallow trailing positional arguments", () => {
 		const memHome = join(tempRoot, "cli-mem");

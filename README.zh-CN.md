@@ -29,13 +29,13 @@ irm https://github.com/henryyu333/CLUE/releases/latest/download/install.ps1 | ie
 安装指定版本：
 
 ```bash
-export CLUE_VERSION=v0.1.1
-curl -fsSL https://github.com/henryyu333/CLUE/releases/download/v0.1.1/install.sh | sh
+export CLUE_VERSION=v0.1.2
+curl -fsSL https://github.com/henryyu333/CLUE/releases/download/v0.1.2/install.sh | sh
 ```
 
 ```powershell
-$env:CLUE_VERSION = "v0.1.1"
-irm https://github.com/henryyu333/CLUE/releases/download/v0.1.1/install.ps1 | iex
+$env:CLUE_VERSION = "v0.1.2"
+irm https://github.com/henryyu333/CLUE/releases/download/v0.1.2/install.ps1 | iex
 ```
 
 ## 使用
