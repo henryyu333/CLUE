@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 
 export type SqlValue = string | number | bigint | null | Uint8Array;
@@ -17,8 +18,25 @@ export interface SqlDatabase {
 
 export type Database = SqlDatabase;
 
+export interface SqliteOpenOptions {
+	readonly?: boolean;
+	create?: boolean;
+	readwrite?: boolean;
+}
+
 interface SqliteConstructor {
-	new (filename: string, options?: { readonly?: boolean; create?: boolean; readwrite?: boolean }): SqlDatabase;
+	new (filename: string, options?: SqliteOpenOptions): SqlDatabase;
+}
+
+interface BunSqliteDatabase {
+	readonly inTransaction?: boolean;
+	exec(sql: string): unknown;
+	query<Row = unknown>(sql: string): SqlStatement<Row>;
+	close(throwOnError?: boolean): void;
+}
+
+interface BunSqliteConstructor {
+	new (filename: string, options?: SqliteOpenOptions): BunSqliteDatabase;
 }
 
 interface NodeStatement {
@@ -29,31 +47,102 @@ interface NodeStatement {
 }
 
 interface NodeSqliteDatabase {
+	readonly isTransaction?: boolean;
 	exec(sql: string): void;
 	prepare(sql: string): NodeStatement;
 	close(): void;
 }
 
 interface NodeSqliteConstructor {
-	new (path: string, options?: { readOnly?: boolean; open?: boolean }): NodeSqliteDatabase;
+	new (path: string, options?: { readOnly?: boolean; open?: boolean; timeout?: number }): NodeSqliteDatabase;
 }
 
 const require = createRequire(import.meta.url);
 
+function runSavepointTransaction<Args extends unknown[], Result>(
+	state: { txDepth: number; spSeq: number },
+	exec: (sql: string) => unknown,
+	inNativeTx: () => boolean,
+	fn: (...args: Args) => Result,
+): (...args: Args) => Result {
+	return (...args: Args) => {
+		const isOuter = state.txDepth === 0 && !inNativeTx();
+		const sp = `clue_sp_${++state.spSeq}`;
+		exec(isOuter ? "BEGIN IMMEDIATE" : `SAVEPOINT ${sp}`);
+		state.txDepth++;
+		try {
+			const result = fn(...args);
+			exec(isOuter ? "COMMIT" : `RELEASE SAVEPOINT ${sp}`);
+			return result;
+		} catch (error) {
+			try {
+				if (isOuter) {
+					if (inNativeTx()) exec("ROLLBACK");
+				} else {
+					// SQLite quirk: ROLLBACK TO does not pop the savepoint from the stack.
+					exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+					exec(`RELEASE SAVEPOINT ${sp}`);
+				}
+			} catch {
+				// Avoid masking the original error if SQLite already auto-rolled back.
+			}
+			throw error;
+		} finally {
+			state.txDepth = Math.max(0, state.txDepth - 1);
+		}
+	};
+}
+
 function loadSqlite(): SqliteConstructor {
 	if (typeof Bun !== "undefined") {
-		const { Database } = require("bun:sqlite") as { Database: SqliteConstructor };
-		return Database;
+		const { Database: BunRaw } = require("bun:sqlite") as { Database: BunSqliteConstructor };
+		class BunDatabase implements SqlDatabase {
+			private readonly db: BunSqliteDatabase;
+			private readonly txState = { txDepth: 0, spSeq: 0 };
+
+			constructor(filename: string, options?: SqliteOpenOptions) {
+				this.db = new BunRaw(filename, options);
+			}
+
+			exec(sql: string): unknown {
+				return this.db.exec(sql);
+			}
+
+			query<Row = unknown>(sql: string): SqlStatement<Row> {
+				return this.db.query<Row>(sql);
+			}
+
+			transaction<Args extends unknown[], Result>(fn: (...args: Args) => Result): (...args: Args) => Result {
+				return runSavepointTransaction(
+					this.txState,
+					sql => this.db.exec(sql),
+					() => this.db.inTransaction === true,
+					fn,
+				);
+			}
+
+			close(throwOnError?: boolean): void {
+				this.db.close(throwOnError);
+			}
+		}
+		return BunDatabase;
 	}
-	const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: SqliteConstructor };
+
+	const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: NodeSqliteConstructor };
 	class NodeDatabase implements SqlDatabase {
 		private readonly db: NodeSqliteDatabase;
+		private readonly txState = { txDepth: 0, spSeq: 0 };
 
-		constructor(filename: string, options?: { readonly?: boolean; create?: boolean; readwrite?: boolean }) {
-			const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: NodeSqliteConstructor };
+		constructor(filename: string, options?: SqliteOpenOptions) {
+			const isMemory = filename === ":memory:" || filename === "";
+			if (!isMemory && options?.create === false && !existsSync(filename)) {
+				throw new Error(`SQLite database does not exist: ${filename}`);
+			}
+			const readOnly = options?.readonly === true || options?.readwrite === false;
 			this.db = new DatabaseSync(filename, {
-				readOnly: options?.readonly === true,
-				open: options?.create !== false && options?.readwrite !== false,
+				readOnly,
+				open: true,
+				timeout: 5000,
 			});
 		}
 
@@ -75,17 +164,12 @@ function loadSqlite(): SqliteConstructor {
 		}
 
 		transaction<Args extends unknown[], Result>(fn: (...args: Args) => Result): (...args: Args) => Result {
-			return (...args: Args) => {
-				this.db.exec("BEGIN");
-				try {
-					const result = fn(...args);
-					this.db.exec("COMMIT");
-					return result;
-				} catch (error) {
-					this.db.exec("ROLLBACK");
-					throw error;
-				}
-			};
+			return runSavepointTransaction(
+				this.txState,
+				sql => this.db.exec(sql),
+				() => this.db.isTransaction === true,
+				fn,
+			);
 		}
 
 		close(): void {

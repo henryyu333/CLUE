@@ -1,6 +1,7 @@
 import { recallSessions } from "../recall/store.ts";
 import { resolveClueMode, type ClueConfig, type CluePaths } from "./config.ts";
-import { MEMORY_KIND_LABEL, listActiveMemories, partitionBootMemories, tokenizeQuery } from "./memory.ts";
+import { MEMORY_KIND_LABEL, listActiveMemories, partitionBootMemories } from "./memory.ts";
+import { tokenizeQuery } from "./text.ts";
 
 export interface FlashbackItem {
 	key: string;

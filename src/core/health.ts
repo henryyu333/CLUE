@@ -1,22 +1,23 @@
 import { existsSync, readFileSync } from "node:fs";
-import { getRecentUnreviewedSessions, type RecentSessionAnchor } from "../recall/store.ts";
-import { formatProjectBrief, readBriefStore } from "./brief.ts";
-import { evaluateDreamModelGate, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
-import { countCommitsSince, getRecentMemoryCommits } from "./git.ts";
-import { atomicWriteFileSync } from "./lock.ts";
+import { join } from "node:path";
+import { getRecallSources, hasRecallSession } from "../recall/store.ts";
+import { readBriefStore } from "./brief.ts";
+import { evaluateDreamModelGate, type ClueConfig, type CluePaths } from "./config.ts";
+import { countCommitsSince } from "./git.ts";
+import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import {
-	MEMORY_KIND_LABEL,
-	applyMemoryBatch,
+	computeMemoryActivation,
+	findPotentialConflicts,
 	inspectMemoriesFile,
 	listActiveMemories,
-	partitionBootMemories,
 	summarizeMemoryCounts,
-	textSimilarity,
-	type MemoryBatchOperation,
-	type MemoryBatchResult,
+	type Memory,
 	type MemoryKind,
 	type MemoryWithStats,
 } from "./memory.ts";
+import { textSimilarity } from "./text.ts";
+
+export * from "./dream.ts";
 
 export interface ClueMeta {
 	lastDreamAt?: string | null;
@@ -32,6 +33,31 @@ export interface DuplicateCandidate {
 	similarity: number;
 }
 
+export interface ConflictPairCandidate {
+	idA: number;
+	titleA: string;
+	idB: number;
+	titleB: string;
+	scope: string;
+	reason: string;
+}
+
+export interface ExpiredMemoryItem {
+	id: number;
+	kind: MemoryKind;
+	scope: string;
+	title: string;
+	expiresAt: string;
+}
+
+export interface BrokenLinkItem {
+	id: number;
+	title: string;
+	kind: "missing-path" | "missing-evidence" | "invalid-superseded-by";
+	target: string;
+	detail: string;
+}
+
 export interface ColdMemoryItem {
 	id: number;
 	kind: MemoryKind;
@@ -39,6 +65,7 @@ export interface ColdMemoryItem {
 	title: string;
 	ageDays: number;
 	daysSinceHit: number | null;
+	activation: number;
 }
 
 export interface PromotionCandidate {
@@ -58,22 +85,9 @@ export interface MisScopedCandidate {
 	matchedIn: string;
 }
 
-export interface DreamPlanAction {
-	index: number;
-	type: "rescope" | "supersede" | "archive";
-	id: number;
-	title: string;
-	fromScope?: string;
-	toScope?: string;
-	supersededBy?: number;
-	reason: string;
-}
-
-export interface DreamPlan {
-	schemaVersion: 2;
-	health: MemoryHealthReport;
-	actions: DreamPlanAction[];
-	unreviewedSessions: RecentSessionAnchor[];
+export interface HealthEvaluateOptions {
+	cwd?: string;
+	projectKey?: string | null;
 }
 
 export interface MemoryHealthReport {
@@ -90,6 +104,9 @@ export interface MemoryHealthReport {
 		daysSinceDream: number | null;
 		writesSinceDream: number;
 		duplicateCandidates: DuplicateCandidate[];
+		conflictCandidates: ConflictPairCandidate[];
+		expiredItems: ExpiredMemoryItem[];
+		brokenLinks: BrokenLinkItem[];
 		coldItems: ColdMemoryItem[];
 		promotionCandidates: PromotionCandidate[];
 		misScopedCandidates: MisScopedCandidate[];
@@ -113,19 +130,21 @@ export function readClueMeta(paths: CluePaths): ClueMeta {
 }
 
 export function markDreamDone(paths: CluePaths, summary?: string): ClueMeta {
-	const meta = readClueMeta(paths);
-	const next: ClueMeta = {
-		...meta,
-		lastDreamAt: new Date().toISOString(),
-		lastDreamSummary: summary?.trim() || meta.lastDreamSummary || null,
-	};
-	atomicWriteFileSync(paths.metaPath, `${JSON.stringify(next, null, 2)}\n`);
-	return next;
+	return withMemoryLock(paths.statsLockPath, () => {
+		const meta = readClueMeta(paths);
+		const next: ClueMeta = {
+			...meta,
+			lastDreamAt: new Date().toISOString(),
+			lastDreamSummary: summary?.trim() || meta.lastDreamSummary || null,
+		};
+		atomicWriteFileSync(paths.metaPath, `${JSON.stringify(next, null, 2)}\n`);
+		return next;
+	});
 }
 
 /**
  * O(N) fast health check used on the SessionStart boot hot path (<5ms).
- * Avoids O(N^2) pairwise bigram comparisons so startup never risks hook timeouts.
+ * Avoids O(N^2) pairwise comparisons so startup never risks hook timeouts.
  * Silences dream reminders automatically in read-only workers or non-allowlisted models.
  */
 export function evaluateBootHealthQuick(
@@ -157,7 +176,91 @@ export function evaluateBootHealthQuick(
 	return { corruptLines, daysSinceDream, writesSinceDream, hint };
 }
 
-export function evaluateMemoryHealth(config: ClueConfig, paths: CluePaths): MemoryHealthReport {
+function isConcreteRepoPath(p: string): boolean {
+	if (!p || /[*?[\]{}]/.test(p)) return false;
+	return p.includes("/") || /\.[a-z0-9]{1,8}$/i.test(p);
+}
+
+function detectBrokenLinks(
+	all: readonly Memory[],
+	active: readonly MemoryWithStats[],
+	paths: CluePaths,
+	opts: HealthEvaluateOptions,
+): BrokenLinkItem[] {
+	const out: BrokenLinkItem[] = [];
+	const byId = new Map<number, Memory>(all.map(r => [r.id, r]));
+
+	// 1. Invalid or dead `superseded_by` pointers
+	for (const m of all) {
+		if (!m.superseded_by) continue;
+		const target = byId.get(m.superseded_by);
+		if (!target) {
+			out.push({
+				id: m.id,
+				title: m.title,
+				kind: "invalid-superseded-by",
+				target: `#${m.superseded_by}`,
+				detail: `指向不存在的记忆 #${m.superseded_by}`,
+			});
+		} else if (target.status === "archived" && !target.superseded_by) {
+			out.push({
+				id: m.id,
+				title: m.title,
+				kind: "invalid-superseded-by",
+				target: `#${m.superseded_by}`,
+				detail: `取代目标 #${m.superseded_by} 也已归档`,
+			});
+		}
+	}
+
+	// 2. Missing `evidence` sessions in recall.db (only when recall.db has indexed sessions)
+	const recallPopulated = existsSync(paths.recallDbPath) && getRecallSources(paths.recallDbPath).length > 0;
+	if (recallPopulated) {
+		for (const m of active) {
+			if (!m.evidence) continue;
+			const sessionRef = m.evidence.trim().split("#")[0]?.trim() ?? "";
+			if (!sessionRef || !/^[a-z]+:[a-z0-9_-]{4,}/i.test(sessionRef)) continue;
+			if (!hasRecallSession(paths.recallDbPath, sessionRef)) {
+				out.push({
+					id: m.id,
+					title: m.title,
+					kind: "missing-evidence",
+					target: m.evidence,
+					detail: "recall.db 中未找到对应原话会话",
+				});
+			}
+		}
+	}
+
+	// 3. Deleted / renamed concrete `paths` in current project workspace
+	const cwd = opts.cwd?.trim();
+	const projectKey = opts.projectKey?.trim().toLowerCase();
+	if (cwd && projectKey && existsSync(cwd)) {
+		for (const m of active) {
+			if (m.scope !== projectKey || !m.paths || m.paths.length === 0) continue;
+			for (const p of m.paths) {
+				if (!isConcreteRepoPath(p)) continue;
+				if (!existsSync(join(cwd, p))) {
+					out.push({
+						id: m.id,
+						title: m.title,
+						kind: "missing-path",
+						target: p,
+						detail: `工作区中已不存在路径 ${p}`,
+					});
+				}
+			}
+		}
+	}
+
+	return out;
+}
+
+export function evaluateMemoryHealth(
+	config: ClueConfig,
+	paths: CluePaths,
+	opts: HealthEvaluateOptions = {},
+): MemoryHealthReport {
 	const { rows: all, corruptLines } = inspectMemoriesFile(paths);
 	const counts = summarizeMemoryCounts(all);
 	const active = listActiveMemories(paths);
@@ -169,6 +272,7 @@ export function evaluateMemoryHealth(config: ClueConfig, paths: CluePaths): Memo
 	const totalHits = active.reduce((sum, m) => sum + m.hit_count, 0);
 
 	const duplicateCandidates: DuplicateCandidate[] = [];
+	const dupPairKeys = new Set<string>();
 	for (let i = 0; i < active.length; i++) {
 		const a = active[i]!;
 		for (let j = i + 1; j < active.length; j++) {
@@ -176,6 +280,9 @@ export function evaluateMemoryHealth(config: ClueConfig, paths: CluePaths): Memo
 			if (a.scope !== b.scope) continue;
 			const sim = textSimilarity(`${a.title} ${a.body}`, `${b.title} ${b.body}`);
 			if (sim >= 0.52) {
+				const lo = Math.min(a.id, b.id);
+				const hi = Math.max(a.id, b.id);
+				dupPairKeys.add(`${lo}:${hi}`);
 				duplicateCandidates.push({
 					idA: a.id,
 					titleA: a.title,
@@ -188,20 +295,72 @@ export function evaluateMemoryHealth(config: ClueConfig, paths: CluePaths): Memo
 		}
 	}
 
+	// Implicit-conflict pairs (shared paths or rare entities with low textual similarity)
+	const conflictCandidates: ConflictPairCandidate[] = [];
+	const conflictPairKeys = new Set<string>();
+	const activeById = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
+	for (const row of active) {
+		const hits = findPotentialConflicts(active, row, row.id);
+		for (const h of hits) {
+			const lo = Math.min(row.id, h.id);
+			const hi = Math.max(row.id, h.id);
+			const key = `${lo}:${hi}`;
+			if (dupPairKeys.has(key) || conflictPairKeys.has(key)) continue;
+			conflictPairKeys.add(key);
+			const a = activeById.get(lo)!;
+			const b = activeById.get(hi)!;
+			conflictCandidates.push({
+				idA: a.id,
+				titleA: a.title,
+				idB: b.id,
+				titleB: b.title,
+				scope: a.scope,
+				reason: h.reason,
+			});
+		}
+	}
+
+	// Expired volatile / temporary memories
+	const expiredItems: ExpiredMemoryItem[] = [];
+	for (const m of active) {
+		if (!m.expires_at) continue;
+		const expMs = Date.parse(m.expires_at);
+		if (Number.isFinite(expMs) && expMs <= nowMs) {
+			expiredItems.push({
+				id: m.id,
+				kind: m.kind,
+				scope: m.scope,
+				title: m.title,
+				expiresAt: m.expires_at,
+			});
+		}
+	}
+
+	// Kind-differentiated coldness (preferences decay much more slowly than pitfalls/decisions)
 	const coldItems: ColdMemoryItem[] = [];
-	const coldThreshold = Math.max(1, config.limits.coldDays);
+	const baseColdThreshold = Math.max(1, config.limits.coldDays);
 	for (const m of active) {
 		if (m.pinned) continue;
 		const updatedMs = Date.parse(m.updated_at);
 		if (!Number.isFinite(updatedMs)) continue;
 		const ageDays = Math.floor((nowMs - updatedMs) / 86_400_000);
-		if (ageDays < coldThreshold) continue;
+		const effectiveThreshold = m.kind === "preference" ? Math.round(baseColdThreshold * 2.5) : baseColdThreshold;
+		if (ageDays < effectiveThreshold) continue;
 		const hitMs = m.last_hit_at ? Date.parse(m.last_hit_at) : NaN;
 		const daysSinceHit = Number.isFinite(hitMs) ? Math.floor((nowMs - hitMs) / 86_400_000) : null;
-		if (daysSinceHit === null || daysSinceHit >= coldThreshold) {
-			coldItems.push({ id: m.id, kind: m.kind, scope: m.scope, title: m.title, ageDays, daysSinceHit });
+		if (daysSinceHit === null || daysSinceHit >= effectiveThreshold) {
+			coldItems.push({
+				id: m.id,
+				kind: m.kind,
+				scope: m.scope,
+				title: m.title,
+				ageDays,
+				daysSinceHit,
+				activation: Number(computeMemoryActivation(m, nowMs).toFixed(3)),
+			});
 		}
 	}
+	coldItems.sort((a, b) => a.activation - b.activation || b.ageDays - a.ageDays);
 
 	const promotionCandidates: PromotionCandidate[] = [];
 	const scoped = active.filter(m => m.scope !== "global");
@@ -234,12 +393,16 @@ export function evaluateMemoryHealth(config: ClueConfig, paths: CluePaths): Memo
 	}
 
 	const misScopedCandidates = detectMisScopedGlobals(all, active, readBriefStore(paths.briefsPath));
+	const brokenLinks = detectBrokenLinks(all, active, paths, opts);
 
 	const reasons: string[] = [];
 	if (corruptLines.length > 0) reasons.push(`memories.jsonl 存在 ${corruptLines.length} 行格式损坏`);
+	if (expiredItems.length > 0) reasons.push(`${expiredItems.length} 条临时/易变记忆已过复核期`);
+	if (brokenLinks.length > 0) reasons.push(`检测到 ${brokenLinks.length} 处断链或路径漂移`);
+	if (conflictCandidates.length > 0) reasons.push(`发现 ${conflictCandidates.length} 组疑似隐性冲突条目`);
 	if (duplicateCandidates.length > 0) reasons.push(`发现 ${duplicateCandidates.length} 组高度相似条目`);
 	if (misScopedCandidates.length > 0) reasons.push(`${misScopedCandidates.length} 条全局记忆疑似属于特定项目`);
-	if (coldItems.length > 0) reasons.push(`${coldItems.length} 条超过 ${coldThreshold} 天未命中`);
+	if (coldItems.length > 0) reasons.push(`${coldItems.length} 条超过 ${baseColdThreshold} 天未命中`);
 	if (promotionCandidates.length > 0) reasons.push(`${promotionCandidates.length} 项跨项目经验可升为全局`);
 	if (writesSinceDream >= config.limits.dreamMaxWrites) reasons.push(`距上次整理已累计 ${writesSinceDream} 次写入`);
 	else if (daysSinceDream !== null && daysSinceDream >= config.limits.dreamMaxDays) {
@@ -263,6 +426,9 @@ export function evaluateMemoryHealth(config: ClueConfig, paths: CluePaths): Memo
 			daysSinceDream,
 			writesSinceDream,
 			duplicateCandidates,
+			conflictCandidates,
+			expiredItems,
+			brokenLinks,
 			coldItems,
 			promotionCandidates,
 			misScopedCandidates,
@@ -334,259 +500,4 @@ function detectMisScopedGlobals(
 		});
 	}
 	return out;
-}
-
-/**
- * Build a deterministic, executable tidy plan from current health signals:
- * - Duplicate pairs -> supersede the weaker/older duplicate into the stronger one
- * - Mis-scoped global pitfalls/decisions -> rescope to the matched project
- * - Stale cold items -> archive
- * Plus recent unreviewed sessions for on-demand review.
- */
-export function buildDreamPlan(config: ClueConfig, paths: CluePaths): DreamPlan {
-	const health = evaluateMemoryHealth(config, paths);
-	const m = health.metrics;
-	const meta = readClueMeta(paths);
-	const active = listActiveMemories(paths);
-	const byId = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
-	const actions: DreamPlanAction[] = [];
-	const claimedIds = new Set<number>();
-
-	for (const d of m.duplicateCandidates) {
-		const a = byId.get(d.idA);
-		const b = byId.get(d.idB);
-		if (!a || !b) continue;
-		if (a.pinned && b.pinned) continue;
-		let keep = a;
-		let drop = b;
-		if (b.pinned && !a.pinned) {
-			keep = b;
-			drop = a;
-		} else if (!a.pinned && !b.pinned) {
-			if (b.hit_count > a.hit_count || (b.hit_count === a.hit_count && b.updated_at > a.updated_at)) {
-				keep = b;
-				drop = a;
-			}
-		}
-		if (drop.pinned || claimedIds.has(drop.id)) continue;
-		claimedIds.add(drop.id);
-		actions.push({
-			index: actions.length + 1,
-			type: "supersede",
-			id: drop.id,
-			title: drop.title,
-			supersededBy: keep.id,
-			reason: `与 #${keep.id}（${keep.title}）相似度 ${d.similarity}`,
-		});
-	}
-
-	for (const ms of m.misScopedCandidates) {
-		if (claimedIds.has(ms.id)) continue;
-		claimedIds.add(ms.id);
-		actions.push({
-			index: actions.length + 1,
-			type: "rescope",
-			id: ms.id,
-			title: ms.title,
-			fromScope: ms.currentScope,
-			toScope: ms.suggestedScope,
-			reason: `${ms.matchedIn} 指向项目 ${ms.suggestedScope}`,
-		});
-	}
-
-	for (const c of m.coldItems) {
-		if (claimedIds.has(c.id)) continue;
-		claimedIds.add(c.id);
-		actions.push({
-			index: actions.length + 1,
-			type: "archive",
-			id: c.id,
-			title: c.title,
-			reason: `${c.ageDays} 天前更新，${c.daysSinceHit === null ? "从未命中" : `${c.daysSinceHit} 天未命中`}`,
-		});
-	}
-
-	const unreviewedSessions = getRecentUnreviewedSessions(paths.recallDbPath, {
-		afterIso: meta.lastDreamAt ?? null,
-		limit: 8,
-	});
-
-	return {
-		schemaVersion: 2,
-		health,
-		actions,
-		unreviewedSessions,
-	};
-}
-
-export function executeDreamPlan(
-	config: ClueConfig,
-	paths: CluePaths,
-	opts: {
-		invoker: InvokerInfo;
-		indices?: readonly number[];
-		operations?: readonly MemoryBatchOperation[];
-		markDone?: boolean;
-		forcePin?: boolean;
-	},
-): MemoryBatchResult {
-	let ops: MemoryBatchOperation[];
-	if (opts.operations && opts.operations.length > 0) {
-		ops = [...opts.operations];
-	} else {
-		const plan = buildDreamPlan(config, paths);
-		const wanted = opts.indices && opts.indices.length > 0 ? new Set(opts.indices) : null;
-		const selected = wanted ? plan.actions.filter(a => wanted.has(a.index)) : plan.actions;
-		ops = selected.map((a): MemoryBatchOperation => {
-			if (a.type === "rescope") return { type: "rescope", id: a.id, toScope: a.toScope ?? "global", reason: a.reason };
-			if (a.type === "supersede") {
-				return { type: "supersede", id: a.id, supersededBy: a.supersededBy ?? 0, reason: a.reason };
-			}
-			return { type: "archive", id: a.id, reason: a.reason };
-		});
-	}
-
-	const res = applyMemoryBatch(config, paths, ops, {
-		invoker: opts.invoker,
-		forcePin: opts.forcePin,
-		summary: `整理 ${ops.length} 项建议`,
-	});
-	if (res.ok && opts.markDone) {
-		markDreamDone(paths, res.message);
-	}
-	return res;
-}
-
-function shortExcerpt(text: string, maxLen: number): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	const chars = [...flat];
-	return chars.length <= maxLen ? flat : `${chars.slice(0, maxLen).join("")}…`;
-}
-
-/**
- * Build a lean, incremental "Dream" verification packet (inspired by Anthropic's dreaming loop):
- * instead of dumping every memory into context, surfaces ONLY high-signal deltas:
- * 1) Pinned core overflow, 2) Duplicate pairs (with bodies), 3) Cross-project promotions,
- * 4) Cold items, 5) Recent unreviewed sessions from `recall.db` for factual cross-checking.
- * Pass `{ full: true }` to include the complete active memory list.
- */
-export function buildDreamPacket(config: ClueConfig, paths: CluePaths, opts: { full?: boolean } = {}): string {
-	const plan = buildDreamPlan(config, paths);
-	const health = plan.health;
-	const m = health.metrics;
-	const briefs = readBriefStore(paths.briefsPath);
-	const active = listActiveMemories(paths);
-	const byId = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
-	const globalPart = partitionBootMemories(config, paths, null);
-	const commits = getRecentMemoryCommits(paths.home, 10);
-	const unreviewed = plan.unreviewedSessions;
-
-	const out: string[] = [
-		"=== CLUE 记忆增量体检包（含可执行整理方案） ===",
-		"整理方案应由用户确认后再执行。",
-		`活跃记忆：${m.totalActive} 条（偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived}）`,
-		`置顶核心预算：${globalPart.pinnedCharsUsed}/${config.limits.bootCoreChars} 字${globalPart.pinnedOverflow > 0 ? `（⚠️ ${globalPart.pinnedOverflow} 条置顶被挤出 CORE，建议把工作流细节请出核心区，并列清单供用户手动 unpin/精简）` : "（正常）"}`,
-		`主动查阅累计：${m.totalHits} 次 | 距上次整理：${m.daysSinceDream === null ? "从未" : `${m.daysSinceDream} 天`} / ${m.writesSinceDream} 次提交`,
-		"",
-		"【整理原则】",
-		"1. 置顶（📌）条目受系统锁死保护，AI 绝不直接改动；若核心区超额，只列精简/降级建议供用户手动放行。",
-		"2. 下方「可执行整理方案」需用户确认后再执行：`clue dream --apply`（全部）或 `clue dream --apply --only 1,3`（按序号），整批只生成 1 个提交，随时 `clue undo` 一键撤回。",
-		"3. 核查冲突或过时的条目，按需补充便于检索的标签。",
-		"4. 需要核实历史背景时，可使用 `memory_show` 查阅原话。",
-		"5. 整理后可使用 `clue receipt` 查看变更，并执行 `clue dream --mark-done`。",
-	];
-
-	if (m.corruptLines.length > 0) {
-		out.push("", `⚠️ memories.jsonl 第 ${m.corruptLines.join(", ")} 行损坏，请先运行 \`clue restore\` 修复。`);
-	}
-
-	if (plan.actions.length > 0) {
-		out.push("", `--- 可执行整理方案（共 ${plan.actions.length} 项；确认后执行 \`clue dream --apply [--only 序号]\`） ---`);
-		for (const a of plan.actions) {
-			if (a.type === "rescope") {
-				out.push(`${a.index}. [改范围] #${a.id}「${a.title}」：${a.fromScope} → ${a.toScope}（${a.reason}）`);
-			} else if (a.type === "supersede") {
-				out.push(`${a.index}. [合并取代] #${a.id}「${a.title}」→ 归档并指向 #${a.supersededBy}（${a.reason}）`);
-			} else {
-				out.push(`${a.index}. [归档冷条] #${a.id}「${a.title}」（${a.reason}）`);
-			}
-		}
-	} else {
-		out.push("", "--- 可执行整理方案 ---", "（当前无自动整理建议，库状态干净。）");
-	}
-
-	if (globalPart.pinnedOverflow > 0) {
-		const demoted = globalPart.index.filter(r => r.pinned);
-		out.push(
-			"",
-			`--- 被挤出开场 CORE 的置顶条目 (${globalPart.pinnedOverflow} 条，建议合并或取消置顶) ---`,
-			...demoted.map(r => `- 📌 #${r.id} [${MEMORY_KIND_LABEL[r.kind]} · ${r.scope}] ${r.title} — ${r.body}`),
-		);
-	}
-
-	if (m.duplicateCandidates.length > 0) {
-		out.push("", "--- 疑似重复条目（含正文对照） ---");
-		for (const d of m.duplicateCandidates.slice(0, 12)) {
-			const a = byId.get(d.idA);
-			const b = byId.get(d.idB);
-			out.push(`- [${d.scope}] #${d.idA}「${d.titleA}」 ↔ #${d.idB}「${d.titleB}」(相似度 ${d.similarity})`);
-			if (a) out.push(`    #${a.id}: ${a.body}`);
-			if (b) out.push(`    #${b.id}: ${b.body}`);
-		}
-	}
-
-	if (m.promotionCandidates.length > 0) {
-		out.push(
-			"",
-			"--- 可升级为全局的跨项目经验 ---",
-			...m.promotionCandidates.map(
-				p => `- [${MEMORY_KIND_LABEL[p.kind]}] #${p.ids.join(" #")} (${p.scopes.join(", ")})：${p.title}`,
-			),
-		);
-	}
-
-	const missingTags = active.filter(r => !r.pinned && r.tags.length === 0);
-	if (missingTags.length > 0) {
-		out.push(
-			"",
-			`--- 缺少标签的条目 (${missingTags.length} 条) ---`,
-			...missingTags.slice(0, 8).map(r => `- #${r.id} [${MEMORY_KIND_LABEL[r.kind]} · ${r.scope}] ${r.title}`),
-		);
-	}
-
-	if (unreviewed.length > 0) {
-		out.push(
-			"",
-			`--- 近期未复盘对话 (${unreviewed.length} 场，按需说「复盘第 N 场」并用 \`memory_show <id>\` 核对原话) ---`,
-			...unreviewed.map((s, idx) => {
-				const shortId = s.id.length > 24 ? s.id.slice(0, 24) : s.id;
-				const tail = s.lastUserMsg && s.lastUserMsg !== s.firstUserMsg ? ` → 「${shortExcerpt(s.lastUserMsg, 44)}」` : "";
-				return `${idx + 1}. [${s.updatedAt.slice(5, 16).replace("T", " ")} | ${s.harness} | ${s.project} | ${shortId} | ${s.msgCount}条] 「${shortExcerpt(s.firstUserMsg, 52)}」${tail}`;
-			}),
-		);
-	}
-
-	const briefKeys = Object.keys(briefs).sort();
-	if (briefKeys.length > 0) {
-		out.push(
-			"",
-			"--- 项目现状卡 ---",
-			...briefKeys.map(k => `[${k}] (${briefs[k]!.updated_at.slice(0, 10)})\n${formatProjectBrief(briefs[k]!)}`),
-		);
-	}
-
-	if (opts.full) {
-		out.push(
-			"",
-			`--- 全部活跃记忆 (${active.length} 条) ---`,
-			...active.map(r => `- ${r.pinned ? "📌 " : ""}#${r.id} [${MEMORY_KIND_LABEL[r.kind]} · ${r.scope}] ${r.title} — ${r.body}${r.boundary ? `（边界：${r.boundary}）` : ""}`),
-		);
-	} else {
-		out.push("", `（为控制上下文开销，未全量倾倒全部 ${active.length} 条记忆；按需用 \`memory_get <id>\` 展开，或运行 \`clue dream --full\` 查看全量。）`);
-	}
-
-	if (commits.length > 0) {
-		out.push("", "--- 最近提交 ---", ...commits);
-	}
-	return out.join("\n");
 }

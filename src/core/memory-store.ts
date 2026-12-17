@@ -1,0 +1,336 @@
+import { existsSync, readFileSync } from "node:fs";
+import { isWorkerRole, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
+import { commitMemoryGitStrict, detectUnauthorizedChanges, resetMemoryGitIndex } from "./git.ts";
+import { atomicWriteFileSync } from "./lock.ts";
+import { scanMemoryContent } from "./security.ts";
+import type { HitStat } from "./stats.ts";
+import { charCount, cleanLine, normalizePaths, normalizeScope, normalizeTags } from "./text.ts";
+
+/**
+ * Unified personal memory store (`memories.jsonl`, git-tracked single source of truth).
+ * Every memory shares ONE flat, scannable shape so both LLMs and external UIs
+ * work with a single clean model: `preference` | `decision` | `pitfall`.
+ *
+ * Optional backward-compatible fields:
+ * - `boundary`:   explicit applicability boundary ("when/where it applies or does NOT apply")
+ * - `paths`:      optional file/topic globs or path hints (e.g. `["ui", "*.tsx"]`)
+ * - `evidence`:   verbatim transcript pointer (e.g. `agy:abc123#14`)
+ * - `aliases`:    optional alternate phrasings/synonyms to boost lexical recall
+ * - `expires_at`: optional ISO date/timestamp for temporary workarounds / volatile entries
+ */
+export type MemoryKind = "preference" | "decision" | "pitfall";
+export const MEMORY_KINDS: readonly MemoryKind[] = ["preference", "decision", "pitfall"];
+export type MemoryStatus = "active" | "archived";
+
+export interface Memory {
+	id: number;
+	scope: string;
+	kind: MemoryKind;
+	title: string;
+	body: string;
+	tags: string[];
+	pinned: boolean;
+	status: MemoryStatus;
+	superseded_by?: number;
+	source: string;
+	created_at: string;
+	updated_at: string;
+	boundary?: string;
+	paths?: string[];
+	evidence?: string;
+	aliases?: string[];
+	expires_at?: string;
+}
+
+export type MemoryBatchOperation =
+	| { type: "rescope"; id: number; toScope: string; reason?: string }
+	| { type: "supersede"; id: number; supersededBy: number; reason?: string }
+	| { type: "archive"; id: number; reason?: string };
+
+export interface MemoryBatchResult {
+	ok: boolean;
+	message: string;
+	applied: number;
+	skipped: string[];
+	commit?: string | null;
+	changedIds: number[];
+}
+
+/** A memory joined with its out-of-git usage telemetry. */
+export type MemoryWithStats = Memory & { hit_count: number; last_hit_at: string };
+
+export interface RememberInput {
+	kind: MemoryKind;
+	title: string;
+	body: string;
+	scope?: string;
+	tags?: string[] | string;
+	aliases?: string[] | string;
+	pinned?: boolean;
+	source?: string;
+	boundary?: string;
+	paths?: string[] | string;
+	evidence?: string;
+	expiresAt?: string;
+}
+
+export interface UpdateMemoryInput {
+	id: number;
+	title?: string;
+	body?: string;
+	kind?: MemoryKind;
+	scope?: string;
+	tags?: string[] | string;
+	aliases?: string[] | string;
+	pinned?: boolean;
+	source?: string;
+	boundary?: string;
+	paths?: string[] | string;
+	evidence?: string;
+	expiresAt?: string;
+	forcePin?: boolean;
+}
+
+export interface MemoryWriteResult {
+	ok: boolean;
+	message: string;
+	memory?: Memory;
+	commit?: string | null;
+	conflicts?: Array<{ id: number; title: string; reason: string }>;
+}
+
+export const MEMORY_KIND_LABEL: Record<MemoryKind, string> = {
+	preference: "偏好",
+	decision: "决定",
+	pitfall: "踩坑",
+};
+
+export const WORKER_REFUSAL = "当前是只读执行窗格（CLUE_ROLE=worker），不能写入或修改记忆。";
+
+const BASE_COLUMNS: readonly (keyof Memory)[] = [
+	"id",
+	"scope",
+	"kind",
+	"title",
+	"body",
+	"tags",
+	"pinned",
+	"status",
+	"source",
+	"created_at",
+	"updated_at",
+];
+
+export function isMemoryKind(v: unknown): v is MemoryKind {
+	return v === "preference" || v === "decision" || v === "pitfall";
+}
+
+export function normalizeExpiresAt(raw?: string | null): string {
+	const cleaned = cleanLine(raw ?? "");
+	if (!cleaned) return "";
+	// Accept YYYY-MM-DD or full ISO timestamp
+	if (/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) return cleaned;
+	const parsed = Date.parse(cleaned);
+	return Number.isFinite(parsed) ? new Date(parsed).toISOString() : "";
+}
+
+export function normalizeMemory(raw: Record<string, unknown>): Memory {
+	const kind: MemoryKind = isMemoryKind(raw.kind) ? raw.kind : "decision";
+	const status: MemoryStatus = raw.status === "archived" ? "archived" : "active";
+	const supersededByNum = Number(raw.superseded_by);
+	const supersededBy = Number.isInteger(supersededByNum) && supersededByNum > 0 ? supersededByNum : undefined;
+	const boundary = typeof raw.boundary === "string" ? cleanLine(raw.boundary) : "";
+	const paths = normalizePaths(Array.isArray(raw.paths) ? (raw.paths as string[]) : typeof raw.paths === "string" ? raw.paths : []);
+	const evidence = typeof raw.evidence === "string" ? cleanLine(raw.evidence) : "";
+	const aliases = normalizeTags(Array.isArray(raw.aliases) ? (raw.aliases as string[]) : typeof raw.aliases === "string" ? raw.aliases : []);
+	const expiresAt = typeof raw.expires_at === "string" ? normalizeExpiresAt(raw.expires_at) : "";
+	const mem: Memory = {
+		id: Number(raw.id),
+		scope: normalizeScope(typeof raw.scope === "string" ? raw.scope : "global"),
+		kind,
+		title: cleanLine(String(raw.title ?? "")),
+		body: cleanLine(String(raw.body ?? "")),
+		tags: normalizeTags(Array.isArray(raw.tags) ? (raw.tags as string[]) : typeof raw.tags === "string" ? raw.tags : []),
+		pinned: raw.pinned === true,
+		status,
+		source: cleanLine(String(raw.source ?? "")),
+		created_at: typeof raw.created_at === "string" ? raw.created_at : "",
+		updated_at: typeof raw.updated_at === "string" ? raw.updated_at : "",
+	};
+	if (supersededBy) mem.superseded_by = supersededBy;
+	if (boundary) mem.boundary = boundary;
+	if (paths.length > 0) mem.paths = paths;
+	if (evidence) mem.evidence = evidence;
+	if (aliases.length > 0) mem.aliases = aliases;
+	if (expiresAt) mem.expires_at = expiresAt;
+	return mem;
+}
+
+export function inspectMemoriesFile(paths: CluePaths): { rows: Memory[]; corruptLines: number[] } {
+	if (!existsSync(paths.memoriesPath)) return { rows: [], corruptLines: [] };
+	const rows: Memory[] = [];
+	const corruptLines: number[] = [];
+	const lines = readFileSync(paths.memoriesPath, "utf8").split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		if (!line.trim()) continue;
+		try {
+			const parsed = JSON.parse(line) as Record<string, unknown>;
+			if (Number.isInteger(Number(parsed.id))) rows.push(normalizeMemory(parsed));
+			else corruptLines.push(i + 1);
+		} catch {
+			corruptLines.push(i + 1);
+		}
+	}
+	return { rows: rows.sort((a, b) => a.id - b.id), corruptLines };
+}
+
+export function readMemories(paths: CluePaths): Memory[] {
+	return inspectMemoriesFile(paths).rows;
+}
+
+/**
+ * Strict reader used by all write paths: refuses to proceed if any line in memories.jsonl
+ * is corrupt so a subsequent rewrite can NEVER silently erase salvageable data.
+ */
+export function readMemoriesStrict(paths: CluePaths): { ok: true; rows: Memory[] } | { ok: false; message: string } {
+	const { rows, corruptLines } = inspectMemoriesFile(paths);
+	if (corruptLines.length > 0) {
+		return {
+			ok: false,
+			message: `memories.jsonl 第 ${corruptLines.join(", ")} 行格式损坏，已拒绝写入以防覆盖丢失数据；请先运行 \`clue doctor\` 检查或 \`clue restore\` 从 Git 恢复。`,
+		};
+	}
+	return { ok: true, rows };
+}
+
+export function serializeMemories(rows: readonly Memory[]): string {
+	const lines = [...rows]
+		.sort((a, b) => a.id - b.id)
+		.map(r => {
+			const ordered: Record<string, unknown> = {};
+			for (const col of BASE_COLUMNS) ordered[col] = r[col];
+			if (r.superseded_by) ordered.superseded_by = r.superseded_by;
+			if (r.boundary) ordered.boundary = r.boundary;
+			if (r.paths && r.paths.length > 0) ordered.paths = r.paths;
+			if (r.evidence) ordered.evidence = r.evidence;
+			if (r.aliases && r.aliases.length > 0) ordered.aliases = r.aliases;
+			if (r.expires_at) ordered.expires_at = r.expires_at;
+			return JSON.stringify(ordered);
+		});
+	return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+}
+
+export function writeMemories(paths: CluePaths, rows: readonly Memory[], readOnly: boolean): void {
+	atomicWriteFileSync(paths.memoriesPath, serializeMemories(rows), { readOnly });
+}
+
+export function attachStats(rows: readonly Memory[], stats: Record<string, HitStat>): MemoryWithStats[] {
+	return rows.map(r => {
+		const s = stats[`mem:${r.id}`];
+		return { ...r, hit_count: s?.count ?? 0, last_hit_at: s?.lastAt ?? "" };
+	});
+}
+
+export function recencyKey(m: MemoryWithStats): string {
+	return m.last_hit_at > m.updated_at ? m.last_hit_at : m.updated_at;
+}
+
+export function coreLineCost(m: Pick<Memory, "title" | "body" | "boundary">): number {
+	const boundaryPart = m.boundary ? `（适用：${m.boundary}）` : "";
+	return charCount((m.body || m.title) + boundaryPart) + 12;
+}
+
+export function checkWriteGuard(paths: CluePaths): string | null {
+	if (isWorkerRole()) return WORKER_REFUSAL;
+	const tampering = detectUnauthorizedChanges(paths.home);
+	if (tampering.dirty) {
+		return `记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），先运行 \`clue restore\`（丢弃）或 \`clue accept "<原因>"\`（保留）再写入。`;
+	}
+	return null;
+}
+
+export function validateMemoryFields(
+	config: ClueConfig,
+	fields: {
+		title?: string;
+		body?: string;
+		boundary?: string;
+		tags?: string[];
+		aliases?: string[];
+		paths?: string[];
+		source?: string;
+		evidence?: string;
+	},
+): string | null {
+	for (const [label, value] of [
+		["title", fields.title],
+		["body", fields.body],
+		["boundary", fields.boundary],
+		["tags", fields.tags?.join(" ")],
+		["aliases", fields.aliases?.join(" ")],
+		["paths", fields.paths?.join(" ")],
+		["source", fields.source],
+		["evidence", fields.evidence],
+	] as const) {
+		if (!value) continue;
+		const sec = scanMemoryContent(value);
+		if (!sec.ok) return `安全安检拦截（${label} / ${sec.rule}）：${sec.reason}`;
+	}
+	if (fields.title && charCount(fields.title) > config.limits.titleChars) {
+		return `标题过长（${charCount(fields.title)}/${config.limits.titleChars} 字），请精简成一眼扫完的短标题。`;
+	}
+	if (fields.body && charCount(fields.body) > config.limits.bodyChars) {
+		return `正文过长（${charCount(fields.body)}/${config.limits.bodyChars} 字），请压缩到 1~3 句核心结论。`;
+	}
+	if (fields.boundary && charCount(fields.boundary) > config.limits.boundaryChars) {
+		return `适用边界过长（${charCount(fields.boundary)}/${config.limits.boundaryChars} 字），请用一句说清适用范围与例外。`;
+	}
+	return null;
+}
+
+/**
+ * Hermes-style hard budget guard for pinned core memories:
+ * refuses adding/growing pinned items past `bootCoreChars` so core constraints are never silently demoted.
+ */
+export function checkPinnedBudget(
+	config: ClueConfig,
+	rows: readonly Memory[],
+	candidate: Memory,
+	replacingId?: number,
+): string | null {
+	if (!candidate.pinned || candidate.status !== "active") return null;
+	const existingInScope = rows.filter(
+		r =>
+			r.status === "active" &&
+			r.pinned &&
+			r.id !== replacingId &&
+			(r.scope === candidate.scope || r.scope === "global" || candidate.scope === "global"),
+	);
+	const currentCost = existingInScope.reduce((sum, r) => sum + coreLineCost(r), 0);
+	const nextCost = currentCost + coreLineCost(candidate);
+	if (nextCost > config.limits.bootCoreChars) {
+		return `置顶核心区预算已满（预计 ${nextCost}/${config.limits.bootCoreChars} 字），为防止核心铁律被静默挤出，请先精简或取消置顶旧条目（\`clue unpin <id>\`），或改存为普通记忆。`;
+	}
+	return null;
+}
+
+export function writeAndCommitMemories(
+	paths: CluePaths,
+	nextRows: readonly Memory[],
+	readOnly: boolean,
+	subject: string,
+	body: readonly string[],
+	trailers: Record<string, string | number | undefined>,
+): { ok: true; sha: string | null } | { ok: false; message: string } {
+	const prevRaw = existsSync(paths.memoriesPath) ? readFileSync(paths.memoriesPath, "utf8") : "";
+	writeMemories(paths, nextRows, readOnly);
+	const committed = commitMemoryGitStrict(paths.home, subject, body, trailers);
+	if (!committed.ok) {
+		// Transactional rollback: restore both disk file AND git staging index so writes never self-lock.
+		atomicWriteFileSync(paths.memoriesPath, prevRaw, { readOnly });
+		resetMemoryGitIndex(paths.home, ["memories.jsonl"]);
+		return { ok: false, message: `Git 提交失败，已自动回滚记忆文件（${committed.error ?? "请检查 git 状态"}）。` };
+	}
+	return { ok: true, sha: committed.sha };
+}

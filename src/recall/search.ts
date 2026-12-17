@@ -1,0 +1,698 @@
+import {
+	extractBestSnippet,
+	normalizeSearchText,
+	parseSearchQuery,
+	sliceCodePoints,
+	type QueryTermUnit,
+} from "../core/text.ts";
+import { openRecallDbForRead } from "./db.ts";
+import type { RecallHarness } from "./parsers.ts";
+
+export interface RecallOptions {
+	query: string;
+	harness?: RecallHarness;
+	project?: string | null;
+	/** Explicit opt-in to search across unrelated projects (default false when `project` is set). */
+	allProjects?: boolean;
+	role?: "user" | "assistant";
+	since?: string;
+	until?: string;
+	limit?: number;
+	includeNoise?: boolean;
+	synonyms?: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface RecallHit {
+	sessionId: string;
+	harness: string;
+	project: string;
+	title: string;
+	seq: number;
+	role: string;
+	ts: string;
+	isNoise: boolean;
+	snippet: string;
+}
+
+export interface RecentSessionAnchor {
+	id: string;
+	harness: string;
+	project: string;
+	title: string;
+	firstUserMsg: string;
+	lastUserMsg: string;
+	updatedAt: string;
+	msgCount: number;
+}
+
+export interface ShowOptions {
+	idPrefix: string;
+	around?: number;
+	window?: number;
+	offset?: number;
+	limit?: number;
+	full?: boolean;
+	/** Current project key for privacy fencing; pass `allProjects: true` to inspect another project. */
+	project?: string | null;
+	allProjects?: boolean;
+}
+
+const SNIPPET_CAP = 360;
+const SHOW_MSG_CAP = 2000;
+
+function parseRelativeDate(raw?: string): string | null {
+	if (!raw?.trim()) return null;
+	const trimmed = raw.trim();
+	const m = trimmed.match(/^(\d+)\s*(h|d|w|m)$/i);
+	if (!m) {
+		if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return `${trimmed}T00:00:00.000Z`;
+		return trimmed;
+	}
+	const n = Number.parseInt(m[1]!, 10);
+	const unit = m[2]!.toLowerCase();
+	const secMap: Record<string, number> = { h: 3600, d: 86400, w: 604800, m: 2592000 };
+	return new Date(Date.now() - n * (secMap[unit] ?? 86400) * 1000).toISOString();
+}
+
+function ftsSafeToken(tok: string): string {
+	return tok.replace(/[^a-z0-9_\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g, "_").replace(/^_+|_+$/g, "");
+}
+
+function unitToFtsStrictExpr(unit: QueryTermUnit): string | null {
+	if (unit.isCjk) {
+		const toks = unit.tokens.map(ftsSafeToken).filter(Boolean);
+		if (toks.length === 0) return null;
+		if (toks.length === 1) return `"${toks[0]!}"`;
+		// Exact contiguous FTS5 phrase over positional CJK bigrams — zero cross-sentence false positives!
+		return `"${toks.join(" ")}"`;
+	}
+	const safeExact = unit.exactToken ? ftsSafeToken(unit.exactToken) : "";
+	const safeSubs = unit.tokens
+		.filter(t => t !== unit.exactToken)
+		.map(ftsSafeToken)
+		.filter(t => t.length >= 2 && t !== safeExact);
+
+	if (safeExact && safeSubs.length > 0 && !unit.isQuoted) {
+		const subExpr = safeSubs.map(t => `"${t}"`).join(" AND ");
+		return `("${safeExact}" OR (${subExpr}))`;
+	}
+	if (safeExact) return `"${safeExact}"`;
+	if (safeSubs.length > 0) return `(${safeSubs.map(t => `"${t}"`).join(" AND ")})`;
+	return null;
+}
+
+function unitToFtsRelaxedTerms(unit: QueryTermUnit): string[] {
+	const out: string[] = [];
+	const strict = unitToFtsStrictExpr(unit);
+	if (strict) out.push(strict);
+
+	if (unit.isCjk && unit.tokens.length > 1) {
+		// Also include individual bigrams in relaxed pass so slight wording shifts still recall
+		for (const bg of unit.tokens) {
+			const safe = ftsSafeToken(bg);
+			if (safe.length >= 2) out.push(`"${safe}"`);
+		}
+	} else if (!unit.isCjk) {
+		const safeExact = unit.exactToken ? ftsSafeToken(unit.exactToken) : "";
+		// Prefix search (`migrat*`) for plain >=3-char alphanumeric ASCII terms (not compound snake/camel identifiers)
+		if (safeExact && /^[a-z0-9]{3,}$/.test(safeExact) && unit.tokens.length === 1) {
+			out.push(`${safeExact}*`);
+		}
+	}
+
+	// Include discounted synonym tokens in relaxed candidate generation
+	for (const syn of unit.synonymTokens.slice(0, 12)) {
+		const safe = ftsSafeToken(syn);
+		if (safe.length >= 2) {
+			out.push(/^[a-z0-9]{3,}$/.test(safe) ? `${safe}*` : `"${safe}"`);
+		}
+	}
+	return [...new Set(out)];
+}
+
+export function getRecallSources(dbPath: string): Array<{
+	harness: string;
+	sessions: number;
+	messages: number;
+	latestUpdated: string;
+	latestActiveUpdated: string | null;
+}> {
+	const db = openRecallDbForRead(dbPath);
+	if (!db) return [];
+	try {
+		return db
+			.query(
+				`SELECT harness, COUNT(*) as sessions, COALESCE(SUM(msg_count), 0) as messages,
+				        MAX(updated_at) as latestUpdated,
+				        MAX(CASE WHEN is_noise = 0 THEN updated_at END) as latestActiveUpdated
+				 FROM sessions GROUP BY harness ORDER BY sessions DESC`,
+			)
+			.all() as Array<{
+			harness: string;
+			sessions: number;
+			messages: number;
+			latestUpdated: string;
+			latestActiveUpdated: string | null;
+		}>;
+	} finally {
+		db.close();
+	}
+}
+
+/** Check whether a session ID prefix (from `memory.evidence`) exists in `recall.db`. */
+export function hasRecallSession(dbPath: string, idPrefix: string): boolean {
+	const clean = idPrefix.trim().split("#")[0]?.trim() ?? "";
+	if (clean.length < 4) return false;
+	const db = openRecallDbForRead(dbPath);
+	if (!db) return false;
+	try {
+		const row = db
+			.query("SELECT 1 AS ok FROM sessions WHERE id = ? OR id LIKE ? OR id LIKE ? LIMIT 1")
+			.get(clean, `${clean}%`, `%:${clean}%`);
+		return row !== null;
+	} catch {
+		return false;
+	} finally {
+		db.close();
+	}
+}
+
+/**
+ * Fast (~2ms) read-only query returning recent non-noise sessions for a project after an optional ISO watermark.
+ */
+export function getRecentProjectSessionAnchors(
+	dbPath: string,
+	projectKey: string,
+	options: { afterIso?: string | null; limit?: number } = {},
+): RecentSessionAnchor[] {
+	if (!projectKey) return [];
+	const db = openRecallDbForRead(dbPath);
+	if (!db) return [];
+	try {
+		const limit = Math.max(1, Math.min(8, options.limit ?? 2));
+		const afterIso = options.afterIso?.trim() || "";
+		const rows = (
+			afterIso
+				? db
+						.query(
+							`SELECT id, harness, project, title, first_user_msg, last_user_msg, updated_at, msg_count
+							 FROM sessions
+							 WHERE project = ? AND is_noise = 0 AND msg_count >= 2 AND updated_at > ?
+							 ORDER BY updated_at DESC
+							 LIMIT ?`,
+						)
+						.all(projectKey.toLowerCase(), afterIso, limit)
+				: db
+						.query(
+							`SELECT id, harness, project, title, first_user_msg, last_user_msg, updated_at, msg_count
+							 FROM sessions
+							 WHERE project = ? AND is_noise = 0 AND msg_count >= 2
+							 ORDER BY updated_at DESC
+							 LIMIT ?`,
+						)
+						.all(projectKey.toLowerCase(), limit)
+		) as Array<{
+			id: string;
+			harness: string;
+			project: string;
+			title: string;
+			first_user_msg: string;
+			last_user_msg: string;
+			updated_at: string;
+			msg_count: number;
+		}>;
+
+		return rows.map(r => ({
+			id: r.id,
+			harness: r.harness,
+			project: r.project,
+			title: r.title,
+			firstUserMsg: r.first_user_msg || r.title,
+			lastUserMsg: r.last_user_msg || "",
+			updatedAt: r.updated_at,
+			msgCount: r.msg_count,
+		}));
+	} catch {
+		return [];
+	} finally {
+		db.close();
+	}
+}
+
+/** Return recent non-noise sessions across all projects since `afterIso`, used by incremental `clue dream`. */
+export function getRecentUnreviewedSessions(
+	dbPath: string,
+	options: { afterIso?: string | null; limit?: number } = {},
+): RecentSessionAnchor[] {
+	const db = openRecallDbForRead(dbPath);
+	if (!db) return [];
+	try {
+		const limit = Math.max(1, Math.min(16, options.limit ?? 8));
+		const afterIso = options.afterIso?.trim() || "";
+		const rows = (
+			afterIso
+				? db
+						.query(
+							`SELECT id, harness, project, title, first_user_msg, last_user_msg, updated_at, msg_count
+							 FROM sessions
+							 WHERE is_noise = 0 AND msg_count >= 4 AND updated_at > ?
+							 ORDER BY updated_at DESC
+							 LIMIT ?`,
+						)
+						.all(afterIso, limit)
+				: db
+						.query(
+							`SELECT id, harness, project, title, first_user_msg, last_user_msg, updated_at, msg_count
+							 FROM sessions
+							 WHERE is_noise = 0 AND msg_count >= 4
+							 ORDER BY updated_at DESC
+							 LIMIT ?`,
+						)
+						.all(limit)
+		) as Array<{
+			id: string;
+			harness: string;
+			project: string;
+			title: string;
+			first_user_msg: string;
+			last_user_msg: string;
+			updated_at: string;
+			msg_count: number;
+		}>;
+
+		return rows.map(r => ({
+			id: r.id,
+			harness: r.harness,
+			project: r.project,
+			title: r.title,
+			firstUserMsg: r.first_user_msg || r.title,
+			lastUserMsg: r.last_user_msg || "",
+			updatedAt: r.updated_at,
+			msgCount: r.msg_count,
+		}));
+	} catch {
+		return [];
+	} finally {
+		db.close();
+	}
+}
+
+interface RawChunkCandidate {
+	sessionId: string;
+	harness: string;
+	project: string;
+	title: string;
+	seq: number;
+	role: string;
+	ts: string;
+	isNoise: number;
+	chunkContent: string;
+	bm25Score: number;
+}
+
+export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[] {
+	const db = openRecallDbForRead(dbPath);
+	if (!db) return [];
+	try {
+		const limit = Math.max(1, Math.min(30, opts.limit ?? 8));
+		const sinceIso = parseRelativeDate(opts.since);
+		const untilIso = parseRelativeDate(opts.until);
+		const projKey = opts.project?.trim().toLowerCase() ?? "";
+		const whereParts: string[] = [];
+		const filterParams: (string | number)[] = [];
+
+		// Default privacy fence: when scoped to a project, only recall that project + global
+		// unless `allProjects: true` is explicitly passed.
+		if (projKey && projKey !== "global" && !opts.allProjects) {
+			whereParts.push("s.project IN (?, 'global')");
+			filterParams.push(projKey);
+		}
+		if (opts.harness) {
+			whereParts.push("s.harness = ?");
+			filterParams.push(opts.harness);
+		}
+		if (opts.role) {
+			whereParts.push("m.role = ?");
+			filterParams.push(opts.role);
+		}
+		if (sinceIso) {
+			whereParts.push("COALESCE(NULLIF(m.ts, ''), s.updated_at) >= ?");
+			filterParams.push(sinceIso);
+		}
+		if (untilIso) {
+			whereParts.push("COALESCE(NULLIF(m.ts, ''), s.updated_at) <= ?");
+			filterParams.push(untilIso);
+		}
+		if (!opts.includeNoise) {
+			whereParts.push("s.is_noise = 0");
+		}
+
+		const parsed = parseSearchQuery(opts.query, opts.synonyms);
+
+		if (parsed.groups.length === 0) {
+			if (opts.role) {
+				const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+				const rows = db
+					.query(
+						`SELECT m.session_id as sessionId, s.harness, s.project, s.title, m.seq, m.role,
+						        COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise, m.content
+						 FROM messages m
+						 JOIN sessions s ON s.id = m.session_id
+						 ${whereSql}
+						 ORDER BY s.is_noise ASC, s.updated_at DESC, m.seq DESC
+						 LIMIT ?`,
+					)
+					.all(...filterParams, limit * 4) as Array<{
+					sessionId: string;
+					harness: string;
+					project: string;
+					title: string;
+					ts: string;
+					isNoise: number;
+					seq: number;
+					role: string;
+					content: string;
+				}>;
+				const dedup = new Map<string, RecallHit>();
+				for (const r of rows) {
+					if (dedup.has(r.sessionId)) continue;
+					dedup.set(r.sessionId, {
+						sessionId: r.sessionId,
+						harness: r.harness,
+						project: r.project,
+						title: r.title,
+						seq: r.seq,
+						role: r.role,
+						ts: r.ts,
+						isNoise: r.isNoise === 1,
+						snippet: extractBestSnippet(r.content, [], SNIPPET_CAP),
+					});
+					if (dedup.size >= limit) break;
+				}
+				return [...dedup.values()];
+			}
+
+			const sessionWhereParts: string[] = [];
+			const sessionParams: (string | number)[] = [];
+			if (projKey && projKey !== "global" && !opts.allProjects) {
+				sessionWhereParts.push("s.project IN (?, 'global')");
+				sessionParams.push(projKey);
+			}
+			if (opts.harness) {
+				sessionWhereParts.push("s.harness = ?");
+				sessionParams.push(opts.harness);
+			}
+			if (sinceIso) {
+				sessionWhereParts.push("s.updated_at >= ?");
+				sessionParams.push(sinceIso);
+			}
+			if (untilIso) {
+				sessionWhereParts.push("s.updated_at <= ?");
+				sessionParams.push(untilIso);
+			}
+			if (!opts.includeNoise) {
+				sessionWhereParts.push("s.is_noise = 0");
+			}
+			const whereSql = sessionWhereParts.length > 0 ? `WHERE ${sessionWhereParts.join(" AND ")}` : "";
+			const rows = db
+				.query(
+					`SELECT s.id as sessionId, s.harness, s.project, s.title, s.updated_at as ts, s.is_noise as isNoise,
+					        1 as seq, 'user' as role, s.title as content
+					 FROM sessions s
+					 ${whereSql}
+					 ORDER BY s.is_noise ASC, s.updated_at DESC
+					 LIMIT ?`,
+				)
+				.all(...sessionParams, limit) as Array<{
+				sessionId: string;
+				harness: string;
+				project: string;
+				title: string;
+				ts: string;
+				isNoise: number;
+				seq: number;
+				role: string;
+				content: string;
+			}>;
+			return rows.map(r => ({
+				sessionId: r.sessionId,
+				harness: r.harness,
+				project: r.project,
+				title: r.title,
+				seq: r.seq,
+				role: r.role,
+				ts: r.ts,
+				isNoise: r.isNoise === 1,
+				snippet: extractBestSnippet(r.content, [], SNIPPET_CAP),
+			}));
+		}
+
+		const runChunkFts = (expr: string, rowLimit: number): RawChunkCandidate[] => {
+			if (!expr.trim()) return [];
+			const conds = ["chunks_fts MATCH ?", ...whereParts];
+			const sql = `
+				SELECT m.session_id as sessionId, s.harness, s.project, s.title, m.seq, m.role,
+				       COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise,
+				       c.content as chunkContent, bm25(chunks_fts) as bm25Score
+				FROM chunks_fts f
+				JOIN message_chunks c ON c.id = f.rowid
+				JOIN messages m ON m.id = c.message_id
+				JOIN sessions s ON s.id = m.session_id
+				WHERE ${conds.join(" AND ")}
+				ORDER BY s.is_noise ASC, bm25(chunks_fts) ASC, s.updated_at DESC
+				LIMIT ?
+			`;
+			try {
+				return db.query(sql).all(expr, ...filterParams, rowLimit) as RawChunkCandidate[];
+			} catch {
+				return [];
+			}
+		};
+
+		// Pass A: Strict FTS5 query (exact CJK bigram phrases + AND within each OR group)
+		const strictGroupExprs: string[] = [];
+		for (const g of parsed.groups) {
+			const unitExprs = g.units.map(unitToFtsStrictExpr).filter((x): x is string => Boolean(x));
+			if (unitExprs.length > 0) {
+				strictGroupExprs.push(unitExprs.length === 1 ? unitExprs[0]! : `(${unitExprs.join(" AND ")})`);
+			}
+		}
+		const strictExpr = strictGroupExprs.join(" OR ");
+		const strictRows = strictExpr ? runChunkFts(strictExpr, Math.max(40, limit * 10)) : [];
+
+		// Pass B: Relaxed Soft-AND + Prefix + Synonym expansion when Pass A doesn't saturate candidates
+		const strictSessionCount = new Set(strictRows.map(r => r.sessionId)).size;
+		let relaxedRows: RawChunkCandidate[] = [];
+		if (strictSessionCount < limit * 2) {
+			const allRelaxed: string[] = [];
+			for (const g of parsed.groups) {
+				for (const u of g.units) {
+					allRelaxed.push(...unitToFtsRelaxedTerms(u));
+				}
+			}
+			const dedupRelaxed = [...new Set(allRelaxed)].slice(0, 32);
+			if (dedupRelaxed.length > 0) {
+				const relaxedExpr = dedupRelaxed.join(" OR ");
+				if (relaxedExpr !== strictExpr) {
+					relaxedRows = runChunkFts(relaxedExpr, Math.max(60, limit * 14));
+				}
+			}
+		}
+
+		// Fuse Pass A & Pass B with MaxP per session + Soft-AND quorum + RRF + Role/Project/Recency weighting
+		const nowMs = Date.now();
+		const rrfK = 60;
+		interface ScoredSession {
+			bestRow: RawChunkCandidate;
+			bestChunkScore: number;
+			rrfScore: number;
+			matchedChunks: number;
+		}
+		const bySession = new Map<string, ScoredSession>();
+
+		const scoreCandidateChunk = (row: RawChunkCandidate, passRank: number, passWeight: number): number => {
+			const normChunk = normalizeSearchText(row.chunkContent);
+			if (parsed.excludes.some(ex => normChunk.includes(ex))) return -1;
+
+			// Base RRF rank signal from FTS5 BM25 ordering
+			const rrf = passWeight / (rrfK + passRank + 1);
+
+			// Soft-AND group coverage + exact phrase/identifier match signal on the winning chunk
+			let bestCoverage = 0;
+			let exactBonus = 0;
+			for (const g of parsed.groups) {
+				let hits = 0;
+				let exactHits = 0;
+				for (const u of g.units) {
+					if (normChunk.includes(u.raw)) {
+						hits++;
+						exactHits++;
+					} else if (u.tokens.some(t => normChunk.includes(t))) {
+						hits += 0.7;
+					} else if (u.synonymTokens.some(t => normChunk.includes(t))) {
+						hits += 0.35;
+					}
+				}
+				const cov = g.units.length > 0 ? hits / g.units.length : 0;
+				if (cov > bestCoverage) {
+					bestCoverage = cov;
+					exactBonus = exactHits / Math.max(1, g.units.length);
+				}
+			}
+
+			// BM25 is negative (more negative = stronger match)
+			const bm25Mag = Math.min(25, Math.max(0.1, -row.bm25Score));
+			let score = rrf * 100 + Math.log1p(bm25Mag) * 1.1 + bestCoverage * 2.4 + exactBonus * 1.8;
+
+			// Gentle role preference: user verbatim statements slightly outrank verbose assistant dumps
+			if (!opts.role && row.role === "user") score *= 1.12;
+
+			// Project preference (soft multiplier so an exact global match can still beat a weak project noise hit)
+			if (projKey && row.project === projKey) score *= 1.22;
+
+			// Mild recency factor (90-day half-life, never overwhelms strong lexical match)
+			const tsMs = Date.parse(row.ts);
+			if (Number.isFinite(tsMs)) {
+				const ageDays = Math.max(0, (nowMs - tsMs) / 86_400_000);
+				score *= 0.92 + 0.08 * (1 / (1 + ageDays / 90));
+			}
+
+			if (row.isNoise === 1) score *= 0.5;
+			return score;
+		};
+
+		const ingestPass = (rows: readonly RawChunkCandidate[], passWeight: number) => {
+			for (let i = 0; i < rows.length; i++) {
+				const row = rows[i]!;
+				const chunkScore = scoreCandidateChunk(row, i, passWeight);
+				if (chunkScore < 0) continue;
+				const existing = bySession.get(row.sessionId);
+				if (!existing) {
+					bySession.set(row.sessionId, {
+						bestRow: row,
+						bestChunkScore: chunkScore,
+						rrfScore: chunkScore,
+						matchedChunks: 1,
+					});
+				} else {
+					existing.matchedChunks++;
+					if (chunkScore > existing.bestChunkScore) {
+						existing.bestRow = row;
+						existing.bestChunkScore = chunkScore;
+					}
+					// MaxP + tiny diminishing multi-chunk evidence bonus
+					existing.rrfScore = existing.bestChunkScore + Math.min(0.6, Math.log1p(existing.matchedChunks - 1) * 0.25);
+				}
+			}
+		};
+
+		ingestPass(strictRows, 1.5);
+		ingestPass(relaxedRows, 0.85);
+
+		const ranked = [...bySession.values()].sort(
+			(a, b) => b.rrfScore - a.rrfScore || b.bestRow.ts.localeCompare(a.bestRow.ts),
+		);
+
+		return ranked.slice(0, limit).map(({ bestRow }) => ({
+			sessionId: bestRow.sessionId,
+			harness: bestRow.harness,
+			project: bestRow.project,
+			title: bestRow.title,
+			seq: bestRow.seq,
+			role: bestRow.role,
+			ts: bestRow.ts,
+			isNoise: bestRow.isNoise === 1,
+			snippet: extractBestSnippet(bestRow.chunkContent, parsed.highlightTerms, SNIPPET_CAP),
+		}));
+	} finally {
+		db.close();
+	}
+}
+
+export function showSessionWindow(dbPath: string, opts: ShowOptions): {
+	ok: boolean;
+	message: string;
+	session?: Record<string, unknown>;
+	messages?: Array<{ seq: number; role: string; ts: string; content: string }>;
+} {
+	const db = openRecallDbForRead(dbPath);
+	if (!db) {
+		return { ok: false, message: "尚未建立会话索引，请先运行 `clue index`。" };
+	}
+	try {
+		const prefix = opts.idPrefix.trim();
+		const matches = db
+			.query("SELECT * FROM sessions WHERE id = ? OR id LIKE ? OR id LIKE ? ORDER BY updated_at DESC LIMIT 5")
+			.all(prefix, `${prefix}%`, `%:${prefix}%`) as Array<{
+			id: string;
+			harness: string;
+			project: string;
+			cwd: string;
+			title: string;
+			started_at: string;
+			updated_at: string;
+			msg_count: number;
+		}>;
+
+		if (matches.length === 0) {
+			return { ok: false, message: `未找到匹配 "${prefix}" 的历史会话。` };
+		}
+		if (matches.length > 1 && matches[0]!.id !== prefix) {
+			return {
+				ok: false,
+				message: `前缀 "${prefix}" 匹配到多个会话，请提供更长前缀：\n${matches.map(m => `- ${m.id} (${m.updated_at.slice(0, 10)}) ${m.title}`).join("\n")}`,
+			};
+		}
+
+		const s = matches[0]!;
+		const projKey = opts.project?.trim().toLowerCase() ?? "";
+		if (projKey && projKey !== "global" && !opts.allProjects) {
+			const sessProj = (s.project || "global").trim().toLowerCase();
+			if (sessProj !== projKey && sessProj !== "global") {
+				return {
+					ok: false,
+					message: `会话 ${s.id} 属于其他项目（${s.project}），当前项目为 ${projKey}；如确需跨项目查看原话，请显式传 allProjects: true（CLI 传 --all-projects）。`,
+				};
+			}
+		}
+		let rows: Array<{ seq: number; role: string; ts: string; content: string }>;
+		if (typeof opts.around === "number" && Number.isFinite(opts.around)) {
+			const win = Math.max(1, Math.min(20, opts.window ?? 4));
+			const lo = Math.max(1, opts.around - win);
+			const hi = opts.around + win;
+			rows = db
+				.query("SELECT seq, role, ts, content FROM messages WHERE session_id = ? AND seq BETWEEN ? AND ? ORDER BY seq ASC")
+				.all(s.id, lo, hi) as Array<{ seq: number; role: string; ts: string; content: string }>;
+		} else {
+			const offset = Math.max(0, opts.offset ?? 0);
+			const limit = Math.max(1, Math.min(50, opts.limit ?? 12));
+			rows = db
+				.query("SELECT seq, role, ts, content FROM messages WHERE session_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?")
+				.all(s.id, limit, offset) as Array<{ seq: number; role: string; ts: string; content: string }>;
+		}
+
+		const capped = rows.map(r => {
+			if (opts.full || r.content.length <= SHOW_MSG_CAP) return r;
+			const cpLen = [...r.content].length;
+			if (cpLen <= SHOW_MSG_CAP) return r;
+			return {
+				...r,
+				content: `${sliceCodePoints(r.content, 0, SHOW_MSG_CAP)}…[truncated; pass --full for complete text]`,
+			};
+		});
+
+		const header = [
+			`=== Session ${s.id} ===`,
+			`Harness: ${s.harness} | Project: ${s.project} | Messages: ${s.msg_count} | Updated: ${s.updated_at}`,
+			`Title: ${s.title}`,
+			"",
+		].join("\n");
+		const body = capped
+			.map(m => `[#${m.seq} ${m.role.toUpperCase()}${m.ts ? ` @ ${m.ts.slice(0, 19)}` : ""}]\n${m.content}`)
+			.join("\n\n---\n\n");
+
+		return { ok: true, message: `${header}${body}`, session: s, messages: capped };
+	} finally {
+		db.close();
+	}
+}

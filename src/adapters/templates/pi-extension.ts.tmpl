@@ -188,7 +188,7 @@ export default function clueMemory(pi: HostApi) {
 				config,
 				paths,
 				prompt,
-				resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases),
+				resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes),
 				viewed,
 				sid || undefined,
 			);
@@ -230,7 +230,7 @@ export default function clueMemory(pi: HostApi) {
 				pi.sendUserMessage?.("收尾");
 				return;
 			}
-			const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases);
+			const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const content =
 				sub === "dream"
 					? buildDreamPacket(config, paths)
@@ -308,7 +308,7 @@ export default function clueMemory(pi: HostApi) {
 			_u: unknown,
 			ctx: HostContext,
 		) {
-			const scope = params.scope?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases);
+			const scope = params.scope?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const rows = searchMemories(paths, {
 				query: params.query,
 				kind: params.kind ?? "all",
@@ -317,6 +317,7 @@ export default function clueMemory(pi: HostApi) {
 				limit: params.limit ?? 8,
 				recordUsage: Boolean(params.query.trim()),
 				session: sessionId(ctx) || undefined,
+				synonyms: config.synonyms,
 			});
 			for (const r of rows) viewed.add(`mem:${r.id}`);
 			return { content: [{ type: "text", text: rows.length ? formatMemoryList(rows) : "未检索到匹配的记忆。" }] };
@@ -332,7 +333,7 @@ export default function clueMemory(pi: HostApi) {
 		approval: "read",
 		parameters: z.object({ project: z.string().optional(), json: z.boolean().optional() }),
 		async execute(_id: string, params: { project?: string; json?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
-			const proj = params.project?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases);
+			const proj = params.project?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const trace = buildSessionTrace(config, paths, { project: proj, session: sessionId(ctx) || undefined });
 			return { content: [{ type: "text", text: params.json ? JSON.stringify(trace, null, 2) : formatSessionTrace(trace) }] };
 		},
@@ -346,7 +347,7 @@ export default function clueMemory(pi: HostApi) {
 		approval: "read",
 		parameters: z.object({ project: z.string().optional() }),
 		async execute(_id: string, params: { project?: string }, _s: unknown, _u: unknown, ctx: HostContext) {
-			const identity = resolveProjectIdentity(ctx.cwd, config.workspaceRoots, config.projectAliases);
+			const identity = resolveProjectIdentity(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const projectKey = params.project?.trim().toLowerCase() || identity.projectKey;
 			const brief = getProjectBrief(paths.briefsPath, projectKey);
 			const health = evaluateMemoryHealth(config, paths);
@@ -405,6 +406,7 @@ export default function clueMemory(pi: HostApi) {
 				includeNoise: params.includeNoise === true,
 				since: params.since,
 				limit: params.limit ?? 8,
+				synonyms: config.synonyms,
 			});
 			if (hits.length === 0) {
 				const hint = projectKey && !params.allProjects ? "（默认仅查本项目与全局；跨项目请传 allProjects: true）" : "";
@@ -513,7 +515,7 @@ export default function clueMemory(pi: HostApi) {
 				paths,
 				{ ...params, pinned: false },
 				{
-					defaultScope: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases),
+					defaultScope: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes),
 					invoker: invokerOf(ctx),
 				},
 			);
@@ -611,7 +613,7 @@ export default function clueMemory(pi: HostApi) {
 			ctx: HostContext,
 		) {
 			const res = updateProjectBrief(config, paths, params, {
-				defaultProject: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases),
+				defaultProject: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes),
 				skipSlots: skippedBriefSlots(config, ctx.cwd),
 				invoker: invokerOf(ctx),
 			});
@@ -628,7 +630,7 @@ export default function clueMemory(pi: HostApi) {
 		parameters: z.object({ json: z.boolean().optional() }),
 		async execute(_id: string, params: { json?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
 			const data = buildReceiptData(paths, {
-				project: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases),
+				project: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes),
 				session: sessionId(ctx) || undefined,
 			});
 			return { content: [{ type: "text", text: params.json ? JSON.stringify(data, null, 2) : renderReceiptText(data) }] };
@@ -700,7 +702,8 @@ export default function clueMemory(pi: HostApi) {
 			const action = params.action ?? "plan";
 			if (action === "plan") {
 				if (params.json) {
-					const plan = buildDreamPlan(config, paths);
+					const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
+					const plan = buildDreamPlan(config, paths, { cwd: ctx.cwd, projectKey: proj });
 					return {
 						content: [
 							{
@@ -714,7 +717,8 @@ export default function clueMemory(pi: HostApi) {
 						],
 					};
 				}
-				return { content: [{ type: "text", text: buildDreamPacket(config, paths, { full: params.full === true }) }] };
+				const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
+				return { content: [{ type: "text", text: buildDreamPacket(config, paths, { full: params.full === true, cwd: ctx.cwd, projectKey: proj }) }] };
 			}
 			if (action === "mark_done") {
 				const meta = markDreamDone(paths, params.summary);

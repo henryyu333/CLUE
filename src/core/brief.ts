@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isWorkerRole, type BriefSlot, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
-import { commitMemoryGitStrict, detectUnauthorizedChanges } from "./git.ts";
+import { commitMemoryGitStrict, detectUnauthorizedChanges, resetMemoryGitIndex } from "./git.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
-import { charCount, cleanLine, normalizeScope } from "./memory.ts";
+import { charCount, cleanLine, normalizeScope } from "./text.ts";
 import { scanMemoryContent } from "./security.ts";
 
 /**
@@ -120,6 +120,7 @@ export function updateProjectBrief(
 			});
 			if (!res.ok) {
 				atomicWriteFileSync(paths.briefsPath, prevRaw, { readOnly: config.readOnlyGuard });
+				resetMemoryGitIndex(paths.home, ["briefs.json"]);
 				return { ok: false, message: `Git 提交失败，已自动回滚现状卡（${res.error ?? "请检查 git 状态"}）。` };
 			}
 			return { ok: true, brief: null, commit: res.sha, message: `已清空 [${proj}] 项目现状卡${res.sha ? ` (${res.sha})` : ""}` };
@@ -178,6 +179,7 @@ export function updateProjectBrief(
 		});
 		if (!res.ok) {
 			atomicWriteFileSync(paths.briefsPath, prevRaw, { readOnly: config.readOnlyGuard });
+			resetMemoryGitIndex(paths.home, ["briefs.json"]);
 			return { ok: false, message: `Git 提交失败，已自动回滚现状卡（${res.error ?? "请检查 git 状态"}）。` };
 		}
 		return {

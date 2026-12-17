@@ -4,7 +4,16 @@ import type { CluePaths } from "./config.ts";
 import { queryMemoryCommits, type ParsedMemoryCommit } from "./git.ts";
 import { readMemories, summarizeMemoryCounts, type MemoryKind } from "./memory.ts";
 
-export type ReceiptAction = "added" | "updated" | "archived" | "restored" | "pinned" | "unpinned" | "brief";
+export type ReceiptAction =
+	| "added"
+	| "updated"
+	| "archived"
+	| "restored"
+	| "pinned"
+	| "unpinned"
+	| "brief"
+	| "dream-apply"
+	| "unpack";
 
 export interface ReceiptChange {
 	action: ReceiptAction;
@@ -32,7 +41,17 @@ export interface ReceiptData {
 	brief: ProjectBrief | null;
 }
 
-const VALID_ACTIONS = new Set<string>(["added", "updated", "archived", "restored", "pinned", "unpinned", "brief"]);
+const VALID_ACTIONS = new Set<string>([
+	"added",
+	"updated",
+	"archived",
+	"restored",
+	"pinned",
+	"unpinned",
+	"brief",
+	"dream-apply",
+	"unpack",
+]);
 
 function parseDurationMs(raw?: string): number {
 	if (!raw?.trim()) return 2 * 3600 * 1000;
@@ -71,7 +90,7 @@ export function buildReceiptData(
 ): ReceiptData {
 	const session = opts.session?.trim() ?? "";
 	const commits = session
-		? queryMemoryCommits(paths.home, { session, excludeReverted: true })
+		? queryMemoryCommits(paths.home, { session, excludeReverted: true, limit: 0 })
 		: opts.sinceSha
 			? queryMemoryCommits(paths.home, { sinceSha: opts.sinceSha, excludeReverted: true })
 			: queryMemoryCommits(paths.home, {
@@ -120,7 +139,11 @@ export function renderReceiptText(data: ReceiptData): string {
 								? "置顶 · "
 								: ch.action === "unpinned"
 									? "取消置顶 · "
-									: "";
+									: ch.action === "dream-apply"
+										? "整理 · "
+										: ch.action === "unpack"
+											? "导入 · "
+											: "";
 			const detail = ch.detail && ch.detail !== ch.title ? `：${ch.detail}` : "";
 			return `- **${prefix}${ch.title}**${detail}`;
 		});

@@ -1,23 +1,26 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import {
 	exportBundledSessions,
 	importBundledSessions,
+	rollbackBundledSessions,
 	type BundledRecallSession,
 } from "../recall/store.ts";
 import { readBriefStore, writeBriefStore, type BriefStore } from "./brief.ts";
 import { isWorkerRole, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
-import { commitMemoryGitStrict, detectUnauthorizedChanges } from "./git.ts";
+import { commitMemoryGitStrict, detectUnauthorizedChanges, getHeadSha, gitExec, resetMemoryGitIndex } from "./git.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import {
 	inspectMemoriesFile,
 	normalizeMemory,
-	textSimilarity,
 	writeMemories,
 	type Memory,
 } from "./memory.ts";
+import { textSimilarity } from "./text.ts";
 import { redactSecrets, scanMemoryContent } from "./security.ts";
+import { writeUnpackManifest } from "./unpack-manifest.ts";
 
 export interface ClueMigrationBundle {
 	format: "clue-migration-bundle";
@@ -299,6 +302,7 @@ export function unpackMemoryBundle(
 		const targetWasEmpty = existingRows.length === 0;
 
 		let nextId = existingRows.reduce((max, r) => Math.max(max, r.id), 0) + 1;
+		const usedIds = new Set<number>(existingRows.map(r => r.id));
 		const idMap = new Map<number, number>();
 		const toAdd: Memory[] = [];
 		let skippedMemories = 0;
@@ -309,18 +313,32 @@ export function unpackMemoryBundle(
 				blockedMemories++;
 				continue;
 			}
-			const duplicate = existingRows.find(
-				r =>
-					r.scope === incoming.scope &&
-					(r.title.toLowerCase() === incoming.title.toLowerCase() ||
-						textSimilarity(`${r.title} ${r.body}`, `${incoming.title} ${incoming.body}`) >= 0.85),
-			);
+			const duplicate =
+				existingRows.find(
+					r =>
+						r.scope === incoming.scope &&
+						(r.title.toLowerCase() === incoming.title.toLowerCase() ||
+							textSimilarity(`${r.title} ${r.body}`, `${incoming.title} ${incoming.body}`) >= 0.85),
+				) ??
+				toAdd.find(
+					r =>
+						r.scope === incoming.scope &&
+						(r.title.toLowerCase() === incoming.title.toLowerCase() ||
+							textSimilarity(`${r.title} ${r.body}`, `${incoming.title} ${incoming.body}`) >= 0.85),
+				);
 			if (duplicate) {
 				idMap.set(incoming.id, duplicate.id);
 				skippedMemories++;
 				continue;
 			}
-			const assignedId = targetWasEmpty && Number.isInteger(incoming.id) && incoming.id > 0 ? incoming.id : nextId++;
+			let assignedId: number;
+			if (targetWasEmpty && Number.isInteger(incoming.id) && incoming.id > 0 && !usedIds.has(incoming.id)) {
+				assignedId = incoming.id;
+			} else {
+				while (usedIds.has(nextId)) nextId++;
+				assignedId = nextId++;
+			}
+			usedIds.add(assignedId);
 			idMap.set(incoming.id, assignedId);
 			toAdd.push({ ...incoming, id: assignedId });
 		}
@@ -336,6 +354,7 @@ export function unpackMemoryBundle(
 		});
 
 		const nextBriefs: BriefStore = { ...existingBriefs };
+		const touchedBriefScopes: string[] = [];
 		let mergedBriefs = 0;
 		for (const [proj, incomingBrief] of Object.entries(bundle.briefs)) {
 			if (!incomingBrief || (!incomingBrief.goal && !incomingBrief.checkpoint)) continue;
@@ -343,6 +362,7 @@ export function unpackMemoryBundle(
 			const prev = existingBriefs[proj];
 			if (!prev || incomingBrief.updated_at > prev.updated_at) {
 				nextBriefs[proj] = incomingBrief;
+				touchedBriefScopes.push(proj);
 				mergedBriefs++;
 			}
 		}
@@ -368,7 +388,24 @@ export function unpackMemoryBundle(
 
 		const prevMemRaw = existsSync(paths.memoriesPath) ? readFileSync(paths.memoriesPath, "utf8") : "";
 		const prevBriefRaw = existsSync(paths.briefsPath) ? readFileSync(paths.briefsPath, "utf8") : "{}\n";
+		const configExistedBefore = existsSync(cfgPath);
+		const previousConfigRaw = configExistedBefore ? readFileSync(cfgPath, "utf8") : undefined;
+
 		let commitSha: string | null = null;
+		let fullCommitSha = "";
+		let configActuallyWritten = false;
+
+		const recallRes = importBundledSessions(paths.recallDbPath, bundle.sessions, {
+			lockPath: paths.recallLockPath,
+		});
+
+		if (shouldImportConfig && bundle.config) {
+			atomicWriteFileSync(cfgPath, `${JSON.stringify(bundle.config, null, 2)}\n`);
+			configActuallyWritten = true;
+		}
+
+		const hasAnyNonGitChange =
+			configActuallyWritten || recallRes.addedSessionIds.length > 0 || recallRes.replacedSessions.length > 0;
 
 		if (remappedAdd.length > 0 || mergedBriefs > 0) {
 			const nextRows = [...existingRows, ...remappedAdd];
@@ -380,9 +417,10 @@ export function unpackMemoryBundle(
 				[`Imported from ${resolve(bundlePath)}`],
 				{
 					"Clue-Action": "unpack",
-					"Clue-Ids": remappedAdd.map(m => m.id).join(","),
+					...(remappedAdd.length > 0 ? { "Clue-Ids": remappedAdd.map(m => m.id).join(",") } : {}),
+					...(touchedBriefScopes.length > 0 ? { "Clue-Briefs": touchedBriefScopes.join(",") } : {}),
 					"Clue-Scope": "global",
-					"Clue-Title": `导入 ${remappedAdd.length} 条记忆`,
+					"Clue-Title": `导入 ${remappedAdd.length} 条记忆${mergedBriefs > 0 ? `、${mergedBriefs} 张现状卡` : ""}`,
 					"Clue-Harness": ctx.invoker.harness,
 					"Clue-Session": ctx.invoker.session,
 				},
@@ -390,21 +428,62 @@ export function unpackMemoryBundle(
 			if (!res.ok) {
 				atomicWriteFileSync(paths.memoriesPath, prevMemRaw, { readOnly: config.readOnlyGuard });
 				atomicWriteFileSync(paths.briefsPath, prevBriefRaw, { readOnly: config.readOnlyGuard });
+				resetMemoryGitIndex(paths.home, ["memories.jsonl", "briefs.json"]);
+				if (configActuallyWritten) {
+					if (configExistedBefore && previousConfigRaw !== undefined) atomicWriteFileSync(cfgPath, previousConfigRaw);
+					else if (!configExistedBefore && existsSync(cfgPath)) rmSync(cfgPath, { force: true });
+				}
+				rollbackBundledSessions(
+					paths.recallDbPath,
+					{ addedSessionIds: recallRes.addedSessionIds, replacedSessions: recallRes.replacedSessions },
+					{ lockPath: paths.recallLockPath },
+				);
 				return {
 					...empty,
 					message: `Git 提交失败，已自动回滚导入文件（${res.error ?? "请检查 git 状态"}）。`,
 				};
 			}
 			commitSha = res.sha;
+			fullCommitSha = getHeadSha(paths.home);
+		} else if (hasAnyNonGitChange) {
+			// Record an empty-diff unpack marker commit so `clue undo` can roll back config/recall-only imports.
+			try {
+				const msg = [
+					`memory: unpack +0 memories, 0 briefs (+${recallRes.imported} sessions)`,
+					"",
+					`Imported from ${resolve(bundlePath)}`,
+					"",
+					"Clue-Action: unpack",
+					"Clue-Scope: global",
+					`Clue-Title: 导入 ${recallRes.imported} 场原话${configActuallyWritten ? "与配置" : ""}`,
+					...(ctx.invoker.harness ? [`Clue-Harness: ${ctx.invoker.harness}`] : []),
+					...(ctx.invoker.session ? [`Clue-Session: ${ctx.invoker.session}`] : []),
+				].join("\n");
+				execFileSync("git", ["-C", paths.home, "commit", "--allow-empty", "-q", "-F", "-"], {
+					input: msg,
+					stdio: ["pipe", "ignore", "pipe"],
+				});
+				fullCommitSha = getHeadSha(paths.home);
+				commitSha = gitExec(paths.home, ["rev-parse", "--short", "HEAD"]);
+			} catch {
+				// Non-fatal
+			}
 		}
 
-		if (shouldImportConfig && bundle.config) {
-			atomicWriteFileSync(cfgPath, `${JSON.stringify(bundle.config, null, 2)}\n`);
+		if (fullCommitSha) {
+			writeUnpackManifest(paths.home, {
+				schemaVersion: 1,
+				commitSha: fullCommitSha,
+				createdAt: new Date().toISOString(),
+				addedMemoryIds: remappedAdd.map(m => m.id),
+				touchedBriefScopes,
+				configChanged: configActuallyWritten,
+				configExistedBefore,
+				...(configActuallyWritten && previousConfigRaw !== undefined ? { previousConfigRaw } : {}),
+				addedRecallSessionIds: recallRes.addedSessionIds,
+				replacedRecallSessions: recallRes.replacedSessions,
+			});
 		}
-
-		const recallRes = importBundledSessions(paths.recallDbPath, bundle.sessions, {
-			lockPath: paths.recallLockPath,
-		});
 
 		return {
 			ok: true,
@@ -416,9 +495,9 @@ export function unpackMemoryBundle(
 			importedSessions: recallRes.imported,
 			skippedSessions: recallRes.skipped,
 			importedMessages: recallRes.messages,
-			configImported: shouldImportConfig,
+			configImported: configActuallyWritten,
 			commit: commitSha,
-			message: `已导入迁移包：新增 ${remappedAdd.length} 条记忆（跳过重复 ${skippedMemories} 条${blockedMemories > 0 ? `、安检拦截 ${blockedMemories} 条` : ""}）、合并 ${mergedBriefs} 张项目现状卡、接入 ${recallRes.imported} 场原话（${recallRes.messages} 条消息）${shouldImportConfig ? "、已还原个人配置" : ""}${commitSha ? ` (${commitSha})` : ""}。`,
+			message: `已导入迁移包：新增 ${remappedAdd.length} 条记忆（跳过重复 ${skippedMemories} 条${blockedMemories > 0 ? `、安检拦截 ${blockedMemories} 条` : ""}）、合并 ${mergedBriefs} 张项目现状卡、接入 ${recallRes.imported} 场原话（${recallRes.messages} 条消息）${configActuallyWritten ? "、已还原个人配置" : ""}${commitSha ? ` (${commitSha})` : ""}。`,
 		};
 	});
 }

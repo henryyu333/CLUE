@@ -1,9 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { commitMemoryGitStrict, ensureMemoryGit, TRUTH_FILENAMES } from "./git.ts";
-import { withMemoryLock } from "./lock.ts";
-import { migrateToUnifiedStore } from "./migrate.ts";
 
 export interface ClueLimits {
 	/** Max characters for a memory's short 1-line title. */
@@ -54,6 +51,8 @@ export interface ClueConfig {
 	projectAliases: Readonly<Record<string, string>>;
 	/** Optional substring allowlist of flagship model names permitted to trigger/run memory dream consolidation. */
 	dreamModelAllowlist: readonly string[];
+	/** Optional user-defined bilingual synonym groups for query expansion (`term -> peers`). */
+	synonyms: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface CluePaths {
@@ -67,6 +66,7 @@ export interface CluePaths {
 	metaPath: string;
 	lockPath: string;
 	gitignorePath: string;
+	unpackManifestsDir: string;
 	/** Legacy v0.5–v0.8 files kept as paths strictly for lossless automatic migration. */
 	legacy: {
 		profilePath: string;
@@ -99,7 +99,7 @@ export const DEFAULT_WORKSPACE_ROOTS = ["workspace", "projects", "code", "dev", 
 const BRIEF_SLOTS: readonly BriefSlot[] = ["goal", "checkpoint"];
 
 /** Files that are local caches, rendered cards, or scratch state and must never be committed. */
-const GITIGNORE_LINES = [
+export const GITIGNORE_LINES = [
 	"*.db-wal",
 	"*.db-shm",
 	"recall.db",
@@ -114,6 +114,7 @@ const GITIGNORE_LINES = [
 	".clue.lock/",
 	".recall.lock/",
 	".stats.lock/",
+	".unpack-manifests/",
 ];
 
 export function resolveClueHome(explicitHome?: string): string {
@@ -205,6 +206,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 	let workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS;
 	let projectAliases: Record<string, string> = {};
 	let dreamModelAllowlist: readonly string[] = [];
+	let synonyms: Record<string, readonly string[]> = {};
 
 	if (existsSync(configFile)) {
 		try {
@@ -217,9 +219,17 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 				workspaceRoots: string[];
 				projectAliases: Record<string, string>;
 				dreamModelAllowlist: string[];
+				synonyms: Record<string, string[]>;
 			}>;
-			if (raw.limits) {
-				limits = { ...limits, ...raw.limits };
+			if (raw.limits && typeof raw.limits === "object") {
+				const validated: Partial<ClueLimits> = {};
+				for (const key of Object.keys(DEFAULT_LIMITS) as (keyof ClueLimits)[]) {
+					const val = raw.limits[key];
+					if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+						validated[key] = Math.floor(val);
+					}
+				}
+				limits = { ...limits, ...validated };
 			}
 			if (Array.isArray(raw.projectWorkflows)) {
 				projectWorkflows = raw.projectWorkflows
@@ -257,6 +267,14 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 			if (Array.isArray(raw.dreamModelAllowlist)) {
 				dreamModelAllowlist = raw.dreamModelAllowlist.map(s => String(s ?? "").trim().toLowerCase()).filter(Boolean);
 			}
+			if (raw.synonyms && typeof raw.synonyms === "object" && !Array.isArray(raw.synonyms)) {
+				for (const [k, vals] of Object.entries(raw.synonyms)) {
+					const cleanK = k.trim().toLowerCase();
+					if (!cleanK || !Array.isArray(vals)) continue;
+					const cleanVals = vals.map(v => String(v ?? "").trim().toLowerCase()).filter(Boolean);
+					if (cleanVals.length > 0) synonyms[cleanK] = cleanVals;
+				}
+			}
 		} catch {
 			// Fall back cleanly to defaults if user config JSON is malformed
 		}
@@ -272,6 +290,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 		workspaceRoots,
 		projectAliases,
 		dreamModelAllowlist,
+		synonyms,
 	};
 }
 
@@ -287,6 +306,7 @@ export function getCluePaths(home: string): CluePaths {
 		metaPath: join(home, "clue.meta.json"),
 		lockPath: join(home, ".clue.lock"),
 		gitignorePath: join(home, ".gitignore"),
+		unpackManifestsDir: join(home, ".unpack-manifests"),
 		legacy: {
 			profilePath: join(home, "PROFILE.md"),
 			projectsPath: join(home, "PROJECTS.md"),
@@ -299,58 +319,4 @@ export function getCluePaths(home: string): CluePaths {
 			dbPath: join(home, "pitfalls.db"),
 		},
 	};
-}
-
-export function getReadOnlyGuardedFiles(paths: CluePaths): string[] {
-	return TRUTH_FILENAMES.map(f => join(paths.home, f));
-}
-
-function ensureGitignore(path: string): void {
-	const current = existsSync(path) ? readFileSync(path, "utf8") : "";
-	const have = new Set(current.split(/\r?\n/).map(l => l.trim()));
-	const missing = GITIGNORE_LINES.filter(l => !have.has(l));
-	if (missing.length === 0) return;
-	const prefix = current && !current.endsWith("\n") ? `${current}\n` : current;
-	writeFileSync(path, `${prefix}${missing.join("\n")}\n`, "utf8");
-}
-
-function hasLegacyStore(paths: CluePaths): boolean {
-	const l = paths.legacy;
-	return (
-		existsSync(l.dbPath) ||
-		existsSync(l.profilePath) ||
-		existsSync(l.projectsPath) ||
-		existsSync(l.intentsPath) ||
-		existsSync(l.pitfallsPath) ||
-		existsSync(l.decisionsPath) ||
-		existsSync(l.notesPath)
-	);
-}
-
-export function ensureClueStorage(config: ClueConfig): CluePaths {
-	const paths = getCluePaths(config.home);
-	mkdirSync(config.home, { recursive: true });
-	ensureGitignore(paths.gitignorePath);
-
-	if (!existsSync(paths.memoriesPath) && hasLegacyStore(paths)) {
-		migrateToUnifiedStore(paths, config.readOnlyGuard);
-	}
-	if (existsSync(paths.memoriesPath) && existsSync(paths.briefsPath) && existsSync(join(paths.home, ".git", "HEAD"))) return paths;
-
-	return withMemoryLock(paths.lockPath, () => {
-		if (!existsSync(paths.memoriesPath)) {
-			writeFileSync(paths.memoriesPath, "", "utf8");
-		}
-		if (!existsSync(paths.briefsPath)) {
-			writeFileSync(paths.briefsPath, "{}\n", "utf8");
-		}
-		if (!existsSync(join(paths.home, ".git", "HEAD"))) {
-			ensureMemoryGit(paths.home);
-			const baseline = commitMemoryGitStrict(paths.home, "chore: initialize memory store", [], {}, [".gitignore", ...TRUTH_FILENAMES]);
-			if (!baseline.ok) {
-				throw new Error(`无法初始化记忆库 Git 仓库（${paths.home}）：${baseline.error ?? "未知错误"}`);
-			}
-		}
-		return paths;
-	});
 }

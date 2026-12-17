@@ -161,6 +161,11 @@ declare module "node:fs" {
 		isDirectory(): boolean;
 	}
 	export function existsSync(path: string): boolean;
+	export function openSync(path: string, flags: string | number): number;
+	export function writeSync(fd: number, data: string, position?: number | null, encoding?: "utf8"): number;
+	export function fsyncSync(fd: number): void;
+	export function closeSync(fd: number): void;
+	export function utimesSync(path: string, atime: number | Date, mtime: number | Date): void;
 	export function readFileSync(path: string, encoding: "utf8"): string;
 	export function readFileSync(path: string): Buffer;
 	export function writeFileSync(path: string, data: string | Uint8Array, encoding?: "utf8"): void;
@@ -180,6 +185,8 @@ declare module "node:fs" {
 declare module "node:os" {
 	export function homedir(): string;
 	export function tmpdir(): string;
+	export function hostname(): string;
+	export function uptime(): number;
 }
 
 declare module "node:path" {

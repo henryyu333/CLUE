@@ -13,6 +13,7 @@ import {
 	stripWorktreeSuffix,
 } from "../core/project.ts";
 import { redactSecrets } from "../core/security.ts";
+import { sliceCodePoints } from "../core/text.ts";
 
 export interface ProjectDerivationOptions {
 	worktreeSuffixes?: readonly string[];
@@ -59,8 +60,30 @@ export interface DiscoveredFile {
 	sizeBytes: number;
 }
 
-const MAX_STORED_MSG_CHARS = 8000;
+/**
+ * High safety ceiling (256k code points) prevents pathological binary/dump OOM
+ * while keeping real long plans, audits, and root-cause conclusions intact for
+ * chunked indexing and `clue show --full`. Display layer still caps at 2,000 chars by default.
+ */
+const MAX_STORED_MSG_CHARS = 256_000;
 const ANCHOR_MSG_CAP = 120;
+
+function statSqliteWithWal(dbPath: string): { mtimeMs: number; sizeBytes: number } {
+	const st = statSync(dbPath);
+	let mtimeMs = Math.floor(st.mtimeMs);
+	let sizeBytes = st.size;
+	const walPath = `${dbPath}-wal`;
+	if (existsSync(walPath)) {
+		try {
+			const wal = statSync(walPath);
+			mtimeMs = Math.max(mtimeMs, Math.floor(wal.mtimeMs));
+			sizeBytes += wal.size;
+		} catch {
+			// WAL may vanish during concurrent checkpoint
+		}
+	}
+	return { mtimeMs, sizeBytes };
+}
 
 function cleanMessageText(raw: string): string {
 	let text = raw
@@ -82,7 +105,10 @@ function cleanMessageText(raw: string): string {
 	}
 	text = redactSecrets(text);
 	if (text.length > MAX_STORED_MSG_CHARS) {
-		text = `${text.slice(0, MAX_STORED_MSG_CHARS)}…[truncated]`;
+		const cpCount = [...text].length;
+		if (cpCount > MAX_STORED_MSG_CHARS) {
+			text = `${sliceCodePoints(text, 0, MAX_STORED_MSG_CHARS)}…[truncated]`;
+		}
 	}
 	return text;
 }
@@ -533,7 +559,7 @@ export function loadOpenCodeSessions(
 } | null {
 	const dbPath = join(homeDir, ".local", "share", "opencode", "opencode.db");
 	if (!existsSync(dbPath)) return null;
-	const st = statSync(dbPath);
+	const st = statSqliteWithWal(dbPath);
 	const db = new Database(dbPath, { readonly: true });
 	try {
 		db.exec("PRAGMA busy_timeout = 3000;");
@@ -544,7 +570,7 @@ export function loadOpenCodeSessions(
 		const hasLegacy = tables.has("session") && tables.has("message");
 		if (!hasV2 && !hasLegacy) {
 			if (tables.size === 0) {
-				return { dbPath, mtimeMs: Math.floor(st.mtimeMs), sizeBytes: st.size, sessions: [], skippedSessions: 0 };
+				return { dbPath, mtimeMs: st.mtimeMs, sizeBytes: st.sizeBytes, sessions: [], skippedSessions: 0 };
 			}
 			throw new Error("Unsupported OpenCode database: missing session_v2/session_message or legacy session/message tables");
 		}
@@ -576,7 +602,7 @@ export function loadOpenCodeSessions(
 			changedSessions.push(s);
 		}
 		if (changedSessions.length === 0) {
-			return { dbPath, mtimeMs: Math.floor(st.mtimeMs), sizeBytes: st.size, sessions: [], skippedSessions };
+			return { dbPath, mtimeMs: st.mtimeMs, sizeBytes: st.sizeBytes, sessions: [], skippedSessions };
 		}
 
 		const legacyMsgStmt = hasLegacy
@@ -693,12 +719,12 @@ export function loadOpenCodeSessions(
 				startedAt: s.time_created ? new Date(s.time_created).toISOString() : new Date(st.mtimeMs).toISOString(),
 				updatedAt: s.time_updated ? new Date(s.time_updated).toISOString() : new Date(st.mtimeMs).toISOString(),
 				isNoise: Boolean(s.parent_id) || isTempDirectory(s.directory || ""),
-				mtimeMs: Math.floor(st.mtimeMs),
-				sizeBytes: st.size,
+				mtimeMs: st.mtimeMs,
+				sizeBytes: st.sizeBytes,
 				messages,
 			});
 		}
-		return { dbPath, mtimeMs: Math.floor(st.mtimeMs), sizeBytes: st.size, sessions, skippedSessions };
+		return { dbPath, mtimeMs: st.mtimeMs, sizeBytes: st.sizeBytes, sessions, skippedSessions };
 	} finally {
 		db.close();
 	}
@@ -717,7 +743,7 @@ export function loadHermesSessions(
 } | null {
 	const dbPath = join(homeDir, ".hermes", "state.db");
 	if (!existsSync(dbPath)) return null;
-	const st = statSync(dbPath);
+	const st = statSqliteWithWal(dbPath);
 	const db = new Database(dbPath, { readonly: true });
 	try {
 		db.exec("PRAGMA busy_timeout = 3000;");
@@ -749,7 +775,7 @@ export function loadHermesSessions(
 			changedSessions.push({ row: s, startedIso, updatedIso });
 		}
 		if (changedSessions.length === 0) {
-			return { dbPath, mtimeMs: Math.floor(st.mtimeMs), sizeBytes: st.size, sessions: [], skippedSessions };
+			return { dbPath, mtimeMs: st.mtimeMs, sizeBytes: st.sizeBytes, sessions: [], skippedSessions };
 		}
 
 		const msgStmt = db.query(
@@ -798,12 +824,12 @@ export function loadHermesSessions(
 				startedAt: startedIso,
 				updatedAt: updatedIso,
 				isNoise: noiseSources.has(String(s.source || "").toLowerCase()) || Boolean(s.parent_session_id) || isTempDirectory(s.cwd || ""),
-				mtimeMs: Math.floor(st.mtimeMs),
-				sizeBytes: st.size,
+				mtimeMs: st.mtimeMs,
+				sizeBytes: st.sizeBytes,
 				messages,
 			});
 		}
-		return { dbPath, mtimeMs: Math.floor(st.mtimeMs), sizeBytes: st.size, sessions, skippedSessions };
+		return { dbPath, mtimeMs: st.mtimeMs, sizeBytes: st.sizeBytes, sessions, skippedSessions };
 	} finally {
 		db.close();
 	}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -76,11 +76,41 @@ import { runMcpStdioServer } from "./mcp/server.ts";
 
 const VERSION = packageJson.version;
 
+const PURE_BOOLEAN_FLAGS = new Set([
+	"version",
+	"help",
+	"dry-run",
+	"strict",
+	"json",
+	"all",
+	"refresh",
+	"no-refresh",
+	"pinned",
+	"force-pin",
+	"clear",
+	"rebuild",
+	"quiet",
+	"all-projects",
+	"full",
+	"apply",
+	"mark-done",
+	"include-all-recall",
+	"no-config",
+	"import-config",
+	"adapters",
+	"with-boot",
+	"strict-scope",
+]);
+
 function parseArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
 	const positionals: string[] = [];
 	const flags: Record<string, string | boolean> = {};
 	for (let i = 0; i < argv.length; i++) {
 		const tok = argv[i]!;
+		if (tok === "--") {
+			positionals.push(...argv.slice(i + 1));
+			break;
+		}
 		if (tok.startsWith("--")) {
 			const eq = tok.indexOf("=");
 			if (eq > 2) {
@@ -88,7 +118,14 @@ function parseArgs(argv: string[]): { positionals: string[]; flags: Record<strin
 			} else {
 				const key = tok.slice(2);
 				const next = argv[i + 1];
-				if (next !== undefined && !next.startsWith("--")) {
+				if (PURE_BOOLEAN_FLAGS.has(key)) {
+					if (next === "true" || next === "false") {
+						flags[key] = next;
+						i++;
+					} else {
+						flags[key] = true;
+					}
+				} else if (next !== undefined && !next.startsWith("--")) {
 					flags[key] = next;
 					i++;
 				} else {
@@ -151,12 +188,27 @@ function readHookState<T>(prefix: string, scopeKey: string): T | null {
 
 function writeHookState(prefix: string, scopeKey: string, value: unknown): void {
 	try {
-		writeFileSync(hookStateFile(prefix, scopeKey), JSON.stringify(value), "utf8");
+		const target = hookStateFile(prefix, scopeKey);
+		const tmp = `${target}.tmp.${process.pid}.${Date.now()}`;
+		writeFileSync(tmp, JSON.stringify(value), "utf8");
+		try {
+			renameSync(tmp, target);
+		} catch {
+			try {
+				rmSync(tmp, { force: true });
+			} catch {
+				// ignore
+			}
+		}
 		if (Math.random() < 0.05) {
 			const now = Date.now();
 			for (const name of readdirSync(HOOK_STATE_DIR)) {
 				const full = join(HOOK_STATE_DIR, name);
-				if (now - statSync(full).mtimeMs > HOOK_STATE_TTL_MS) rmSync(full, { force: true });
+				try {
+					if (now - statSync(full).mtimeMs > HOOK_STATE_TTL_MS) rmSync(full, { force: true });
+				} catch {
+					// File may have been cleaned up concurrently.
+				}
 			}
 		}
 	} catch {
@@ -488,11 +540,13 @@ async function main(): Promise<void> {
 				query,
 				kind,
 				scope,
+				strictScope: getFlagBool(flags, "strict-scope"),
 				pathHint: getFlagStr(flags, "path-hint"),
 				limit: Number.isFinite(limRaw) ? limRaw : 8,
 				includeArchived: getFlagBool(flags, "all"),
 				recordUsage: Boolean(query),
 				session: invoker.session || undefined,
+				synonyms: config.synonyms,
 			});
 			if (json) {
 				console.log(JSON.stringify({ schemaVersion: 2, query, scope, memories: items }, null, 2));
@@ -529,6 +583,8 @@ async function main(): Promise<void> {
 					evidence: getFlagStr(flags, "evidence") ?? (typeof bodyObj.evidence === "string" ? bodyObj.evidence : undefined),
 					scope: getFlagStr(flags, "scope") ?? (typeof bodyObj.scope === "string" ? bodyObj.scope : undefined),
 					tags: getFlagStr(flags, "tags") ?? (bodyObj.tags as string[] | string | undefined),
+					aliases: getFlagStr(flags, "aliases") ?? (bodyObj.aliases as string[] | string | undefined),
+					expiresAt: getFlagStr(flags, "expires-at") ?? (typeof bodyObj.expires_at === "string" ? bodyObj.expires_at : typeof bodyObj.expiresAt === "string" ? bodyObj.expiresAt : undefined),
 					pinned: hasFlag(flags, "pinned") ? getFlagBool(flags, "pinned") : bodyObj.pinned === true,
 					source: getFlagStr(flags, "source") ?? (typeof bodyObj.source === "string" ? bodyObj.source : undefined),
 				},
@@ -557,6 +613,8 @@ async function main(): Promise<void> {
 					kind: kindRaw && isMemoryKind(kindRaw) ? kindRaw : undefined,
 					scope: getFlagStr(flags, "scope") ?? (typeof bodyObj.scope === "string" ? bodyObj.scope : undefined),
 					tags: getFlagStr(flags, "tags") ?? (bodyObj.tags as string[] | string | undefined),
+					aliases: getFlagStr(flags, "aliases") ?? (bodyObj.aliases as string[] | string | undefined),
+					expiresAt: getFlagStr(flags, "expires-at") ?? (typeof bodyObj.expires_at === "string" ? bodyObj.expires_at : typeof bodyObj.expiresAt === "string" ? bodyObj.expiresAt : undefined),
 					pinned: hasFlag(flags, "pinned")
 						? getFlagBool(flags, "pinned")
 						: typeof bodyObj.pinned === "boolean"
@@ -734,8 +792,10 @@ async function main(): Promise<void> {
 				allProjects,
 				role: roleFlag === "user" || roleFlag === "assistant" ? roleFlag : undefined,
 				since: getFlagStr(flags, "since"),
+				until: getFlagStr(flags, "until"),
 				limit: Math.max(1, Math.min(30, Number.isFinite(limRaw) ? limRaw : 8)),
 				includeNoise: getFlagBool(flags, "all"),
+				synonyms: config.synonyms,
 			});
 			if (json) {
 				console.log(JSON.stringify({ query, count: hits.length, hits }, null, 2));
@@ -812,7 +872,7 @@ async function main(): Promise<void> {
 				return;
 			}
 			if (json) {
-				const plan = buildDreamPlan(config, paths);
+				const plan = buildDreamPlan(config, paths, { cwd, projectKey });
 				console.log(
 					JSON.stringify(
 						{
@@ -827,7 +887,7 @@ async function main(): Promise<void> {
 				);
 				return;
 			}
-			console.log(buildDreamPacket(config, paths, { full: getFlagBool(flags, "full") }));
+			console.log(buildDreamPacket(config, paths, { full: getFlagBool(flags, "full"), cwd, projectKey }));
 			return;
 		}
 

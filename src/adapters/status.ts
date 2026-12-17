@@ -134,7 +134,7 @@ export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatu
 			existsSync(join(homeDir, ".codex", "skills", "clue", "SKILL.md")),
 			fileContains(codexToml, "[mcp_servers.clue]"),
 			null,
-			fileHasClueGuardHook(codexToml),
+			fileHasClueGuardHook(codexHooks),
 		),
 		status(
 			"hermes",

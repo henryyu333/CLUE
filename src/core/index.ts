@@ -1,4 +1,6 @@
 export * from "./config.ts";
+export * from "./text.ts";
+export * from "./storage.ts";
 export * from "./security.ts";
 export * from "./lock.ts";
 export * from "./git.ts";

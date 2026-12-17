@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { inspectHarnessAdapters, type InstallTarget } from "../adapters/status.ts";
 import { installHarnessAdapter } from "../adapters/install.ts";
 import { indexRecallSessions, type IndexSummary } from "../recall/store.ts";
-import { ensureClueStorage, getCluePaths, loadClueConfig, type ClueConfig, type CluePaths } from "./config.ts";
+import { getCluePaths, loadClueConfig, type ClueConfig, type CluePaths } from "./config.ts";
+import { ensureClueStorage } from "./storage.ts";
 import { detectUnauthorizedChanges, getHeadSha } from "./git.ts";
 import { inspectMemoriesFile } from "./memory.ts";
 

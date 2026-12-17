@@ -1,14 +1,43 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	closeSync,
+	existsSync,
+	fsyncSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeSync,
+} from "node:fs";
+import { hostname, uptime } from "node:os";
 import { dirname, join } from "node:path";
 
+const LOCK_OWNER_GRACE_MS = 2_500;
 const LOCK_FALLBACK_STALE_MS = 5 * 60 * 1000;
 const LOCK_TIMEOUT_MS = 5_000;
-const SLEEP_STEP_MS = 25;
+
+interface LockOwnerMeta {
+	pid: number;
+	hostname?: string;
+	bootTimeSec?: number;
+	startedAt: number;
+	nonce?: string;
+}
+
+function currentHostBootTimeSec(): number {
+	return Math.round((Date.now() - uptime() * 1000) / 1000);
+}
+
+function makeNonce(): string {
+	return `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function sleepSync(ms: number): void {
 	const buf = new SharedArrayBuffer(4);
 	const view = new Int32Array(buf);
-	Atomics.wait(view, 0, 0, ms);
+	Atomics.wait(view, 0, 0, Math.max(1, Math.floor(ms)));
 }
 
 function isPidAlive(pid: number): boolean {
@@ -23,19 +52,69 @@ function isPidAlive(pid: number): boolean {
 	}
 }
 
+function readOwnerMeta(lockDir: string): LockOwnerMeta | null {
+	const ownerFile = join(lockDir, "owner");
+	if (!existsSync(ownerFile)) return null;
+	try {
+		const raw = readFileSync(ownerFile, "utf8").trim();
+		if (!raw) return null;
+		if (raw.startsWith("{")) {
+			const parsed = JSON.parse(raw) as Partial<LockOwnerMeta>;
+			if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+				return {
+					pid: parsed.pid,
+					hostname: typeof parsed.hostname === "string" ? parsed.hostname : undefined,
+					bootTimeSec: typeof parsed.bootTimeSec === "number" ? parsed.bootTimeSec : undefined,
+					startedAt: typeof parsed.startedAt === "number" ? parsed.startedAt : 0,
+					nonce: typeof parsed.nonce === "string" ? parsed.nonce : undefined,
+				};
+			}
+			return null;
+		}
+		// Backward compatibility with legacy plain-text `pid\nstartedAt` owner files.
+		const lines = raw.split(/\r?\n/);
+		const pid = Number.parseInt(lines[0] ?? "", 10);
+		const startedAt = Number.parseInt(lines[1] ?? "0", 10);
+		if (Number.isInteger(pid) && pid > 0) {
+			return { pid, startedAt: Number.isFinite(startedAt) ? startedAt : 0 };
+		}
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+function writeOwnerMetaAtomic(lockDir: string, meta: LockOwnerMeta): void {
+	const ownerFile = join(lockDir, "owner");
+	const tmpOwner = join(lockDir, `owner.tmp.${process.pid}.${meta.nonce ?? "0"}`);
+	const payload = `${JSON.stringify(meta)}\n`;
+	const fd = openSync(tmpOwner, "w");
+	try {
+		writeSync(fd, payload, 0, "utf8");
+	} finally {
+		closeSync(fd);
+	}
+	renameWithRetry(tmpOwner, ownerFile);
+}
+
 function canReclaimStaleLock(lockDir: string): boolean {
 	try {
-		const ownerFile = join(lockDir, "owner");
-		if (existsSync(ownerFile)) {
-			const raw = readFileSync(ownerFile, "utf8").trim().split(/\r?\n/);
-			const pid = Number.parseInt(raw[0] ?? "", 10);
-			if (Number.isInteger(pid) && pid > 0) {
-				// Never steal a lock held by a live process, even during a long recall index run.
-				return !isPidAlive(pid);
+		const meta = readOwnerMeta(lockDir);
+		if (meta) {
+			const curHost = hostname();
+			if (meta.hostname && meta.hostname === curHost && typeof meta.bootTimeSec === "number") {
+				if (Math.abs(currentHostBootTimeSec() - meta.bootTimeSec) > 5) {
+					// Host rebooted since lock was acquired; PID may have been recycled.
+					return true;
+				}
 			}
+			// Never steal a lock held by a provably live process on this boot.
+			return !isPidAlive(meta.pid);
 		}
+		// Owner file missing: allow a short grace window for atomic owner rename, then reclaim crash leftovers.
 		const st = statSync(lockDir);
-		return Date.now() - st.mtimeMs > LOCK_FALLBACK_STALE_MS;
+		const age = Date.now() - st.mtimeMs;
+		return age > LOCK_OWNER_GRACE_MS || age > LOCK_FALLBACK_STALE_MS;
 	} catch {
 		// Lock disappeared between EEXIST and inspection; caller can retry immediately.
 		return false;
@@ -43,45 +122,100 @@ function canReclaimStaleLock(lockDir: string): boolean {
 }
 
 /**
- * Lightweight cross-process exclusive lock using atomic mkdir.
- * Reclaims locks only when the recorded owner PID is provably dead (or owner metadata
- * is missing past the fallback staleness window), preventing live-process lock theft.
+ * Atomically quarantine a stale lock directory via rename before deleting it.
+ * Prevents the TOCTOU double-waiter race where Waiter B deletes Waiter A's newly acquired lock.
+ */
+function quarantineAndRemoveLock(lockDir: string): void {
+	const quarantined = `${lockDir}.stale.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+	try {
+		renameSync(lockDir, quarantined);
+	} catch {
+		// Another waiter already reclaimed or released the lock.
+		return;
+	}
+	try {
+		rmSync(quarantined, { recursive: true, force: true });
+	} catch {
+		// Best-effort cleanup of quarantined dir.
+	}
+}
+
+function renameWithRetry(tmpPath: string, targetPath: string): void {
+	const maxAttempts = 5;
+	for (let attempt = 0; attempt < maxAttempts; attempt++) {
+		try {
+			renameSync(tmpPath, targetPath);
+			return;
+		} catch (err: unknown) {
+			const code = (err as NodeJS.ErrnoException)?.code;
+			const retryable = code === "EPERM" || code === "EBUSY" || code === "EACCES";
+			if (!retryable || attempt === maxAttempts - 1) throw err;
+			// Windows Defender / indexers can briefly hold handles on temp/target files.
+			sleepSync(15 * (attempt + 1) + Math.floor(Math.random() * 15));
+		}
+	}
+}
+
+/**
+ * Hardened cross-process exclusive lock using atomic `mkdir` + atomic owner metadata +
+ * quarantine-rename stale reclamation + nonce-checked unlock.
  */
 export function withMemoryLock<T>(lockDir: string, fn: () => T, timeoutMs = LOCK_TIMEOUT_MS): T {
 	mkdirSync(dirname(lockDir), { recursive: true });
 	const deadline = Date.now() + Math.max(50, timeoutMs);
+	const nonce = makeNonce();
 	let acquired = false;
+	let backoffMs = 10;
 
 	while (!acquired) {
 		try {
 			mkdirSync(lockDir);
-			writeFileSync(join(lockDir, "owner"), `${process.pid}\n${Date.now()}\n`, "utf8");
+			try {
+				writeOwnerMetaAtomic(lockDir, {
+					pid: process.pid,
+					hostname: hostname(),
+					bootTimeSec: currentHostBootTimeSec(),
+					startedAt: Date.now(),
+					nonce,
+				});
+			} catch (err) {
+				try {
+					rmSync(lockDir, { recursive: true, force: true });
+				} catch {
+					// ignore
+				}
+				throw err;
+			}
 			acquired = true;
 		} catch (err: unknown) {
 			const code = (err as NodeJS.ErrnoException)?.code;
 			if (code !== "EEXIST") throw err;
 			if (canReclaimStaleLock(lockDir)) {
-				try {
-					rmSync(lockDir, { recursive: true, force: true });
-				} catch {
-					// Another waiter may have already reclaimed it.
-				}
+				quarantineAndRemoveLock(lockDir);
+				backoffMs = 10;
 				continue;
 			}
 			if (Date.now() >= deadline) {
 				throw new Error(`无法获取记忆目录写入锁（${lockDir}），可能有另一个进程正在写入，请稍后重试。`);
 			}
-			sleepSync(SLEEP_STEP_MS);
+			const jitter = Math.floor(Math.random() * 15);
+			const remaining = Math.max(1, deadline - Date.now());
+			sleepSync(Math.min(remaining, backoffMs + jitter));
+			backoffMs = Math.min(50, backoffMs * 2);
 		}
 	}
 
 	try {
 		return fn();
 	} finally {
+		// Verify we still own the lock (matching nonce) before releasing.
 		try {
-			rmSync(lockDir, { recursive: true, force: true });
+			const meta = readOwnerMeta(lockDir);
+			if (!meta || !meta.nonce || meta.nonce === nonce) {
+				quarantineAndRemoveLock(lockDir);
+			}
 		} catch {
-			// Best effort cleanup
+			// Best-effort cleanup
 		}
 	}
 }
@@ -125,19 +259,45 @@ export function unlockFilesWritable(files: readonly string[]): string[] {
 }
 
 /**
- * Atomic file write via temp file + rename in the same directory.
- * Optionally marks the destination file read-only (0444) to deter direct edits bypassing clue.
+ * Crash-durable atomic file write via temp file + fsync + retryable rename in the same directory.
+ * Cleans up temp files on failure and optionally marks the destination read-only (0444).
  */
 export function atomicWriteFileSync(targetPath: string, content: string, opts?: { readOnly?: boolean }): void {
 	mkdirSync(dirname(targetPath), { recursive: true });
 	const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-	writeFileSync(tmpPath, content, "utf8");
-	if (existsSync(targetPath)) {
-		// Ensure replacement works cleanly on platforms where overwriting a read-only target fails
-		setFileWritable(targetPath);
-	}
-	renameSync(tmpPath, targetPath);
-	if (opts?.readOnly) {
-		setFileReadOnly(targetPath);
+	const existed = existsSync(targetPath);
+	let unlockedTarget = false;
+
+	try {
+		const fd = openSync(tmpPath, "w");
+		try {
+			writeSync(fd, content, 0, "utf8");
+			try {
+				fsyncSync(fd);
+			} catch {
+				// Some virtual/network filesystems do not support fsync on regular files
+			}
+		} finally {
+			closeSync(fd);
+		}
+		if (existed) {
+			// Ensure replacement works cleanly on platforms where overwriting a read-only target fails
+			setFileWritable(targetPath);
+			unlockedTarget = true;
+		}
+		renameWithRetry(tmpPath, targetPath);
+		if (opts?.readOnly) {
+			setFileReadOnly(targetPath);
+		}
+	} catch (err) {
+		try {
+			if (existsSync(tmpPath)) rmSync(tmpPath, { force: true });
+		} catch {
+			// best effort
+		}
+		if (unlockedTarget && opts?.readOnly && existsSync(targetPath)) {
+			setFileReadOnly(targetPath);
+		}
+		throw err;
 	}
 }

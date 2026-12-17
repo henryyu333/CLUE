@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveClueHome } from "../core/config.ts";
+import { normalizePathForCompare } from "../core/project.ts";
 import { ADAPTER_TARGETS, isClueGuardHook, isClueHook, type InstallTarget } from "./status.ts";
 export { ADAPTER_TARGETS, inspectHarnessAdapters, isClueGuardHook, isClueHook, type HarnessAdapterStatus, type InstallTarget } from "./status.ts";
 import SKILL_MD from "./SKILL.md" with { type: "text" };
@@ -151,7 +152,10 @@ function buildHookCommandPrefix(
 
 function withClueHome(command: string, clueHome: string, target: InstallTarget, platform: string): string {
 	const defaultHome = join(homedir(), ".clue");
-	if (resolve(clueHome) === resolve(defaultHome)) return command;
+	const caseInsensitive = platform === "win32" || process.platform === "win32";
+	if (normalizePathForCompare(resolve(clueHome), caseInsensitive) === normalizePathForCompare(resolve(defaultHome), caseInsensitive)) {
+		return command;
+	}
 	const style: HookShellStyle = platform === "win32" ? (target === "claude" ? "win-bash" : "win-cmd") : "posix";
 	return `${command} --home ${formatShellArg(clueHome, style)}`;
 }

@@ -377,11 +377,15 @@ describe("cross-harness recall & redaction", () => {
 
 		indexRecallSessions(recallDb, { homeDir: fakeHome, harness: "claude", rebuild: true });
 
-		// Verify bigram FTS5 table is populated
+		// Verify unified chunked FTS5 table and schema version v3 are populated
 		const db = new Database(recallDb, { readonly: true });
-		const biCount = (db.query("SELECT COUNT(*) AS n FROM messages_fts_bi").get() as { n: number }).n;
+		const chunkCount = (db.query("SELECT COUNT(*) AS n FROM message_chunks").get() as { n: number }).n;
+		const ftsCount = (db.query("SELECT COUNT(*) AS n FROM chunks_fts").get() as { n: number }).n;
+		const schemaVer = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
 		db.close();
-		expect(biCount).toBeGreaterThanOrEqual(2);
+		expect(schemaVer).toBe(3);
+		expect(chunkCount).toBeGreaterThanOrEqual(2);
+		expect(ftsCount).toBe(chunkCount);
 
 		// 2-char CJK query scoped to project alpha must NOT leak beta's private conversation
 		const scoped = recallSessions(recallDb, { query: "回滚", project: "alpha" });

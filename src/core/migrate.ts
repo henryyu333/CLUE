@@ -3,8 +3,9 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import type { CluePaths } from "./config.ts";
 import { commitMemoryGit } from "./git.ts";
-import { withMemoryLock } from "./lock.ts";
-import { cleanLine, normalizeScope, normalizeTags, writeMemories, type Memory, type MemoryKind } from "./memory.ts";
+import { setFileWritable, withMemoryLock } from "./lock.ts";
+import { writeMemories, type Memory, type MemoryKind } from "./memory.ts";
+import { cleanLine, normalizeScope, normalizeTags } from "./text.ts";
 import { writeBriefStore, type BriefStore } from "./brief.ts";
 import { mergeLegacyHits, readHitStats, type HitStat } from "./stats.ts";
 
@@ -332,7 +333,10 @@ export function migrateToUnifiedStore(paths: CluePaths, readOnly: boolean): Migr
 			`${l.dbPath}-shm`,
 		];
 		for (const f of legacyFilesToRemove) {
-			if (existsSync(f)) rmSync(f, { force: true });
+			if (existsSync(f)) {
+				setFileWritable(f);
+				rmSync(f, { force: true });
+			}
 		}
 		try {
 			execFileSync("git", ["-C", paths.home, "rm", "--cached", "--quiet", "--ignore-unmatch", "pitfalls.db"], {

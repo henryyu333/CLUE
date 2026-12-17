@@ -403,11 +403,13 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				query,
 				kind,
 				scope,
+				strictScope: asBool(args.strictScope),
 				pathHint: asStr(args.pathHint),
 				limit,
 				includeArchived: asBool(args.includeArchived),
 				recordUsage: Boolean(query),
 				session: session || undefined,
+				synonyms: config.synonyms,
 			});
 			return toolText(hits.length > 0 ? formatMemoryList(hits) : "未检索到匹配的记忆（可换近义词用 | 分隔重试）。");
 		}
@@ -463,8 +465,10 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				project: projectKey,
 				allProjects,
 				since: asStr(args.since),
+				until: asStr(args.until),
 				limit,
 				includeNoise: asBool(args.includeNoise),
+				synonyms: config.synonyms,
 			});
 			if (hits.length === 0) {
 				const hint = projectKey && !allProjects ? "（当前默认仅检索本项目与全局对话；如需跨项目请传 allProjects: true）" : "";
@@ -524,6 +528,8 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					evidence: asStr(args.evidence),
 					scope: explicitScope,
 					tags: asStrArray(args.tags) ?? asStr(args.tags),
+					aliases: asStrArray(args.aliases) ?? asStr(args.aliases),
+					expiresAt: asStr(args.expiresAt),
 					pinned: false,
 					source: asStr(args.source),
 				},
@@ -551,6 +557,8 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					kind: kindRaw && isMemoryKind(kindRaw) ? kindRaw : undefined,
 					scope: asStr(args.scope),
 					tags: asStrArray(args.tags) ?? (typeof args.tags === "string" ? args.tags : undefined),
+					aliases: asStrArray(args.aliases) ?? (typeof args.aliases === "string" ? args.aliases : undefined),
+					expiresAt: args.expiresAt !== undefined ? String(args.expiresAt) : undefined,
 					source: args.source !== undefined ? String(args.source) : undefined,
 					forcePin: false,
 				},
@@ -617,7 +625,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const action = asStr(args.action)?.toLowerCase() ?? "plan";
 			if (action === "plan") {
 				if (asBool(args.json)) {
-					const plan = buildDreamPlan(config, paths);
+					const plan = buildDreamPlan(config, paths, { cwd, projectKey });
 					return toolText(
 						JSON.stringify(
 							{
@@ -631,7 +639,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 						),
 					);
 				}
-				return toolText(buildDreamPacket(config, paths, { full: asBool(args.full) }));
+				return toolText(buildDreamPacket(config, paths, { full: asBool(args.full), cwd, projectKey }));
 			}
 			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能执行记忆整理。", true);
 			if (action === "mark_done") {
