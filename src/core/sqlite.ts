@@ -181,3 +181,8 @@ function loadSqlite(): SqliteConstructor {
 
 /** Load SQLite only after runtime detection so Node never resolves Bun-only modules. */
 export const Database: SqliteConstructor = loadSqlite();
+
+/** Single Node+Bun-safe SQLite opener used by recall/log parsers. */
+export function openSqlite(path: string, options?: SqliteOpenOptions): SqlDatabase {
+	return new Database(path, options);
+}

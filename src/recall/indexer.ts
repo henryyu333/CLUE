@@ -1,15 +1,10 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
+import type { CustomRecallSource } from "../core/config.ts";
 import { withMemoryLock } from "../core/lock.ts";
 import { insertMessageWithChunks, openRecallDb, openRecallDbForRead } from "./db.ts";
-import {
-	discoverFileSources,
-	loadHermesSessions,
-	loadOpenCodeSessions,
-	parseFileSession,
-	type ParsedSession,
-	type RecallHarness,
-} from "./parsers.ts";
+import { getRecallParsers } from "./parsers.ts";
+import type { ParsedSession, ProjectDerivationOptions, RecallHarness, SourceUnit } from "./parsers.ts";
 
 export interface IndexSummary {
 	scannedFiles: number;
@@ -31,6 +26,7 @@ export function indexRecallSessions(
 		worktreeSuffixes?: readonly string[];
 		workspaceRoots?: readonly string[];
 		projectAliases?: Readonly<Record<string, string>>;
+		customSources?: readonly CustomRecallSource[];
 	} = {},
 ): IndexSummary {
 	const lockPath = options.lockPath ?? `${dbPath}.lock`;
@@ -98,7 +94,7 @@ export function indexRecallSessions(
 				}
 			});
 
-			const parseOpts = {
+			const parseOpts: ProjectDerivationOptions = {
 				worktreeSuffixes: options.worktreeSuffixes,
 				workspaceRoots: options.workspaceRoots,
 				projectAliases: options.projectAliases,
@@ -106,82 +102,52 @@ export function indexRecallSessions(
 				homeDir,
 			};
 
-			// 1) File-based harnesses: AGY, Claude Code, Codex, OMP, pi
-			const discovered = discoverFileSources(homeDir, options.harness);
-			const pendingBatch: ParsedSession[] = [];
-			const now = new Date().toISOString();
-
-			for (const f of discovered) {
-				scannedFiles++;
-				const existing = getSource.get(f.sourceKey) as { mtime_ms: number; size_bytes: number } | null;
-				if (existing && existing.mtime_ms === f.mtimeMs && existing.size_bytes === f.sizeBytes) {
-					skippedUnchanged++;
-					continue;
-				}
-				const parsed = parseFileSession(f, parseOpts);
-				if (!parsed) {
-					if (f.sizeBytes > 0) {
-						upsertSource.run(f.sourceKey, f.harness, f.path, f.mtimeMs, f.sizeBytes, now);
-					}
-					continue;
-				}
-				pendingBatch.push(parsed);
-				if (pendingBatch.length >= 25) {
-					writeSessionBatch(pendingBatch);
-					pendingBatch.length = 0;
-				}
-			}
-			if (pendingBatch.length > 0) {
-				writeSessionBatch(pendingBatch);
-				pendingBatch.length = 0;
-			}
-
-			// 2) SQLite-backed harnesses: true per-session incremental sync for OpenCode & Hermes (WAL-aware)
+			const existingUpdatedCache = new Map<string, Map<string, string>>();
 			const getExistingUpdatedMap = (harness: RecallHarness): Map<string, string> => {
-				const rows = db
-					.query("SELECT id, updated_at FROM sessions WHERE harness = ?")
-					.all(harness) as Array<{ id: string; updated_at: string }>;
+				const cached = existingUpdatedCache.get(harness);
+				if (cached) return cached;
 				const map = new Map<string, string>();
-				for (const r of rows) map.set(r.id, r.updated_at);
+				if (!options.rebuild) {
+					const rows = db
+						.query("SELECT id, updated_at FROM sessions WHERE harness = ?")
+						.all(harness) as Array<{ id: string; updated_at: string }>;
+					for (const row of rows) map.set(row.id, row.updated_at);
+				}
+				existingUpdatedCache.set(harness, map);
 				return map;
 			};
 
-			const syncDbSource = (
-				dbKey: string,
-				harness: RecallHarness,
-				loader: (existing: Map<string, string>) => {
-					dbPath: string;
-					mtimeMs: number;
-					sizeBytes: number;
-					sessions: ParsedSession[];
-					skippedSessions: number;
-				} | null,
-			) => {
-				if (options.harness && options.harness !== harness) return;
-				const existing = getSource.get(dbKey) as { mtime_ms: number; size_bytes: number } | null;
-				const existingMap = options.rebuild ? new Map<string, string>() : getExistingUpdatedMap(harness);
-				let loaded: ReturnType<typeof loader>;
+			const parsers = getRecallParsers(options.customSources).filter(
+				parser => !options.harness || parser.name === options.harness,
+			);
+			for (const parser of parsers) {
+				let units: SourceUnit[] = [];
 				try {
-					loaded = loader(existingMap);
+					units = parser.discover(homeDir, parseOpts);
 				} catch (err: unknown) {
-					warnings.push(`${harness}: ${err instanceof Error ? err.message : String(err)}`);
-					return;
+					warnings.push(`${parser.name}: ${err instanceof Error ? err.message : String(err)}`);
+					continue;
 				}
-				if (!loaded) return;
-				scannedFiles++;
-				if (existing && existing.mtime_ms === loaded.mtimeMs && existing.size_bytes === loaded.sizeBytes) {
-					skippedUnchanged++;
-					return;
+				for (const unit of units) {
+					if (options.harness && unit.harness !== options.harness) continue;
+					scannedFiles++;
+					const existing = getSource.get(unit.sourceKey) as { mtime_ms: number; size_bytes: number } | null;
+					if (existing && existing.mtime_ms === unit.mtimeMs && existing.size_bytes === unit.sizeBytes) {
+						skippedUnchanged++;
+						continue;
+					}
+					let parsed: { sessions: ParsedSession[]; skippedSessions: number };
+					try {
+						parsed = parser.parseUnit(unit, getExistingUpdatedMap(unit.harness), parseOpts);
+					} catch (err: unknown) {
+						warnings.push(`${unit.harness}: ${err instanceof Error ? err.message : String(err)}`);
+						continue;
+					}
+					if (parsed.sessions.length > 0) writeSessionBatch(parsed.sessions);
+					skippedUnchanged += parsed.skippedSessions;
+					upsertSource.run(unit.sourceKey, unit.harness, unit.path, unit.mtimeMs, unit.sizeBytes, new Date().toISOString());
 				}
-				if (loaded.sessions.length > 0) {
-					writeSessionBatch(loaded.sessions);
-				}
-				skippedUnchanged += loaded.skippedSessions;
-				upsertSource.run(dbKey, harness, loaded.dbPath, loaded.mtimeMs, loaded.sizeBytes, new Date().toISOString());
-			};
-
-			syncDbSource("db:opencode", "opencode", map => loadOpenCodeSessions(homeDir, map, parseOpts));
-			syncDbSource("db:hermes", "hermes", map => loadHermesSessions(homeDir, map, parseOpts));
+			}
 
 			const statsRows = db
 				.query("SELECT harness, COUNT(*) as sessions, COALESCE(SUM(msg_count), 0) as messages FROM sessions GROUP BY harness")
@@ -216,6 +182,7 @@ export function refreshRecallIfStale(
 		worktreeSuffixes?: readonly string[];
 		workspaceRoots?: readonly string[];
 		projectAliases?: Readonly<Record<string, string>>;
+		customSources?: readonly CustomRecallSource[];
 		maxAgeMs?: number;
 	},
 ): void {
@@ -235,6 +202,7 @@ export function refreshRecallIfStale(
 			worktreeSuffixes: options.worktreeSuffixes,
 			workspaceRoots: options.workspaceRoots,
 			projectAliases: options.projectAliases,
+			customSources: options.customSources,
 		});
 	} catch {
 		// A busy or locked index just means stale anchors this time.

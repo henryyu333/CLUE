@@ -292,6 +292,7 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 			worktreeSuffixes: config.worktreeSuffixes,
 			workspaceRoots: config.workspaceRoots,
 			projectAliases: config.projectAliases,
+			customSources: config.recall.customSources,
 		});
 		report.index = {
 			status: summary.warnings.length > 0 ? "warning" : "applied",

@@ -85,6 +85,7 @@ export function buildBootSnapshot(
 			worktreeSuffixes: config.worktreeSuffixes,
 			workspaceRoots: config.workspaceRoots,
 			projectAliases: config.projectAliases,
+			customSources: config.recall.customSources,
 		});
 	}
 

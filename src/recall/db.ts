@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { Database, type SqlDatabase } from "../core/sqlite.ts";
+import { openSqlite, type Database, type SqlDatabase } from "../core/sqlite.ts";
 import { chunkMessageContent } from "./chunker.ts";
 
 /**
@@ -168,7 +168,7 @@ function runSchemaMigrationV3(db: SqlDatabase): void {
  * Fast-paths when `PRAGMA user_version` is already current (0 DDL statements executed).
  */
 export function openRecallDb(dbPath: string): Database {
-	const db = new Database(dbPath);
+	const db = openSqlite(dbPath);
 	try {
 		configureWritePragmas(db);
 		if (getUserVersion(db) < RECALL_SCHEMA_VERSION) {
@@ -187,7 +187,7 @@ export function openRecallDb(dbPath: string): Database {
  */
 export function openRecallDbForRead(dbPath: string): Database | null {
 	if (!existsSync(dbPath)) return null;
-	const ro = new Database(dbPath, { readonly: true });
+	const ro = openSqlite(dbPath, { readonly: true });
 	try {
 		ro.exec("PRAGMA busy_timeout = 5000;");
 		if (getUserVersion(ro) >= RECALL_SCHEMA_VERSION) {
@@ -201,7 +201,7 @@ export function openRecallDbForRead(dbPath: string): Database | null {
 	// One-time schema upgrade from legacy DB, then reopen read-only.
 	const rw = openRecallDb(dbPath);
 	rw.close();
-	const ro2 = new Database(dbPath, { readonly: true });
+	const ro2 = openSqlite(dbPath, { readonly: true });
 	ro2.exec("PRAGMA busy_timeout = 5000;");
 	return ro2;
 }

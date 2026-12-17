@@ -397,6 +397,7 @@ export default function clueMemory(pi: HostApi) {
 				worktreeSuffixes: config.worktreeSuffixes,
 				workspaceRoots: config.workspaceRoots,
 				projectAliases: config.projectAliases,
+				customSources: config.recall.customSources,
 			});
 			const hits = recallSessions(paths.recallDbPath, {
 				query: params.query,
@@ -455,6 +456,7 @@ export default function clueMemory(pi: HostApi) {
 				worktreeSuffixes: config.worktreeSuffixes,
 				workspaceRoots: config.workspaceRoots,
 				projectAliases: config.projectAliases,
+				customSources: config.recall.customSources,
 			});
 			const projectKey = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const res = showSessionWindow(paths.recallDbPath, {

@@ -1,4 +1,4 @@
-import { Database } from "./sqlite.ts";
+import { openSqlite } from "./sqlite.ts";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import type { CluePaths } from "./config.ts";
@@ -71,7 +71,7 @@ function readLegacySqliteRows(dbPath: string): {
 	const decisions: Record<string, unknown>[] = [];
 	const hits: Record<string, HitStat> = {};
 	if (!existsSync(dbPath)) return { pitfalls, decisions, hits };
-	const db = new Database(dbPath, { readonly: true });
+	const db = openSqlite(dbPath, { readonly: true });
 	try {
 		for (const [kind, table, bucket] of [
 			["pitfall", "pitfalls", pitfalls],

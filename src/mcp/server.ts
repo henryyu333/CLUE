@@ -564,6 +564,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				worktreeSuffixes: config.worktreeSuffixes,
 				workspaceRoots: config.workspaceRoots,
 				projectAliases: config.projectAliases,
+				customSources: config.recall.customSources,
 			});
 			const limit = Math.max(1, Math.min(30, Math.floor(asNum(args.limit) ?? 8)));
 			const hits = recallSessions(paths.recallDbPath, {
@@ -610,6 +611,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					worktreeSuffixes: config.worktreeSuffixes,
 					workspaceRoots: config.workspaceRoots,
 					projectAliases: config.projectAliases,
+					customSources: config.recall.customSources,
 				});
 				res = showSessionWindow(paths.recallDbPath, showOpts);
 			}

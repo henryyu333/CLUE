@@ -60,7 +60,7 @@ export interface UnpackBundleResult {
 	commit?: string | null;
 }
 
-const KNOWN_HARNESS_PREFIX_RE = /^(?:agy|claude|codex|omp|pi|opencode|hermes):[^\s#]+/i;
+const KNOWN_HARNESS_PREFIX_RE = /^(?:agy|claude|codex|omp|pi|opencode|hermes|zed|goose|gemini|cline|roo|cursor|windsurf|qwen|vscode|claude-desktop|custom):[^\s#]+/i;
 
 /**
  * Extract session ID prefixes referenced by memory `evidence` or `source` fields

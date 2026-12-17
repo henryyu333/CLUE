@@ -831,6 +831,7 @@ async function main(): Promise<void> {
 				worktreeSuffixes: config.worktreeSuffixes,
 				workspaceRoots: config.workspaceRoots,
 				projectAliases: config.projectAliases,
+				customSources: config.recall.customSources,
 			});
 			if (json) {
 				console.log(JSON.stringify(summary, null, 2));
@@ -874,6 +875,7 @@ async function main(): Promise<void> {
 					worktreeSuffixes: config.worktreeSuffixes,
 					workspaceRoots: config.workspaceRoots,
 					projectAliases: config.projectAliases,
+					customSources: config.recall.customSources,
 				});
 			}
 			const query = positionals.slice(1).join(" ").trim();
@@ -921,6 +923,7 @@ async function main(): Promise<void> {
 					worktreeSuffixes: config.worktreeSuffixes,
 					workspaceRoots: config.workspaceRoots,
 					projectAliases: config.projectAliases,
+					customSources: config.recall.customSources,
 				});
 			}
 			const num = (k: string) => (getFlagStr(flags, k) ? Number.parseInt(getFlagStr(flags, k)!, 10) : undefined);
