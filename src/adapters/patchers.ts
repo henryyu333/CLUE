@@ -742,6 +742,13 @@ function yamlScalar(v: string): string {
 }
 
 const GOOSE_EXT_HEADER_RE = /^extensions:\s*(?:\{\s*\})?\s*(?:#.*)?$/;
+const GOOSE_EXT_FLOW_RE = /^extensions:\s*\{(?!\s*\})/;
+
+function gooseHasFlowStyleExtensions(raw: string): boolean {
+	return stripYamlComments(raw)
+		.split(/\r?\n/)
+		.some(line => GOOSE_EXT_FLOW_RE.test(line.trimEnd()));
+}
 
 /**
  * Surgically upsert a `clue:` stdio extension block under `extensions:` in Goose's `config.yaml`,
@@ -751,6 +758,13 @@ export function patchGooseYamlMcp(
 	raw: string,
 	desired: { command: string; args: readonly string[]; env: Record<string, string> },
 ): { changed: boolean; content: string } {
+	if (gooseHasFlowStyleExtensions(raw)) {
+		throw new Error("Unsupported flow-style extensions map in Goose config.yaml");
+	}
+	const envEntries = Object.entries(desired.env);
+	const envLines = envEntries.length > 0
+		? ["    envs:", ...envEntries.map(([k, v]) => `      ${k}: ${yamlScalar(v)}`)]
+		: ["    envs: {}"];
 	const entryLines = [
 		"  clue:",
 		"    enabled: true",
@@ -758,8 +772,7 @@ export function patchGooseYamlMcp(
 		"    type: stdio",
 		`    cmd: ${yamlScalar(desired.command)}`,
 		`    args: [${desired.args.map(yamlScalar).join(", ")}]`,
-		"    envs:",
-		...Object.entries(desired.env).map(([k, v]) => `      ${k}: ${yamlScalar(v)}`),
+		...envLines,
 		"    timeout: 300",
 	];
 	const entryBlock = entryLines.join("\n");
@@ -798,18 +811,28 @@ export function deleteGooseYamlMcp(raw: string): { changed: boolean; content: st
 		}
 	}
 
-	// Find `clue:` inside `extensions:`
+	// First non-empty, non-comment child line fixes the first-level child indentation.
+	let childIndent = -1;
+	for (let i = extIdx + 1; i < extEnd; i++) {
+		const l = lines[i]!;
+		const trimmed = l.trim();
+		if (!trimmed || trimmed.startsWith("#")) continue;
+		childIndent = l.match(/^(\s*)/)?.[1]?.length ?? 0;
+		break;
+	}
+	if (childIndent < 0) return { changed: false, content: raw };
+
+	// Match only `clue:` at the exact first-level indent; never nested same-name keys (e.g. other.envs.clue).
 	let clueStart = -1;
-	let clueIndent = 2;
 	for (let i = extIdx + 1; i < extEnd; i++) {
 		const m = lines[i]!.match(/^(\s+)clue:\s*(?:#.*)?$/);
-		if (m) {
+		if (m && m[1]!.length === childIndent) {
 			clueStart = i;
-			clueIndent = m[1]!.length;
 			break;
 		}
 	}
 	if (clueStart < 0) return { changed: false, content: raw };
+	const clueIndent = childIndent;
 
 	const remove = new Set<number>([clueStart]);
 	for (let i = clueStart + 1; i < extEnd; i++) {

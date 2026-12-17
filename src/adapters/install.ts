@@ -109,9 +109,21 @@ function backupPath(targetPath: string, dryRun: boolean): string | null {
 	return bak;
 }
 
-function installSkillFile(destPath: string, dryRun: boolean): string {
-	// A skill dir or file the user links to a shared location (or back to this repo) is user-managed: never write through it.
-	const linked = [dirname(destPath), destPath].find(p => existsSync(p) && lstatSync(p).isSymbolicLink());
+function findSymlinkAncestor(targetPath: string, stopAt: string): string | null {
+	const stop = resolve(stopAt);
+	let current = resolve(targetPath);
+	while (current !== stop) {
+		if (existsSync(current) && lstatSync(current).isSymbolicLink()) return current;
+		const parent = dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return null;
+}
+
+function installSkillFile(destPath: string, homeDir: string, dryRun: boolean): string {
+	// A skill file or any ancestor directory the user links elsewhere is user-managed: never write through it.
+	const linked = findSymlinkAncestor(destPath, homeDir);
 	if (linked) return `skip skill (symlinked, managed by you): ${linked}`;
 	if (!dryRun) {
 		mkdirSync(dirname(destPath), { recursive: true });
@@ -395,7 +407,7 @@ function installSkillFiles(target: InstallTarget, homeDir: string, platform: str
 	if (!usesGenericSkill(target)) return;
 	const spec = getAdapterSpec(target);
 	const dests = [...spec.hostSkillPaths(homeDir, platform), genericSkillPath(homeDir)];
-	for (const dest of dests) changes.push(installSkillFile(dest, dryRun));
+	for (const dest of dests) changes.push(installSkillFile(dest, homeDir, dryRun));
 }
 
 function compiledExtension(target: "pi" | "omp"): string {
@@ -708,12 +720,11 @@ function removeGeneratedExtensionFiles(
 	}
 }
 
-function removeSkillFile(path: string, dryRun: boolean, changes: string[], notes: string[]): boolean {
+function removeSkillFile(path: string, homeDir: string, dryRun: boolean, changes: string[], notes: string[]): boolean {
 	if (!existsSync(path)) return false;
-	const parentDir = dirname(path);
-	const parentLinked = existsSync(parentDir) && lstatSync(parentDir).isSymbolicLink();
-	if (parentLinked || lstatSync(path).isSymbolicLink()) {
-		notes.push(`skip symlinked skill (managed by you): ${parentLinked ? parentDir : path}`);
+	const linked = findSymlinkAncestor(path, homeDir);
+	if (linked) {
+		notes.push(`skip skill (symlinked, managed by you): ${linked}`);
 		return false;
 	}
 	const bak = backupFile(path, dryRun);
@@ -744,13 +755,13 @@ export function uninstallHarnessAdapter(opts: UninstallOptions): UninstallResult
 		} else if (target === "claude") {
 			removeClueHooksFromFile(join(home, ".claude", "settings.json"), dryRun, changes);
 			removeJsoncClueKey(join(home, ".claude.json"), ["mcpServers"], dryRun, changes);
-			removeSkillFile(join(home, ".claude", "skills", "clue", "SKILL.md"), dryRun, changes, notes);
+			removeSkillFile(join(home, ".claude", "skills", "clue", "SKILL.md"), home, dryRun, changes, notes);
 		} else if (target === "codex") {
 			removeClueHooksFromFile(join(home, ".codex", "hooks.json"), dryRun, changes);
 			removeTomlClueSections(join(home, ".codex", "config.toml"), dryRun, changes);
-			removeSkillFile(join(home, ".codex", "skills", "clue", "SKILL.md"), dryRun, changes, notes);
+			removeSkillFile(join(home, ".codex", "skills", "clue", "SKILL.md"), home, dryRun, changes, notes);
 		} else if (target === "hermes") {
-			const removedSkill = removeSkillFile(join(home, ".hermes", "skills", "clue", "SKILL.md"), dryRun, changes, notes);
+			const removedSkill = removeSkillFile(join(home, ".hermes", "skills", "clue", "SKILL.md"), home, dryRun, changes, notes);
 			if (removedSkill || existsSync(join(home, ".hermes", "config.yaml"))) {
 				notes.push(
 					"请手动清理 ~/.hermes/config.yaml 中 clue 的 hooks.pre_llm_call 条目；如需恢复 Hermes 原生记忆，也请移除 memory.memory_enabled: false。",
@@ -766,7 +777,7 @@ export function uninstallHarnessAdapter(opts: UninstallOptions): UninstallResult
 				removeJsoncClueKey(configPath, spec.mcpRootPath ?? ["mcpServers"], dryRun, changes);
 			}
 			for (const skillPath of spec.hostSkillPaths(home, platform)) {
-				removeSkillFile(skillPath, dryRun, changes, notes);
+				removeSkillFile(skillPath, home, dryRun, changes, notes);
 			}
 		}
 
@@ -775,7 +786,7 @@ export function uninstallHarnessAdapter(opts: UninstallOptions): UninstallResult
 			if (existsSync(generic)) {
 				const otherWired = inspectHarnessAdapters(home, platform).some(status => status.harness !== target && status.wired);
 				if (otherWired) notes.push(`keep shared skill (another harness still wired): ${generic}`);
-				else removeSkillFile(generic, dryRun, changes, notes);
+				else removeSkillFile(generic, home, dryRun, changes, notes);
 			}
 		}
 	} catch (error) {

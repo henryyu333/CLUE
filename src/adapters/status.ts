@@ -75,11 +75,15 @@ function gooseHasClueExtension(path: string): boolean {
 	const lines = stripYamlComments(raw).split(/\r?\n/);
 	const extIdx = lines.findIndex(l => /^extensions:\s*(?:\{\s*\})?\s*$/.test(l.trimEnd()));
 	if (extIdx < 0) return false;
+	let childIndent = -1;
 	for (let i = extIdx + 1; i < lines.length; i++) {
 		const line = lines[i]!;
-		if (!line.trim()) continue;
+		const trimmed = line.trim();
+		if (!trimmed) continue;
 		if (!/^\s/.test(line)) break;
-		if (/^\s+clue:\s*$/.test(line.trimEnd())) return true;
+		const indent = line.match(/^(\s*)/)?.[1]?.length ?? 0;
+		if (childIndent < 0) childIndent = indent;
+		if (indent === childIndent && /^clue:\s*$/.test(trimmed)) return true;
 	}
 	return false;
 }

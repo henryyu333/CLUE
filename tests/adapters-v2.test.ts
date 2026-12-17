@@ -286,6 +286,60 @@ GOOSE_MODEL: gpt-5
 		expect(hasYamlUncommentedPattern("  - command: clue hook prompt\n", /\bclue\b/)).toBe(true);
 	});
 
+	test("Goose YAML keeps nested clue keys, writes empty envs as {}, and rejects flow-style extensions", () => {
+		const yaml = `extensions:
+  other:
+    enabled: true
+    envs:
+      clue:
+        secret: keep
+    cmd: other
+`;
+		const desired = { command: "clue", args: ["mcp"], env: {} };
+
+		// Nested other.envs.clue is not a top-level extension and must not be deleted or detected.
+		const untouched = deleteGooseYamlMcp(yaml);
+		expect(untouched.changed).toBe(false);
+		expect(untouched.content).toBe(yaml);
+
+		const patched = patchGooseYamlMcp(yaml, desired);
+		expect(patched.changed).toBe(true);
+		expect(patched.content).toContain("  clue:\n");
+		expect(patched.content).toContain("    envs: {}\n    timeout: 300");
+		expect(patched.content).toContain("    envs:\n      clue:\n        secret: keep");
+
+		const removed = deleteGooseYamlMcp(patched.content);
+		expect(removed.changed).toBe(true);
+		expect(removed.content).not.toMatch(/^  clue:/m);
+		expect(removed.content).toContain("    envs:\n      clue:\n        secret: keep");
+
+		expect(() => patchGooseYamlMcp("extensions: { other: { enabled: true, cmd: other } }\n", desired)).toThrow(
+			"Unsupported flow-style extensions map in Goose config.yaml",
+		);
+		const emptyFlow = patchGooseYamlMcp("extensions: {}\n", desired);
+		expect(emptyFlow.changed).toBe(true);
+		expect(emptyFlow.content).toContain("extensions:\n  clue:");
+		expect(emptyFlow.content).not.toContain("extensions: {}");
+
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"], () => {
+			const { root, cleanup } = tempDir("clue-v2-goose-nested-");
+			try {
+				const home = join(root, "home");
+				mkdirSync(join(home, ".config", "goose"), { recursive: true });
+				const cfg = join(home, ".config", "goose", "config.yaml");
+				writeFileSync(cfg, yaml);
+				let goose = inspectHarnessAdapters(home, "linux").find(s => s.harness === "goose")!;
+				expect(goose.mcpWired).toBe(false);
+
+				writeFileSync(cfg, patched.content);
+				goose = inspectHarnessAdapters(home, "linux").find(s => s.harness === "goose")!;
+				expect(goose.mcpWired).toBe(true);
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
 	test("managed Markdown sentinel blocks patch and delete idempotently", () => {
 		const first = patchManagedBlock("# Header\n", "generated body");
 		expect(first.changed).toBe(true);
@@ -879,6 +933,41 @@ describe("multi-host install and symmetric uninstall", () => {
 				} finally {
 					guard.cleanup();
 				}
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
+	test("install and uninstall never write or delete through a symlinked skill ancestor directory", () => {
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"], () => {
+			const { root, cleanup } = tempDir("clue-v2-skill-symlink-");
+			try {
+				const home = join(root, "home");
+				const external = join(root, "external");
+				mkdirSync(join(external, "clue"), { recursive: true });
+				writeFileSync(join(external, "clue", "SKILL.md"), "USER MANAGED SKILL\n");
+				mkdirSync(join(home, ".agents"), { recursive: true });
+				const link = join(home, ".agents", "skills");
+				symlinkSync(external, link);
+
+				const install = installHarnessAdapter({
+					target: "zed",
+					homeDir: home,
+					clueHome: join(root, "memory"),
+					clueBin: "/opt/bin/clue",
+					platform: "linux",
+				});
+				expect(install.ok).toBe(true);
+				expect(install.changes.join("\n")).toContain(`skip skill (symlinked, managed by you): ${link}`);
+				expect(readFileSync(join(external, "clue", "SKILL.md"), "utf8")).toBe("USER MANAGED SKILL\n");
+
+				const uninstall = uninstallHarnessAdapter({ target: "zed", homeDir: home, platform: "linux" });
+				expect(uninstall.ok).toBe(true);
+				expect(uninstall.notes.join("\n")).toContain(`skip skill (symlinked, managed by you): ${link}`);
+				expect(existsSync(join(external, "clue", "SKILL.md"))).toBe(true);
+				expect(readFileSync(join(external, "clue", "SKILL.md"), "utf8")).toBe("USER MANAGED SKILL\n");
+				expect(lstatSync(link).isSymbolicLink()).toBe(true);
 			} finally {
 				cleanup();
 			}
