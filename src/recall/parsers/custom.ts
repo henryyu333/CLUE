@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -227,7 +228,7 @@ function parseMarkdownFile(
 		flush();
 	}
 	const base = basename(unit.path).replace(/\.[^.]+$/, "") || basename(unit.path);
-	const id = `${harness}:${base}`;
+	const id = `${harness}:${base}-${createHash("sha1").update(unit.path).digest("hex").slice(0, 8)}`;
 	return buildParsedSession({
 		sourceKey: unit.sourceKey,
 		id,
@@ -289,7 +290,9 @@ function parseJsonlFile(
 		messages.push({ role, content, ts });
 	}
 	const base = basename(unit.path).replace(/\.jsonl$/, "") || basename(unit.path);
-	const id = `${harness}:${sessionHint || base}`;
+	const id = sessionHint
+		? `${harness}:${sessionHint}`
+		: `${harness}:${base}-${createHash("sha1").update(unit.path).digest("hex").slice(0, 8)}`;
 	const project = source.project;
 	const session = buildParsedSession({
 		sourceKey: unit.sourceKey,

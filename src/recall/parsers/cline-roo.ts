@@ -18,6 +18,20 @@ const TASK_PACKAGES: Record<"cline" | "roo", string> = {
 };
 
 const ENV_DETAILS_RE = /<environment_details>[\s\S]*?<\/environment_details>/g;
+const ENV_DETAILS_BLOCK_RE = /<environment_details>([\s\S]*?)<\/environment_details>/g;
+const ENV_CWD_PAREN_RE = /# Current Working Directory \(([^)\r\n]+)\)/;
+const ENV_CWD_COLON_RE = /Current Working Directory:\s*([^\r\n]+)/;
+
+function extractEnvDetailsCwd(rawContent: string): string {
+	for (const match of rawContent.matchAll(ENV_DETAILS_BLOCK_RE)) {
+		const block = match[1] ?? "";
+		const paren = block.match(ENV_CWD_PAREN_RE);
+		if (paren?.[1]?.trim()) return paren[1].trim();
+		const colon = block.match(ENV_CWD_COLON_RE);
+		if (colon?.[1]?.trim()) return colon[1].trim();
+	}
+	return "";
+}
 
 function normalizeRole(value: unknown): "user" | "assistant" | null {
 	if (typeof value !== "string") return null;
@@ -80,6 +94,7 @@ function parseTaskHistory(
 		if (!Array.isArray(list) && normalizeRole(pickField(obj, ["role", "type", "sender"]))) list = [history];
 	}
 	const messages: Array<{ role: "user" | "assistant"; ts?: string; content: string }> = [];
+	let envDetailsCwd = "";
 	if (Array.isArray(list)) {
 		for (const item of list) {
 			if (!item || typeof item !== "object") continue;
@@ -87,6 +102,7 @@ function parseTaskHistory(
 			const role = normalizeRole(pickField(row, ["role", "type", "sender", "author"]));
 			if (!role) continue;
 			const rawContent = extractText(pickField(row, ["content", "text", "message", "body"]));
+			if (!envDetailsCwd) envDetailsCwd = extractEnvDetailsCwd(rawContent);
 			const content = rawContent.replace(ENV_DETAILS_RE, "").trim();
 			if (!content) continue;
 			const tsRaw = pickField(row, ["timestamp", "createdAt", "created_at", "ts"]);
@@ -124,7 +140,7 @@ function parseTaskHistory(
 		mtimeMs: unit.mtimeMs,
 		sizeBytes: unit.sizeBytes,
 		messages,
-		cwd: typeof cwdRaw === "string" ? cwdRaw : "",
+		cwd: typeof cwdRaw === "string" && cwdRaw.trim() ? cwdRaw : envDetailsCwd,
 		title: typeof titleRaw === "string" ? titleRaw : undefined,
 		fallbackTitle: taskId,
 		startedAt: createdRaw !== undefined ? normalizeIsoTimestamp(createdRaw, unit.mtimeMs) : undefined,

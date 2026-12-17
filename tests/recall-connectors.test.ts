@@ -464,14 +464,98 @@ describe("v0.1.3 recall connectors and custom sources", () => {
 		const mdHits = recallSessions(recallDb, { query: "AIDERMDQUESTIONTOKEN", harness: "custom:aider", allProjects: true });
 		expect(mdHits).toHaveLength(1);
 		expect(mdHits[0]!.project).toBe("customproj");
-		expect(mdHits[0]!.sessionId).toBe("custom:aider:aider");
+		expect(mdHits[0]!.sessionId).toMatch(/^custom:aider:aider-[0-9a-f]{8}$/);
 		const nestedHits = recallSessions(recallDb, { query: "SPECMDANSWERTOKEN", harness: "custom:aider", allProjects: true });
 		expect(nestedHits).toHaveLength(1);
-		expect(nestedHits[0]!.sessionId).toBe("custom:aider:spec");
+		expect(nestedHits[0]!.sessionId).toMatch(/^custom:aider:spec-[0-9a-f]{8}$/);
 		const jsonlHits = recallSessions(recallDb, { query: "JSONLCUSTOMQUESTION", harness: "custom:myjsonl", allProjects: true });
 		expect(jsonlHits).toHaveLength(1);
 		expect(jsonlHits[0]!.project).toBe("jsproj");
-		expect(jsonlHits[0]!.sessionId).toBe("custom:myjsonl:chat");
+		expect(jsonlHits[0]!.sessionId).toMatch(/^custom:myjsonl:chat-[0-9a-f]{8}$/);
+	});
+
+	test("custom sources disambiguate same-basename files across directories by short path hash", () => {
+		const one = join(home, "hist", "one");
+		const two = join(home, "hist", "two");
+		mkdirSync(one, { recursive: true });
+		mkdirSync(two, { recursive: true });
+		writeFileSync(join(one, ".aider.chat.history.md"), "## User\nONE_PRIVATE_MARKER\n");
+		writeFileSync(join(two, ".aider.chat.history.md"), "## User\nTWO_PRIVATE_MARKER\n");
+		const customSources = [{ name: "aider", format: "markdown-turns" as const, paths: ["~/hist/**/*.md"] }];
+		const summary = indexRecallSessions(recallDb, { homeDir: home, customSources });
+		expect(summary.warnings).toHaveLength(0);
+		expect(summary.byHarness["custom:aider"]?.sessions).toBe(2);
+
+		const oneHits = recallSessions(recallDb, { query: "ONE_PRIVATE_MARKER", allProjects: true });
+		const twoHits = recallSessions(recallDb, { query: "TWO_PRIVATE_MARKER", allProjects: true });
+		expect(oneHits).toHaveLength(1);
+		expect(twoHits).toHaveLength(1);
+		const oneId = oneHits[0]!.sessionId;
+		const twoId = twoHits[0]!.sessionId;
+		expect(oneId).toMatch(/^custom:aider:\.aider\.chat\.history-[0-9a-f]{8}$/);
+		expect(twoId).toMatch(/^custom:aider:\.aider\.chat\.history-[0-9a-f]{8}$/);
+		expect(oneId).not.toBe(twoId);
+	});
+
+	test("Cline/Roo fall back to environment_details cwd when metadata lacks cwd and strip env details", () => {
+		const roots = editorGlobalStoragePaths(home);
+		const parenTask = join(roots[0]!, "saoudrizwan.claude-dev", "tasks", "task-paren");
+		const colonTask = join(roots[1]!, "rooveterinaryinc.roo-cline", "tasks", "task-colon");
+		const metaTask = join(roots[0]!, "saoudrizwan.claude-dev", "tasks", "task-meta");
+		mkdirSync(parenTask, { recursive: true });
+		mkdirSync(colonTask, { recursive: true });
+		mkdirSync(metaTask, { recursive: true });
+		writeFileSync(
+			join(parenTask, "api_conversation_history.json"),
+			JSON.stringify([
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "CLINE_ENV_CWD_MARKER\n<environment_details>\n# Current Working Directory (/Users/alice/workspace/alpha)\n</environment_details>",
+						},
+					],
+				},
+			]),
+		);
+		writeFileSync(
+			join(colonTask, "api_conversation_history.json"),
+			JSON.stringify([
+				{
+					role: "user",
+					content: "ROO_ENV_CWD_MARKER\n<environment_details>\nCurrent Working Directory: /Users/alice/workspace/gamma\n</environment_details>",
+				},
+			]),
+		);
+		writeFileSync(
+			join(metaTask, "api_conversation_history.json"),
+			JSON.stringify([
+				{
+					role: "user",
+					content: "CLINE_META_WINS\n<environment_details>\n# Current Working Directory (/Users/alice/workspace/wrong)\n</environment_details>",
+				},
+			]),
+		);
+		writeFileSync(join(metaTask, "task_metadata.json"), JSON.stringify({ cwd: "/Users/alice/workspace/meta" }));
+
+		const summary = indexRecallSessions(recallDb, { homeDir: home });
+		expect(summary.warnings).toHaveLength(0);
+		expect(recallSessions(recallDb, { query: "CLINE_ENV_CWD_MARKER", project: "beta", allProjects: false })).toHaveLength(0);
+		const alphaHits = recallSessions(recallDb, { query: "CLINE_ENV_CWD_MARKER", project: "alpha", allProjects: false });
+		expect(alphaHits).toHaveLength(1);
+		expect(alphaHits[0]!.project).toBe("alpha");
+		const alphaShown = showSessionWindow(recallDb, { idPrefix: alphaHits[0]!.sessionId, allProjects: true });
+		expect(alphaShown.ok).toBe(true);
+		expect(alphaShown.message).not.toContain("environment_details");
+
+		const gammaHits = recallSessions(recallDb, { query: "ROO_ENV_CWD_MARKER", project: "gamma", allProjects: false });
+		expect(gammaHits).toHaveLength(1);
+		expect(gammaHits[0]!.project).toBe("gamma");
+
+		const metaHits = recallSessions(recallDb, { query: "CLINE_META_WINS", project: "meta", allProjects: false });
+		expect(metaHits).toHaveLength(1);
+		expect(recallSessions(recallDb, { query: "CLINE_META_WINS", project: "wrong", allProjects: false })).toHaveLength(0);
 	});
 
 	test("skips unchanged SQLite sources without opening them, and isolates corrupt new-host databases", () => {
