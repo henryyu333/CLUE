@@ -560,4 +560,86 @@ describe("v0.1.3 recall connectors and custom sources", () => {
 			rmSync(isolatedRoot, { recursive: true, force: true });
 		}
 	});
+
+	test("handles Cursor fullConversationHeadersOnly ordering + isUser:false bubbles and Aider #### history format", () => {
+		const extraRoot = mkdtempSync(join(tmpdir(), "clue-recall-edge-"));
+		try {
+			const extraHome = join(extraRoot, "home");
+			const extraDb = join(extraRoot, "recall.db");
+			const vscdbPath = join(
+				extraHome,
+				...(process.platform === "darwin"
+					? ["Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb"]
+					: process.platform === "win32"
+						? ["AppData", "Roaming", "Cursor", "User", "globalStorage", "state.vscdb"]
+						: [".config", "Cursor", "User", "globalStorage", "state.vscdb"]),
+			);
+			createDb(
+				vscdbPath,
+				`CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);`,
+				db => {
+					db.query("INSERT INTO cursorDiskKV VALUES (?, ?)").run(
+						"composerData:edge-c1",
+						JSON.stringify({
+							_v: 17,
+							composerId: "edge-c1",
+							name: "Legacy Cursor Headers",
+							cwd: "/Users/alice/workspace/edgeproj",
+							fullConversationHeadersOnly: [
+								{ bubbleId: "z-first", type: 1 },
+								{ bubbleId: "a-second", type: 2 },
+							],
+						}),
+					);
+					db.query("INSERT INTO cursorDiskKV VALUES (?, ?)").run(
+						"bubbleId:edge-c1:a-second",
+						JSON.stringify({ isUser: false, type: 2, text: "CURSOR_ASSISTANT_SECOND_UNIQUE" }),
+					);
+					db.query("INSERT INTO cursorDiskKV VALUES (?, ?)").run(
+						"bubbleId:edge-c1:z-first",
+						JSON.stringify({ isUser: true, type: 1, text: "CURSOR_USER_FIRST_UNIQUE" }),
+					);
+				},
+			);
+
+			const aiderDir = join(extraHome, "aider-logs");
+			mkdirSync(aiderDir, { recursive: true });
+			writeFileSync(
+				join(aiderDir, ".aider.chat.history.md"),
+				[
+					"# aider chat started at 2026-04-01 10:00:00",
+					"",
+					"#### AIDER_HEADING_USER_UNIQUE fix retry loop",
+					"",
+					"AIDER_HEADING_ASSISTANT_UNIQUE updated backoff logic.",
+				].join("\n"),
+			);
+
+			const summary = indexRecallSessions(extraDb, {
+				homeDir: extraHome,
+				customSources: [
+					{
+						name: "aider-real",
+						format: "markdown-turns",
+						paths: [join(aiderDir, ".aider.chat.history.md")],
+						project: "edgeproj",
+					},
+				],
+			});
+			expect(summary.warnings).toHaveLength(0);
+			const shown = showSessionWindow(extraDb, { idPrefix: "cursor:edge-c1", allProjects: true });
+			expect(shown.ok).toBe(true);
+			const msgs = shown.messages ?? [];
+			expect(msgs.map(m => m.role)).toEqual(["user", "assistant"]);
+			expect(msgs[0]!.content).toContain("CURSOR_USER_FIRST_UNIQUE");
+			expect(msgs[1]!.content).toContain("CURSOR_ASSISTANT_SECOND_UNIQUE");
+
+			const aiderHits = recallSessions(extraDb, { query: "AIDER_HEADING_ASSISTANT_UNIQUE", allProjects: true });
+			expect(aiderHits).toHaveLength(1);
+			expect(aiderHits[0]!.role).toBe("assistant");
+			expect(aiderHits[0]!.project).toBe("edgeproj");
+		} finally {
+			rmSync(extraRoot, { recursive: true, force: true });
+		}
+	});
 });

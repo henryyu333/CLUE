@@ -255,9 +255,12 @@ function bubbleText(bubble: Record<string, unknown>): string {
 function bubbleRole(bubble: Record<string, unknown>): "user" | "assistant" | null {
 	const explicit = normalizeRole(pickField(bubble, ["role", "sender", "author"]));
 	if (explicit) return explicit;
-	if ("isUser" in bubble) return bubble.isUser === true ? "user" : null;
-	if ("isAssistant" in bubble) return bubble.isAssistant === true ? "assistant" : null;
-	return normalizeRole(pickField(bubble, ["type"]));
+	if (bubble.isUser === true) return "user";
+	if (bubble.isAssistant === true) return "assistant";
+	const byType = normalizeRole(pickField(bubble, ["type"]));
+	if (byType) return byType;
+	if (bubble.isUser === false) return "assistant";
+	return null;
 }
 
 function parseVscdbUnit(
@@ -404,6 +407,11 @@ function parseVscdbUnit(
 						}
 					}
 				}
+				const embeddedHeaders = obj.fullConversationHeadersOnly !== undefined ? buildHeaderInfo(obj.fullConversationHeadersOnly) : null;
+				if (embeddedHeaders) {
+					for (const id of embeddedHeaders.orderIds) addOrderId(id);
+					inlineMessages.push(...embeddedHeaders.inlineMessages);
+				}
 				if (header) {
 					for (const id of header.orderIds) addOrderId(id);
 					inlineMessages.push(...header.inlineMessages);
@@ -434,7 +442,7 @@ function parseVscdbUnit(
 				const messages: RawMsg[] = [];
 				if (chosenBubbles.length > 0) {
 					for (const bubble of chosenBubbles) {
-						const role = bubble.role ?? header?.roleHints.get(bubble.bubbleId) ?? null;
+						const role = bubble.role ?? header?.roleHints.get(bubble.bubbleId) ?? embeddedHeaders?.roleHints.get(bubble.bubbleId) ?? null;
 						if (!role) continue;
 						messages.push({ role, content: bubble.text, ts: bubble.ts || undefined });
 					}

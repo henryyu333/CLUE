@@ -175,17 +175,57 @@ function parseMarkdownFile(
 		if (content) messages.push({ role: currentRole, content });
 		buffer = [];
 	};
-	for (const line of raw.split(/\r?\n/)) {
-		const heading = markdownHeadingRole(line);
-		if (heading) {
-			flush();
-			currentRole = heading.role;
-			if (heading.rest.trim()) buffer.push(heading.rest);
-			continue;
+	const rawLines = raw.split(/\r?\n/);
+	const hasExplicitRoleHeading = rawLines.some(line => markdownHeadingRole(line) !== null);
+	const isAiderHistory = !hasExplicitRoleHeading && rawLines.some(line => /^\s*#{1,4}\s+/.test(line)) && (
+		rawLines.some(line => /^\s*#\s+aider\s+chat\s+started\s+at\b/i.test(line)) ||
+		rawLines.some(line => /^\s*####\s+/.test(line))
+	);
+	if (isAiderHistory) {
+		for (const line of rawLines) {
+			if (/^\s*#\s+aider\s+chat\s+started\s+at\b/i.test(line)) {
+				flush();
+				currentRole = null;
+				continue;
+			}
+			const aiderUser = line.match(/^\s*####\s+(.*)$/);
+			if (aiderUser) {
+				if (currentRole !== "user") {
+					flush();
+					currentRole = "user";
+				}
+				if (aiderUser[1]?.trim()) buffer.push(aiderUser[1]);
+				continue;
+			}
+			if (currentRole === "user") {
+				if (!line.trim()) {
+					flush();
+					currentRole = "assistant";
+					continue;
+				}
+				flush();
+				currentRole = "assistant";
+				buffer.push(line);
+				continue;
+			}
+			if (currentRole === "assistant") {
+				buffer.push(line);
+			}
 		}
-		if (currentRole) buffer.push(line);
+		flush();
+	} else {
+		for (const line of rawLines) {
+			const heading = markdownHeadingRole(line);
+			if (heading) {
+				flush();
+				currentRole = heading.role;
+				if (heading.rest.trim()) buffer.push(heading.rest);
+				continue;
+			}
+			if (currentRole) buffer.push(line);
+		}
+		flush();
 	}
-	flush();
 	const base = basename(unit.path).replace(/\.[^.]+$/, "") || basename(unit.path);
 	const id = `${harness}:${base}`;
 	return buildParsedSession({
