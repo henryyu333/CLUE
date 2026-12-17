@@ -1,0 +1,1175 @@
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+	ADAPTER_TARGETS,
+	inspectHarnessAdapters,
+	installHarnessAdapter,
+	uninstallHarnessAdapter,
+	type UninstallResult,
+} from "../src/adapters/install.ts";
+import {
+	deleteGooseYamlMcp,
+	deleteJsoncObjectKey,
+	deleteManagedBlock,
+	deleteTomlTableSections,
+	hasYamlUncommentedPattern,
+	parseJsonc,
+	patchCodexTomlMcp,
+	patchGooseYamlMcp,
+	patchJsoncObjectKey,
+	patchManagedBlock,
+	readTomlTableSection,
+	stripJsoncComments,
+	stripYamlComments,
+} from "../src/adapters/patchers.ts";
+import { getAdapterSpec, isInstallTarget } from "../src/adapters/registry.ts";
+import { detectInvoker, GITIGNORE_LINES, isHarnessInternalDir, loadClueConfig } from "../src/core/index.ts";
+
+const CLI = resolve(import.meta.dir, "..", "src", "cli.ts");
+
+type JsonObject = Record<string, any>;
+
+function tempDir(prefix: string): { root: string; cleanup: () => void } {
+	const root = mkdtempSync(join(tmpdir(), prefix));
+	return { root, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+function readJsonObject(path: string): JsonObject {
+	return parseJsonc(readFileSync(path, "utf8")) as JsonObject;
+}
+
+function nestedObject(obj: JsonObject, path: readonly string[]): JsonObject {
+	let cur: JsonObject = obj;
+	for (const seg of path) cur = cur[seg] as JsonObject;
+	return cur;
+}
+
+function withoutEnv<T>(keys: readonly string[], fn: () => T): T {
+	const saved = keys.map(key => [key, process.env[key]] as const);
+	for (const key of keys) delete process.env[key];
+	try {
+		return fn();
+	} finally {
+		for (const [key, value] of saved) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+}
+
+function runCli(
+	args: string[],
+	opts: { home: string; memory: string; cwd?: string; extraEnv?: Record<string, string | undefined> },
+): { status: number | null; stdout: string; stderr: string } {
+	const env: Record<string, string | undefined> = {
+		...process.env,
+		HOME: opts.home,
+		USERPROFILE: opts.home,
+		CLUE_HOME: opts.memory,
+	};
+	delete env.CLUE_ROLE;
+	delete env.CLUE_CLEAN;
+	delete env.CLUE_MODE;
+	delete env.CLUE_HARNESS;
+	Object.assign(env, opts.extraEnv ?? {});
+	return spawnSync(process.execPath, [CLI, ...args], {
+		encoding: "utf8",
+		timeout: 30000,
+		env,
+		cwd: opts.cwd,
+	});
+}
+
+describe("serving patchers (JSONC / TOML / YAML / managed blocks)", () => {
+	test("JSONC patcher preserves comments and trailing commas, creates containers, and deletes cleanly", () => {
+		const raw = `{
+  // keep top comment
+  "theme": "dark",
+  "mcpServers": {
+    /* keep server comment */
+    "other": { "command": "/other" },
+  },
+}
+`;
+		const value = { command: "/opt/clue", args: ["mcp"], env: { CLUE_HARNESS: "cursor" } };
+		const patched = patchJsoncObjectKey(raw, ["mcpServers"], "clue", value);
+		expect(patched.changed).toBe(true);
+		expect(patched.content).toContain("// keep top comment");
+		expect(patched.content).toContain("/* keep server comment */");
+		const parsed = parseJsonc(patched.content) as JsonObject;
+		expect(parsed.theme).toBe("dark");
+		expect(parsed.mcpServers.other.command).toBe("/other");
+		expect(parsed.mcpServers.clue.command).toBe("/opt/clue");
+		expect(parsed.mcpServers.clue.args).toEqual(["mcp"]);
+
+		expect(patchJsoncObjectKey(patched.content, ["mcpServers"], "clue", value).changed).toBe(false);
+		const updated = patchJsoncObjectKey(patched.content, ["mcpServers"], "clue", { ...value, command: "/new/clue" });
+		expect(updated.changed).toBe(true);
+		expect(updated.content).toContain("// keep top comment");
+		expect((parseJsonc(updated.content) as JsonObject).mcpServers.clue.command).toBe("/new/clue");
+
+		const deleted = deleteJsoncObjectKey(updated.content, ["mcpServers"], "clue");
+		expect(deleted.changed).toBe(true);
+		expect(deleted.content).toContain("// keep top comment");
+		expect(deleted.content).toContain("/* keep server comment */");
+		const afterDelete = parseJsonc(deleted.content) as JsonObject;
+		expect(afterDelete.mcpServers.clue).toBeUndefined();
+		expect(afterDelete.mcpServers.other.command).toBe("/other");
+		expect(deleteJsoncObjectKey(deleted.content, ["mcpServers"], "clue").changed).toBe(false);
+
+		const created = patchJsoncObjectKey(null, ["mcpServers"], "clue", value);
+		expect(created.changed).toBe(true);
+		expect((parseJsonc(created.content) as JsonObject).mcpServers.clue.command).toBe("/opt/clue");
+
+		const missingContainer = patchJsoncObjectKey('{\n  // keep me\n  "other": true\n}\n', ["mcpServers"], "clue", value);
+		expect(missingContainer.changed).toBe(true);
+		expect(missingContainer.content).toContain("// keep me");
+		const withContainer = parseJsonc(missingContainer.content) as JsonObject;
+		expect(withContainer.other).toBe(true);
+		expect(withContainer.mcpServers.clue.command).toBe("/opt/clue");
+
+		// Removing last property removes the preceding comma too and stays parseable.
+		const lastRemoved = deleteJsoncObjectKey(
+			'{\n  "mcpServers": {\n    "other": { "command": "/other" },\n    "clue": { "command": "/c" }\n  }\n}\n',
+			["mcpServers"],
+			"clue",
+		);
+		expect(lastRemoved.changed).toBe(true);
+		const afterLast = parseJsonc(lastRemoved.content) as JsonObject;
+		expect(afterLast.mcpServers.clue).toBeUndefined();
+		expect(afterLast.mcpServers.other.command).toBe("/other");
+
+		const onlyRemoved = deleteJsoncObjectKey('{"mcpServers":{"clue":{"command":"/c"}}}', ["mcpServers"], "clue");
+		expect(onlyRemoved.changed).toBe(true);
+		expect((parseJsonc(onlyRemoved.content) as JsonObject).mcpServers.clue).toBeUndefined();
+
+		expect(stripJsoncComments('{"a": "// not a comment", "b": 1, /* x */}')).toContain('"// not a comment"');
+		expect((parseJsonc('\uFEFF{"a":1}') as JsonObject).a).toBe(1);
+	});
+
+	test("TOML patcher preserves other sections and handles multiline args, inline env, and custom fields", () => {
+		const raw = `# top comment
+[model]
+name = "gpt-5"
+
+[mcp_servers.clue]
+command = "/old/clue"
+args = [
+  "mcp",
+  "--old",
+]
+startup_timeout_sec = 30
+env = { CLUE_HARNESS = "codex", CUSTOM_VALUE = "keep" }
+
+# keep other section comment
+[mcp_servers.other]
+command = "/usr/bin/other"
+`;
+		const section = readTomlTableSection(raw, "mcp_servers.clue");
+		expect(section).not.toBeNull();
+		expect(section?.args).toContain("--old");
+		expect(section?.env).toContain("CUSTOM_VALUE");
+
+		const desired = {
+			command: "/new/clue",
+			args: ["mcp"],
+			env: { CLUE_HARNESS: "codex", CLUE_BOOT_CHANNEL: "hook", CLUE_HOME: "/tmp/clue" },
+		};
+		const patched = patchCodexTomlMcp(raw, desired);
+		expect(patched.changed).toBe(true);
+		expect(patched.existed).toBe(true);
+		expect(patched.content).toContain("# top comment");
+		expect(patched.content).toContain("# keep other section comment");
+		expect(patched.content).not.toContain("env = {");
+		const parsed = Bun.TOML.parse(patched.content) as {
+			model?: { name?: string };
+			mcp_servers?: Record<string, { command?: string; args?: string[]; startup_timeout_sec?: number; env?: Record<string, string> }>;
+		};
+		expect(parsed.model?.name).toBe("gpt-5");
+		expect(parsed.mcp_servers?.clue?.command).toBe("/new/clue");
+		expect(parsed.mcp_servers?.clue?.args).toEqual(["mcp"]);
+		expect(parsed.mcp_servers?.clue?.startup_timeout_sec).toBe(30);
+		expect(parsed.mcp_servers?.clue?.env?.CUSTOM_VALUE).toBe("keep");
+		expect(parsed.mcp_servers?.clue?.env?.CLUE_HARNESS).toBe("codex");
+		expect(parsed.mcp_servers?.clue?.env?.CLUE_BOOT_CHANNEL).toBe("hook");
+		expect(parsed.mcp_servers?.clue?.env?.CLUE_HOME).toBe("/tmp/clue");
+		expect(parsed.mcp_servers?.other?.command).toBe("/usr/bin/other");
+
+		const again = patchCodexTomlMcp(patched.content, desired);
+		expect(again.changed).toBe(false);
+		expect(again.content).toBe(patched.content);
+
+		const deleted = deleteTomlTableSections(patched.content, ["mcp_servers.clue"]);
+		expect(deleted.changed).toBe(true);
+		expect(deleted.content).toContain("# keep other section comment");
+		const parsedDeleted = Bun.TOML.parse(deleted.content) as {
+			mcp_servers?: Record<string, { command?: string }>;
+		};
+		expect(parsedDeleted.mcp_servers?.clue).toBeUndefined();
+		expect(parsedDeleted.mcp_servers?.other?.command).toBe("/usr/bin/other");
+
+		const created = patchCodexTomlMcp("", desired);
+		expect(created.changed).toBe(true);
+		expect(created.existed).toBe(false);
+		const parsedCreated = Bun.TOML.parse(created.content) as {
+			mcp_servers?: Record<string, { command?: string; env?: Record<string, string> }>;
+		};
+		expect(parsedCreated.mcp_servers?.clue?.command).toBe("/new/clue");
+		expect(parsedCreated.mcp_servers?.clue?.env?.CLUE_HOME).toBe("/tmp/clue");
+	});
+
+	test("Goose YAML patcher updates clue block while preserving other extensions and comments", () => {
+		const raw = `# goose config
+extensions:
+  developer:
+    enabled: true
+    name: developer
+  # keep this comment
+  other:
+    enabled: true
+
+GOOSE_MODEL: gpt-5
+`;
+		const desired = {
+			command: "/opt/clue",
+			args: ["mcp"],
+			env: { CLUE_HARNESS: "goose", CLUE_BOOT_CHANNEL: "mcp", CLUE_HOME: "/tmp/clue" },
+		};
+		const patched = patchGooseYamlMcp(raw, desired);
+		expect(patched.changed).toBe(true);
+		expect(patched.content).toContain("# goose config");
+		expect(patched.content).toContain("# keep this comment");
+		expect(patched.content).toContain("developer:");
+		expect(patched.content).toContain("other:");
+		expect(patched.content).toContain("GOOSE_MODEL: gpt-5");
+		expect(patched.content).toContain("clue:");
+		expect(patched.content).toContain("enabled: true");
+		expect(patched.content).toContain("name: clue");
+		expect(patched.content).toContain("type: stdio");
+		expect(patched.content).toContain('cmd: "/opt/clue"');
+		expect(patched.content).toContain('args: ["mcp"]');
+		expect(patched.content).toContain('CLUE_HARNESS: "goose"');
+		expect(patched.content).toContain('CLUE_BOOT_CHANNEL: "mcp"');
+		expect(patched.content).toContain("timeout: 300");
+
+		const again = patchGooseYamlMcp(patched.content, desired);
+		expect(again.changed).toBe(false);
+		expect(again.content).toBe(patched.content);
+
+		const deleted = deleteGooseYamlMcp(patched.content);
+		expect(deleted.changed).toBe(true);
+		expect(deleted.content).not.toMatch(/^\s+clue:/m);
+		expect(deleted.content).toContain("developer:");
+		expect(deleted.content).toContain("other:");
+		expect(deleted.content).toContain("# keep this comment");
+		expect(deleted.content).toContain("GOOSE_MODEL: gpt-5");
+
+		const fromEmpty = patchGooseYamlMcp("", desired);
+		expect(fromEmpty.changed).toBe(true);
+		expect(fromEmpty.content).toMatch(/^extensions:\n  clue:/);
+
+		expect(stripYamlComments('command: "clue hook prompt" # trailing\n')).toContain('"clue hook prompt"');
+		expect(stripYamlComments("# - command: clue hook prompt\nmemory_enabled: false")).toBe("\nmemory_enabled: false");
+		expect(hasYamlUncommentedPattern("# clue hook prompt\n", /\bclue\b/)).toBe(false);
+		expect(hasYamlUncommentedPattern("  - command: clue hook prompt\n", /\bclue\b/)).toBe(true);
+	});
+
+	test("managed Markdown sentinel blocks patch and delete idempotently", () => {
+		const first = patchManagedBlock("# Header\n", "generated body");
+		expect(first.changed).toBe(true);
+		expect(first.content).toContain("# Header");
+		expect(first.content).toContain("<!-- clue:begin -->\ngenerated body\n<!-- clue:end -->");
+		expect(patchManagedBlock(first.content, "generated body").changed).toBe(false);
+		const updated = patchManagedBlock(first.content, "second body");
+		expect(updated.changed).toBe(true);
+		expect(updated.content).not.toContain("generated body");
+		expect(updated.content).toContain("second body");
+		const removed = deleteManagedBlock(updated.content);
+		expect(removed.changed).toBe(true);
+		expect(removed.content).toBe("# Header\n");
+		expect(deleteManagedBlock(removed.content).changed).toBe(false);
+	});
+});
+
+describe("17-host registry, detection collision rules, and status inspection", () => {
+	test("exposes the full 17-target contract and separates AGY from Gemini CLI", () => {
+		expect([...ADAPTER_TARGETS]).toEqual([
+			"agy",
+			"claude",
+			"codex",
+			"hermes",
+			"omp",
+			"pi",
+			"opencode",
+			"cursor",
+			"windsurf",
+			"gemini",
+			"qwen",
+			"zed",
+			"vscode",
+			"claude-desktop",
+			"goose",
+			"cline",
+			"roo",
+		]);
+		expect(isInstallTarget("cursor")).toBe(true);
+		expect(isInstallTarget("nope")).toBe(false);
+		expect(getAdapterSpec("cursor").tier).toBe("mcp-only");
+		expect(getAdapterSpec("agy").tier).toBe("hook");
+		expect(getAdapterSpec("omp").tier).toBe("extension");
+
+		const { root, cleanup } = tempDir("clue-v2-detect-");
+		try {
+			const home = join(root, "home");
+			mkdirSync(join(home, ".gemini"), { recursive: true });
+			let statuses = inspectHarnessAdapters(home, "linux");
+			expect(statuses.find(s => s.harness === "agy")?.detected).toBe(true);
+			expect(statuses.find(s => s.harness === "gemini")?.detected).toBe(false);
+			expect(statuses.filter(s => s.detected).map(s => s.harness)).toEqual(["agy"]);
+
+			writeFileSync(join(home, ".gemini", "settings.json"), "{}\n");
+			statuses = inspectHarnessAdapters(home, "linux");
+			expect(statuses.find(s => s.harness === "agy")?.detected).toBe(false);
+			expect(statuses.find(s => s.harness === "gemini")?.detected).toBe(true);
+
+			rmSync(join(home, ".gemini", "settings.json"));
+			writeFileSync(join(home, ".gemini", "oauth_creds.json"), "{}\n");
+			statuses = inspectHarnessAdapters(home, "linux");
+			expect(statuses.find(s => s.harness === "gemini")?.detected).toBe(true);
+			expect(statuses.find(s => s.harness === "agy")?.detected).toBe(false);
+
+			rmSync(join(home, ".gemini", "oauth_creds.json"));
+			mkdirSync(join(home, ".gemini", "tmp"), { recursive: true });
+			statuses = inspectHarnessAdapters(home, "linux");
+			expect(statuses.find(s => s.harness === "gemini")?.detected).toBe(true);
+			expect(statuses.find(s => s.harness === "agy")?.detected).toBe(false);
+
+			// AGY-specific markers win even when Gemini CLI markers also exist.
+			mkdirSync(join(home, ".gemini", "antigravity"), { recursive: true });
+			writeFileSync(join(home, ".gemini", "settings.json"), "{}\n");
+			statuses = inspectHarnessAdapters(home, "linux");
+			expect(statuses.find(s => s.harness === "agy")?.detected).toBe(true);
+			expect(statuses.find(s => s.harness === "gemini")?.detected).toBe(true);
+
+			rmSync(join(home, ".gemini", "antigravity"), { recursive: true, force: true });
+			mkdirSync(join(home, ".gemini", "config", "plugins"), { recursive: true });
+			statuses = inspectHarnessAdapters(home, "linux");
+			expect(statuses.find(s => s.harness === "agy")?.detected).toBe(true);
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("status uses exact JSON keys, ignores YAML comments, and reports structured warnings", () => {
+		const { root, cleanup } = tempDir("clue-v2-status-");
+		try {
+			const home = join(root, "home");
+			mkdirSync(join(home, ".claude"), { recursive: true });
+			mkdirSync(join(home, ".hermes"), { recursive: true });
+			mkdirSync(join(home, ".cursor"), { recursive: true });
+
+			writeFileSync(join(home, ".claude", "settings.json"), "{}\n");
+			// `"clue"` appears as a value/other top-level key, but not inside mcpServers.
+			writeFileSync(
+				join(home, ".claude.json"),
+				JSON.stringify({
+					mcpServers: { other: { command: "/other", env: { NOTE: "clue" } } },
+					clue: { misplaced: true },
+				}),
+			);
+			let statuses = inspectHarnessAdapters(home, "linux");
+			let claude = statuses.find(s => s.harness === "claude")!;
+			expect(claude.mcpWired).toBe(false);
+			expect(claude.hookWired).toBe(false);
+			expect(claude.wired).toBe(false);
+			expect(claude.tier).toBe("hook");
+
+			writeFileSync(
+				join(home, ".claude.json"),
+				'{\n  // comment\n  "mcpServers": { "clue": { "command": "/clue" } }\n}\n',
+			);
+			statuses = inspectHarnessAdapters(home, "linux");
+			claude = statuses.find(s => s.harness === "claude")!;
+			expect(claude.mcpWired).toBe(true);
+			expect(claude.wired).toBe(false);
+
+			writeFileSync(
+				join(home, ".claude", "settings.json"),
+				JSON.stringify({
+					autoMemoryEnabled: true,
+					hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "clue hook guard --harness claude" }] }] },
+				}),
+			);
+			statuses = inspectHarnessAdapters(home, "linux");
+			claude = statuses.find(s => s.harness === "claude")!;
+			expect(claude.hookWired).toBe(true);
+			expect(claude.nativeMemoryDisabled).toBe(false);
+			expect(claude.warnings).toContain("stale-guard-hook");
+			expect(claude.warnings).toContain("native-memory-on");
+			expect(claude.wired).toBe(true);
+
+			writeFileSync(
+				join(home, ".hermes", "config.yaml"),
+				`# - command: "clue hook prompt --harness hermes"\nmemory_enabled: false\n`,
+			);
+			statuses = inspectHarnessAdapters(home, "linux");
+			let hermes = statuses.find(s => s.harness === "hermes")!;
+			expect(hermes.hookWired).toBe(false);
+			expect(hermes.skillWired).toBe(false);
+			expect(hermes.wired).toBe(false);
+			expect(hermes.nativeMemoryDisabled).toBe(true);
+
+			writeFileSync(
+				join(home, ".hermes", "config.yaml"),
+				`memory_enabled: true\nhooks:\n  pre_llm_call:\n    - command: "clue hook prompt --harness hermes"\n`,
+			);
+			statuses = inspectHarnessAdapters(home, "linux");
+			hermes = statuses.find(s => s.harness === "hermes")!;
+			expect(hermes.hookWired).toBe(true);
+			expect(hermes.nativeMemoryDisabled).toBe(false);
+			expect(hermes.warnings).toContain("native-memory-on");
+			expect(hermes.wired).toBe(true);
+
+			writeFileSync(join(home, ".cursor", "mcp.json"), '{\n  // cursor comment\n  "mcpServers": {}\n}\n');
+			statuses = inspectHarnessAdapters(home, "linux");
+			let cursor = statuses.find(s => s.harness === "cursor")!;
+			expect(cursor.tier).toBe("mcp-only");
+			expect(cursor.hookWired).toBeNull();
+			expect(cursor.mcpWired).toBe(false);
+			expect(cursor.wired).toBe(false);
+
+			writeFileSync(
+				join(home, ".cursor", "mcp.json"),
+				'{\n  // cursor comment\n  "mcpServers": { "clue": { "command": "/clue" } }\n}\n',
+			);
+			statuses = inspectHarnessAdapters(home, "linux");
+			cursor = statuses.find(s => s.harness === "cursor")!;
+			expect(cursor.mcpWired).toBe(true);
+			expect(cursor.wired).toBe(true);
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("resolves cross-platform adapter paths and detects mcp-only hosts on Windows and Linux layouts", () => {
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"], () => {
+			const { root, cleanup } = tempDir("clue-v2-paths-");
+			try {
+				const winHome = join(root, "win-home");
+				const appData = join(winHome, "AppData", "Roaming");
+				for (const dir of [
+					join(appData, "Code", "User"),
+					join(appData, "Code", "User", "globalStorage", "saoudrizwan.claude-dev"),
+					join(appData, "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline"),
+					join(appData, "Zed"),
+					join(appData, "Claude"),
+					join(appData, "Block", "goose", "config"),
+				]) {
+					mkdirSync(dir, { recursive: true });
+				}
+				const winStatuses = inspectHarnessAdapters(winHome, "win32");
+				const detectedWin = winStatuses.filter(s => s.detected).map(s => s.harness);
+				expect(detectedWin).toEqual(["zed", "vscode", "claude-desktop", "goose", "cline", "roo"]);
+				expect(getAdapterSpec("zed").mcpConfigPath?.(winHome, "win32")).toBe(join(appData, "Zed", "settings.json"));
+				expect(getAdapterSpec("vscode").mcpConfigPath?.(winHome, "win32")).toBe(join(appData, "Code", "User", "mcp.json"));
+				expect(getAdapterSpec("claude-desktop").mcpConfigPath?.(winHome, "win32")).toBe(
+					join(appData, "Claude", "claude_desktop_config.json"),
+				);
+				expect(getAdapterSpec("goose").mcpConfigPath?.(winHome, "win32")).toBe(join(appData, "Block", "goose", "config", "config.yaml"));
+				expect(getAdapterSpec("cline").mcpConfigPath?.(winHome, "win32")).toBe(
+					join(appData, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"),
+				);
+				expect(getAdapterSpec("roo").mcpConfigPath?.(winHome, "win32")).toBe(
+					join(appData, "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"),
+				);
+
+				process.env.APPDATA = join(root, "custom-appdata");
+				expect(getAdapterSpec("zed").mcpConfigPath?.(winHome, "win32")).toBe(join(root, "custom-appdata", "Zed", "settings.json"));
+				delete process.env.APPDATA;
+
+				const linuxHome = join(root, "linux-home");
+				for (const dir of [
+					join(linuxHome, ".config", "zed"),
+					join(linuxHome, ".config", "goose"),
+					join(linuxHome, ".config", "Code", "User"),
+					join(linuxHome, ".config", "Code", "User", "globalStorage", "saoudrizwan.claude-dev"),
+					join(linuxHome, ".config", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline"),
+					join(linuxHome, ".config", "Claude"),
+					join(linuxHome, ".cursor"),
+					join(linuxHome, ".codeium", "windsurf"),
+					join(linuxHome, ".qwen"),
+					join(linuxHome, ".gemini"),
+				]) {
+					mkdirSync(dir, { recursive: true });
+				}
+				writeFileSync(join(linuxHome, ".gemini", "settings.json"), "{}\n");
+				const linuxStatuses = inspectHarnessAdapters(linuxHome, "linux");
+				expect(linuxStatuses.filter(s => s.detected).map(s => s.harness)).toEqual([
+					"cursor",
+					"windsurf",
+					"gemini",
+					"qwen",
+					"zed",
+					"vscode",
+					"claude-desktop",
+					"goose",
+					"cline",
+					"roo",
+				]);
+
+				process.env.XDG_CONFIG_HOME = join(root, "xdg");
+				expect(getAdapterSpec("zed").mcpConfigPath?.(linuxHome, "linux")).toBe(join(root, "xdg", "zed", "settings.json"));
+				expect(getAdapterSpec("goose").mcpConfigPath?.(linuxHome, "linux")).toBe(join(root, "xdg", "goose", "config.yaml"));
+			} finally {
+				cleanup();
+			}
+		});
+	});
+});
+
+describe("multi-host install and symmetric uninstall", () => {
+	test("installs all 17 hosts with comments preserved, env channels, skills, and idempotent re-runs", () => {
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"], () => {
+			const { root, cleanup } = tempDir("clue-v2-install-");
+			try {
+				const home = join(root, "home");
+				const clueHome = join(root, "memory");
+				mkdirSync(join(home, ".cursor"), { recursive: true });
+				mkdirSync(join(home, ".claude"), { recursive: true });
+				mkdirSync(join(home, ".codex"), { recursive: true });
+				mkdirSync(join(home, ".config", "zed"), { recursive: true });
+				mkdirSync(join(home, ".config", "goose"), { recursive: true });
+				mkdirSync(join(home, ".config", "Code", "User"), { recursive: true });
+				mkdirSync(join(home, ".qwen"), { recursive: true });
+				writeFileSync(
+					join(home, ".cursor", "mcp.json"),
+					'{\n  // cursor comment\n  "mcpServers": { "other": { "command": "/other", "args": [] } }\n}\n',
+				);
+				writeFileSync(
+					join(home, ".claude.json"),
+					'{\n  // claude comment\n  "mcpServers": { "other": { "command": "/other" } }\n}\n',
+				);
+				writeFileSync(
+					join(home, ".codex", "config.toml"),
+					'# codex comment\n[model]\nname = "gpt-5"\n\n[mcp_servers.other]\ncommand = "/other"\n',
+				);
+				writeFileSync(
+					join(home, ".config", "zed", "settings.json"),
+					'{\n  // zed comment\n  "context_servers": { "other": { "source": "custom", "command": "/other" } }\n}\n',
+				);
+				writeFileSync(join(home, ".config", "goose", "config.yaml"), "# goose comment\nextensions:\n  other:\n    enabled: true\n");
+				writeFileSync(
+					join(home, ".config", "Code", "User", "mcp.json"),
+					'{\n  // vscode comment\n  "servers": { "other": { "type": "stdio", "command": "/other" } }\n}\n',
+				);
+				writeFileSync(join(home, ".qwen", "settings.json"), '{\n  // qwen comment\n  "mcpServers": {}\n}\n');
+
+				for (const target of ADAPTER_TARGETS) {
+					const res = installHarnessAdapter({
+						target,
+						homeDir: home,
+						clueHome,
+						clueBin: "/opt/bin/clue",
+						platform: "linux",
+					});
+					expect(res.ok).toBe(true);
+					if (target === "hermes") {
+						expect(res.manualRequired).toBe(true);
+						expect(res.notes.join("\n")).toContain("config.yaml");
+					}
+				}
+
+				const jsonTargets = [
+					"claude",
+					"cursor",
+					"windsurf",
+					"gemini",
+					"qwen",
+					"zed",
+					"vscode",
+					"claude-desktop",
+					"cline",
+					"roo",
+				] as const;
+				for (const target of jsonTargets) {
+					const spec = getAdapterSpec(target);
+					const configPath = spec.mcpConfigPath?.(home, "linux") ?? "";
+					expect(existsSync(configPath)).toBe(true);
+					const raw = readFileSync(configPath, "utf8");
+					const cfg = readJsonObject(configPath);
+					const rootKey = spec.mcpRootPath?.[0] ?? "mcpServers";
+					const clue = nestedObject(cfg, [rootKey, "clue"]);
+					expect(clue.command).toBe("/opt/bin/clue");
+					expect(clue.args).toEqual(["mcp"]);
+					expect(clue.env.CLUE_HARNESS).toBe(target);
+					expect(clue.env.CLUE_BOOT_CHANNEL).toBe(spec.tier === "hook" ? "hook" : "mcp");
+					expect(clue.env.CLUE_HOME).toBe(clueHome);
+					if (target === "claude" || target === "vscode") expect(clue.type).toBe("stdio");
+					if (target === "zed") expect(clue.source).toBe("custom");
+					if (target === "cursor") {
+						expect(raw).toContain("// cursor comment");
+						expect(nestedObject(cfg, [rootKey, "other"]).command).toBe("/other");
+					}
+					if (target === "claude") {
+						expect(raw).toContain("// claude comment");
+						expect(nestedObject(cfg, [rootKey, "other"]).command).toBe("/other");
+					}
+					if (target === "zed") {
+						expect(raw).toContain("// zed comment");
+						expect(nestedObject(cfg, [rootKey, "other"]).command).toBe("/other");
+					}
+					if (target === "vscode") {
+						expect(raw).toContain("// vscode comment");
+						expect(nestedObject(cfg, [rootKey, "other"]).command).toBe("/other");
+					}
+					if (target === "qwen") expect(raw).toContain("// qwen comment");
+				}
+
+				const agyMcp = readJsonObject(join(home, ".gemini", "config", "plugins", "clue", "mcp_config.json"));
+				expect(agyMcp.mcpServers.clue.env.CLUE_HARNESS).toBe("agy");
+				expect(agyMcp.mcpServers.clue.env.CLUE_BOOT_CHANNEL).toBe("hook");
+
+				const claudeMcp = readJsonObject(join(home, ".claude.json"));
+				expect(claudeMcp.mcpServers.clue.env.CLUE_BOOT_CHANNEL).toBe("hook");
+
+				const codexToml = readFileSync(join(home, ".codex", "config.toml"), "utf8");
+				expect(codexToml).toContain("# codex comment");
+				expect(codexToml).toContain("CLUE_BOOT_CHANNEL = \"hook\"");
+				expect(codexToml).toContain("CLUE_HARNESS = \"codex\"");
+				expect(codexToml).toContain('command = "/opt/bin/clue"');
+				const codexParsed = Bun.TOML.parse(codexToml) as {
+					mcp_servers?: Record<string, { command?: string; env?: Record<string, string> }>;
+				};
+				expect(codexParsed.mcp_servers?.clue?.command).toBe("/opt/bin/clue");
+				expect(codexParsed.mcp_servers?.clue?.env?.CLUE_BOOT_CHANNEL).toBe("hook");
+				expect(codexParsed.mcp_servers?.other?.command).toBe("/other");
+
+				const gooseYaml = readFileSync(join(home, ".config", "goose", "config.yaml"), "utf8");
+				expect(gooseYaml).toContain("# goose comment");
+				expect(gooseYaml).toContain("other:");
+				expect(gooseYaml).toContain("timeout: 300");
+				expect(gooseYaml).toContain('CLUE_HARNESS: "goose"');
+				expect(gooseYaml).toContain('CLUE_BOOT_CHANNEL: "mcp"');
+				expect(gooseYaml).toContain(`CLUE_HOME: ${JSON.stringify(clueHome)}`);
+
+				const genericSkill = join(home, ".agents", "skills", "clue", "SKILL.md");
+				expect(existsSync(genericSkill)).toBe(true);
+				for (const target of ["agy", "claude", "codex", "hermes", "cursor", "windsurf", "gemini", "qwen"] as const) {
+					const skillPath = getAdapterSpec(target).hostSkillPaths(home, "linux")[0] ?? "";
+					expect(skillPath).not.toBe("");
+					expect(existsSync(skillPath)).toBe(true);
+				}
+				expect(existsSync(join(home, ".omp", "agent", "extensions", "clue-memory.ts"))).toBe(true);
+				expect(existsSync(join(home, ".pi", "agent", "extensions", "clue-memory.ts"))).toBe(true);
+				expect(existsSync(join(home, ".config", "opencode", "plugins", "clue-memory.js"))).toBe(true);
+
+				// Never auto-writes memory files or AGENTS/CLAUDE files into user project/home.
+				for (const name of ["AGENTS.md", "CLAUDE.md", "CORE.md"]) {
+					expect(existsSync(join(home, name))).toBe(false);
+					expect(existsSync(join(root, name))).toBe(false);
+				}
+
+				for (const target of jsonTargets) {
+					const res = installHarnessAdapter({
+						target,
+						homeDir: home,
+						clueHome,
+						clueBin: "/opt/bin/clue",
+						platform: "linux",
+					});
+					expect(res.ok).toBe(true);
+					expect(res.changes.some(change => change.startsWith("backup "))).toBe(false);
+					expect(res.changes.some(change => change.includes("clue MCP"))).toBe(false);
+				}
+				for (const target of ["goose", "codex"] as const) {
+					const res = installHarnessAdapter({
+						target,
+						homeDir: home,
+						clueHome,
+						clueBin: "/opt/bin/clue",
+						platform: "linux",
+					});
+					expect(res.ok).toBe(true);
+					expect(res.changes.some(change => change.startsWith("backup "))).toBe(false);
+					expect(res.changes.some(change => change.includes("clue MCP"))).toBe(false);
+				}
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
+	test("uninstall surgically removes clue artifacts, keeps user hooks/config/comments, and skips hand-written files or symlink skills", () => {
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"], () => {
+			const { root, cleanup } = tempDir("clue-v2-uninstall-");
+			try {
+				const home = join(root, "home");
+				const clueHome = join(root, "memory");
+				mkdirSync(join(home, ".claude"), { recursive: true });
+				mkdirSync(join(home, ".codex"), { recursive: true });
+				mkdirSync(join(home, ".cursor"), { recursive: true });
+				mkdirSync(join(home, ".config", "zed"), { recursive: true });
+				mkdirSync(join(home, ".config", "goose"), { recursive: true });
+				mkdirSync(join(home, ".config", "Code", "User"), { recursive: true });
+
+				writeFileSync(
+					join(home, ".claude", "settings.json"),
+					JSON.stringify({
+						hooks: { Stop: [{ hooks: [{ type: "command", command: "echo user-stop" }] }] },
+					}),
+				);
+				writeFileSync(
+					join(home, ".claude.json"),
+					'{\n  // claude comment\n  "mcpServers": { "other": { "command": "/other" } }\n}\n',
+				);
+				writeFileSync(
+					join(home, ".codex", "hooks.json"),
+					JSON.stringify({
+						hooks: {
+							Stop: [{ hooks: [{ type: "command", command: "echo codex-user" }] }],
+						},
+					}),
+				);
+				writeFileSync(
+					join(home, ".codex", "config.toml"),
+					'# keep codex comment\n[model]\nname = "gpt-5"\n\n[mcp_servers.other]\ncommand = "/other"\n',
+				);
+				writeFileSync(
+					join(home, ".cursor", "mcp.json"),
+					'{\n  // cursor comment\n  "mcpServers": { "other": { "command": "/other" } }\n}\n',
+				);
+				writeFileSync(
+					join(home, ".config", "zed", "settings.json"),
+					'{\n  // zed comment\n  "context_servers": { "other": { "source": "custom", "command": "/other" } }\n}\n',
+				);
+				writeFileSync(join(home, ".config", "goose", "config.yaml"), "# goose comment\nextensions:\n  other:\n    enabled: true\n");
+				writeFileSync(
+					join(home, ".config", "Code", "User", "mcp.json"),
+					'{\n  // vscode comment\n  "servers": { "other": { "type": "stdio", "command": "/other" } }\n}\n',
+				);
+
+				// Symlinked host skill must never be overwritten or deleted.
+				const externalSkill = join(root, "external-skill.md");
+				writeFileSync(externalSkill, "managed by user\n");
+				mkdirSync(join(home, ".cursor", "skills", "clue"), { recursive: true });
+				const cursorSkillLink = join(home, ".cursor", "skills", "clue", "SKILL.md");
+				symlinkSync(externalSkill, cursorSkillLink);
+
+				for (const target of ADAPTER_TARGETS) {
+					installHarnessAdapter({ target, homeDir: home, clueHome, clueBin: "/opt/bin/clue", platform: "linux" });
+				}
+				const ompExtDir = join(home, ".omp", "agent", "extensions");
+				writeFileSync(join(ompExtDir, "custom-clue.ts"), "// hand written\nimport { buildBootSnapshot } from 'user';\n");
+				expect(lstatSync(cursorSkillLink).isSymbolicLink()).toBe(true);
+
+				// Dry run leaves files untouched.
+				const cursorPath = join(home, ".cursor", "mcp.json");
+				const cursorBefore = readFileSync(cursorPath, "utf8");
+				const dry = uninstallHarnessAdapter({ target: "cursor", homeDir: home, platform: "linux", dryRun: true });
+				expect(dry.ok).toBe(true);
+				expect(dry.changes.length).toBeGreaterThan(0);
+				expect(readFileSync(cursorPath, "utf8")).toBe(cursorBefore);
+
+				const results = new Map<string, UninstallResult>();
+				for (const target of ADAPTER_TARGETS) {
+					const res = uninstallHarnessAdapter({ target, homeDir: home, platform: "linux" });
+					expect(res.ok).toBe(true);
+					results.set(target, res);
+				}
+
+				const claudeSettings = readJsonObject(join(home, ".claude", "settings.json"));
+				expect(claudeSettings.hooks.Stop[0].hooks[0].command).toBe("echo user-stop");
+				expect(JSON.stringify(claudeSettings)).not.toContain("clue hook");
+
+				const claudeMcpRaw = readFileSync(join(home, ".claude.json"), "utf8");
+				expect(claudeMcpRaw).toContain("// claude comment");
+				const claudeMcp = parseJsonc(claudeMcpRaw) as JsonObject;
+				expect(claudeMcp.mcpServers.clue).toBeUndefined();
+				expect(claudeMcp.mcpServers.other.command).toBe("/other");
+
+				const codexHooks = readJsonObject(join(home, ".codex", "hooks.json"));
+				expect(codexHooks.hooks.Stop[0].hooks[0].command).toBe("echo codex-user");
+				expect(JSON.stringify(codexHooks)).not.toContain("clue hook");
+				const codexToml = readFileSync(join(home, ".codex", "config.toml"), "utf8");
+				expect(codexToml).toContain("# keep codex comment");
+				const codexParsed = Bun.TOML.parse(codexToml) as {
+					model?: { name?: string };
+					mcp_servers?: Record<string, { command?: string }>;
+				};
+				expect(codexParsed.model?.name).toBe("gpt-5");
+				expect(codexParsed.mcp_servers?.clue).toBeUndefined();
+				expect(codexParsed.mcp_servers?.other?.command).toBe("/other");
+
+				const cursorRaw = readFileSync(cursorPath, "utf8");
+				expect(cursorRaw).toContain("// cursor comment");
+				const cursorCfg = parseJsonc(cursorRaw) as JsonObject;
+				expect(cursorCfg.mcpServers.clue).toBeUndefined();
+				expect(cursorCfg.mcpServers.other.command).toBe("/other");
+				expect(lstatSync(cursorSkillLink).isSymbolicLink()).toBe(true);
+				expect(readFileSync(externalSkill, "utf8")).toBe("managed by user\n");
+				expect(results.get("cursor")?.notes.join("\n")).toContain("symlink");
+
+				const zedRaw = readFileSync(join(home, ".config", "zed", "settings.json"), "utf8");
+				expect(zedRaw).toContain("// zed comment");
+				const zedCfg = parseJsonc(zedRaw) as JsonObject;
+				expect(zedCfg.context_servers.clue).toBeUndefined();
+				expect(zedCfg.context_servers.other.command).toBe("/other");
+
+				const vscodeRaw = readFileSync(join(home, ".config", "Code", "User", "mcp.json"), "utf8");
+				expect(vscodeRaw).toContain("// vscode comment");
+				const vscodeCfg = parseJsonc(vscodeRaw) as JsonObject;
+				expect(vscodeCfg.servers.clue).toBeUndefined();
+				expect(vscodeCfg.servers.other.command).toBe("/other");
+
+				const gooseRaw = readFileSync(join(home, ".config", "goose", "config.yaml"), "utf8");
+				expect(gooseRaw).toContain("# goose comment");
+				expect(gooseRaw).toContain("other:");
+				expect(gooseRaw).not.toMatch(/^\s+clue:/m);
+
+				expect(existsSync(join(home, ".gemini", "config", "plugins", "clue"))).toBe(false);
+				for (const target of ["gemini", "windsurf", "qwen", "zed", "vscode", "claude-desktop", "goose", "cline", "roo"] as const) {
+					const configPath = getAdapterSpec(target).mcpConfigPath?.(home, "linux") ?? "";
+					if (!existsSync(configPath)) continue;
+					const raw = readFileSync(configPath, "utf8");
+					if (target === "goose") expect(raw).not.toMatch(/^\s+clue:/m);
+					else {
+						const cfg = parseJsonc(raw) as JsonObject;
+						const rootKey = getAdapterSpec(target).mcpRootPath?.[0] ?? "mcpServers";
+						expect(cfg[rootKey]?.clue).toBeUndefined();
+					}
+				}
+
+				expect(existsSync(join(home, ".hermes", "skills", "clue", "SKILL.md"))).toBe(false);
+				expect(results.get("hermes")?.notes.join("\n")).toContain("config.yaml");
+
+				// Generated OMP/pi/opencode files are removed; unrelated hand-written files survive.
+				expect(existsSync(join(ompExtDir, "clue-memory.ts"))).toBe(false);
+				expect(existsSync(join(ompExtDir, "custom-clue.ts"))).toBe(true);
+				expect(existsSync(join(home, ".pi", "agent", "extensions", "clue-memory.ts"))).toBe(false);
+				expect(existsSync(join(home, ".config", "opencode", "plugins", "clue-memory.js"))).toBe(false);
+
+				// Shared generic skill goes away once no harness remains wired.
+				expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(false);
+
+				// A hand-written file with the generated filename must never be deleted.
+				const guard = tempDir("clue-v2-uninstall-guard-");
+				try {
+					const guardHome = join(guard.root, "home");
+					const guardDir = join(guardHome, ".omp", "agent", "extensions");
+					mkdirSync(guardDir, { recursive: true });
+					const handWritten = join(guardDir, "clue-memory.ts");
+					writeFileSync(handWritten, "// hand written\n");
+					const resGuard = uninstallHarnessAdapter({ target: "omp", homeDir: guardHome, platform: "linux" });
+					expect(resGuard.ok).toBe(true);
+					expect(resGuard.changes.length).toBe(0);
+					expect(resGuard.notes.join("\n")).toContain("unmanaged");
+					expect(existsSync(handWritten)).toBe(true);
+				} finally {
+					guard.cleanup();
+				}
+			} finally {
+				cleanup();
+			}
+		});
+	});
+});
+
+describe("setup filtering, digest, config & invoker additions", () => {
+	test("setup supports --targets/--skip and verifies MCP-only hosts", () => {
+		const { root, cleanup } = tempDir("clue-v2-setup-");
+		try {
+			const home = join(root, "home");
+			const memory = join(root, "memory");
+			mkdirSync(join(home, ".claude"), { recursive: true });
+			mkdirSync(join(home, ".cursor"), { recursive: true });
+
+			const first = runCli(["setup", "--targets", "cursor", "--json"], { home, memory, cwd: root });
+			expect(first.status).toBe(0);
+			const report = JSON.parse(first.stdout) as {
+				ok: boolean;
+				adapters: Array<{ harness: string; status: string }>;
+			};
+			expect(report.ok).toBe(true);
+			expect(report.adapters.map(item => item.harness)).toEqual(["cursor"]);
+			expect(report.adapters[0]!.status).toBe("verified");
+			expect(existsSync(join(home, ".cursor", "mcp.json"))).toBe(true);
+			expect(existsSync(join(home, ".claude", "settings.json"))).toBe(false);
+			expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(true);
+			expect(existsSync(join(home, "CORE.md"))).toBe(false);
+			expect(existsSync(join(memory, "CORE.md"))).toBe(false);
+			expect(existsSync(join(root, "AGENTS.md"))).toBe(false);
+			expect(existsSync(join(root, "CLAUDE.md"))).toBe(false);
+
+			const second = runCli(["setup", "--targets", "claude,cursor", "--skip", "claude", "--json"], { home, memory, cwd: root });
+			expect(second.status).toBe(0);
+			const report2 = JSON.parse(second.stdout) as {
+				ok: boolean;
+				adapters: Array<{ harness: string; status: string }>;
+			};
+			expect(report2.ok).toBe(true);
+			expect(report2.adapters.map(item => item.harness)).toEqual(["cursor"]);
+			expect(report2.adapters[0]!.status).toBe("verified");
+			expect(existsSync(join(home, ".claude", "settings.json"))).toBe(false);
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("clue digest writes a sanitized global-pinned summary, respects clean mode, and honors --out", () => {
+		const { root, cleanup } = tempDir("clue-v2-digest-");
+		try {
+			const home = join(root, "home");
+			const memory = join(root, "memory");
+			mkdirSync(home, { recursive: true });
+
+			const remember = (args: string[]) => runCli(args, { home, memory, cwd: root });
+			expect(
+				remember([
+					"remember",
+					"--kind",
+					"preference",
+					"--scope",
+					"global",
+					"--title",
+					"全局置顶摘要",
+					"--body",
+					"GLOBAL_PINNED_BODY_9f3a",
+					"--pinned",
+					"--json",
+				]).status,
+			).toBe(0);
+			expect(
+				remember([
+					"remember",
+					"--kind",
+					"decision",
+					"--scope",
+					"global",
+					"--title",
+					"全局普通条目",
+					"--body",
+					"GLOBAL_UNPINNED_BODY_9f3a",
+					"--json",
+				]).status,
+			).toBe(0);
+			expect(
+				remember([
+					"remember",
+					"--kind",
+					"pitfall",
+					"--scope",
+					"demo",
+					"--title",
+					"项目置顶条目",
+					"--body",
+					"PROJECT_PINNED_BODY_9f3a",
+					"--pinned",
+					"--json",
+				]).status,
+			).toBe(0);
+
+			const digest = runCli(["digest", "--json"], { home, memory, cwd: root });
+			expect(digest.status).toBe(0);
+			const parsed = JSON.parse(digest.stdout) as { ok: boolean; path: string; mode: string; memoryCount: number };
+			expect(parsed.ok).toBe(true);
+			expect(parsed.path).toBe(join(memory, "CORE.md"));
+			expect(parsed.mode).toBe("normal");
+			expect(parsed.memoryCount).toBe(1);
+			const content = readFileSync(parsed.path, "utf8");
+			expect(content).toContain("GLOBAL_PINNED_BODY_9f3a");
+			expect(content).not.toContain("GLOBAL_UNPINNED_BODY_9f3a");
+			expect(content).not.toContain("PROJECT_PINNED_BODY_9f3a");
+			expect(content).toContain("使用指引");
+			expect(content).toContain("memory_get");
+			expect(readFileSync(join(memory, ".gitignore"), "utf8")).toContain("CORE.md");
+			expect(existsSync(join(root, "AGENTS.md"))).toBe(false);
+			expect(existsSync(join(root, "CLAUDE.md"))).toBe(false);
+			expect(existsSync(join(home, "AGENTS.md"))).toBe(false);
+			expect(existsSync(join(home, "CLAUDE.md"))).toBe(false);
+
+			const cleanDigest = runCli(["digest", "--json"], { home, memory, cwd: root, extraEnv: { CLUE_MODE: "clean" } });
+			expect(cleanDigest.status).toBe(0);
+			const cleanParsed = JSON.parse(cleanDigest.stdout) as { mode: string; memoryCount: number; path: string };
+			expect(cleanParsed.mode).toBe("clean");
+			expect(cleanParsed.memoryCount).toBe(0);
+			const cleanContent = readFileSync(cleanParsed.path, "utf8");
+			expect(cleanContent).not.toContain("GLOBAL_PINNED_BODY_9f3a");
+			expect(cleanContent).toContain("CLUE_MODE=clean");
+
+			const customOut = join(root, "out", "custom-core.md");
+			const custom = runCli(["digest", "--out", customOut, "--json"], { home, memory, cwd: root });
+			expect(custom.status).toBe(0);
+			const customParsed = JSON.parse(custom.stdout) as { path: string };
+			expect(customParsed.path).toBe(customOut);
+			expect(readFileSync(customOut, "utf8")).toContain("GLOBAL_PINNED_BODY_9f3a");
+			expect(existsSync(join(root, "AGENTS.md"))).toBe(false);
+			expect(existsSync(join(root, "CLAUDE.md"))).toBe(false);
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("CLI uninstall supports single targets, --dry-run, and --all", () => {
+		const { root, cleanup } = tempDir("clue-v2-cli-uninstall-");
+		try {
+			const home = join(root, "home");
+			const memory = join(root, "memory");
+			mkdirSync(home, { recursive: true });
+			const cursorDir = join(home, ".cursor");
+			mkdirSync(cursorDir, { recursive: true });
+			writeFileSync(
+				join(cursorDir, "mcp.json"),
+				'{\n  // cursor comment\n  "mcpServers": { "other": { "command": "/other" } }\n}\n',
+			);
+			expect(installHarnessAdapter({ target: "cursor", homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: process.platform }).ok).toBe(true);
+			expect(installHarnessAdapter({ target: "zed", homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: "linux" }).ok).toBe(true);
+
+			const dry = runCli(["uninstall", "cursor", "--dry-run"], { home, memory, cwd: root });
+			expect(dry.status).toBe(0);
+			expect(dry.stdout).toContain("[DRY-RUN]");
+			expect(readFileSync(join(cursorDir, "mcp.json"), "utf8")).toContain('"clue"');
+
+			const all = runCli(["uninstall", "--all"], { home, memory, cwd: root });
+			expect(all.status).toBe(0);
+			const cursorCfg = parseJsonc(readFileSync(join(cursorDir, "mcp.json"), "utf8")) as JsonObject;
+			expect(cursorCfg.mcpServers.clue).toBeUndefined();
+			expect(cursorCfg.mcpServers.other.command).toBe("/other");
+			expect(readFileSync(join(cursorDir, "mcp.json"), "utf8")).toContain("// cursor comment");
+			expect(JSON.stringify(readJsonObject(join(home, ".config", "zed", "settings.json")))).not.toContain('"clue"');
+			expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(false);
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("config parses recall.customSources safely, includes CORE.md in gitignore, detects new invokers, and treats new config dirs as internal", () => {
+		const { root, cleanup } = tempDir("clue-v2-config-");
+		try {
+			writeFileSync(
+				join(root, "clue.config.json"),
+				JSON.stringify({
+					recall: {
+						customSources: [
+							{ name: "aider", format: "markdown-turns", paths: ["~/notes/**/*.md"], project: "demo" },
+							{
+								name: "jsonl",
+								format: "jsonl",
+								paths: ["~/logs/*.jsonl", "  "],
+								roleField: "message.role",
+								contentField: "message.content",
+								timestampField: "ts",
+								cwdField: "cwd",
+							},
+							{ name: "", format: "jsonl", paths: ["~/x"] },
+							{ name: "badformat", format: "xml", paths: ["~/x"] },
+							{ name: "nopaths", format: "jsonl", paths: [] },
+							"garbage",
+						],
+					},
+				}),
+			);
+			const config = loadClueConfig(root);
+			expect(config.recall.customSources).toEqual([
+				{ name: "aider", format: "markdown-turns", paths: ["~/notes/**/*.md"], project: "demo" },
+				{
+					name: "jsonl",
+					format: "jsonl",
+					paths: ["~/logs/*.jsonl"],
+					roleField: "message.role",
+					contentField: "message.content",
+					timestampField: "ts",
+					cwdField: "cwd",
+				},
+			]);
+			const emptyDir = join(root, "empty");
+			mkdirSync(emptyDir);
+			expect(loadClueConfig(emptyDir).recall.customSources).toEqual([]);
+			expect(GITIGNORE_LINES).toContain("CORE.md");
+
+			const fakeHome = join(root, "home");
+			expect(isHarnessInternalDir(join(fakeHome, ".cursor"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, ".qwen"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, ".codeium", "windsurf"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, ".config", "zed"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, ".config", "goose"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, ".agents"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, "workspace", "demo"), fakeHome)).toBe(false);
+
+			const detectionKeys = [
+				"CLUE_HARNESS",
+				"ANTIGRAVITY_AGENT",
+				"ANTIGRAVITY_CONVERSATION_ID",
+				"ANTIGRAVITY_APP_DATA_DIR",
+				"AGY_CLI_DISABLE_AUTO_UPDATE",
+				"OMPCODE",
+				"PI_SESSION_ID",
+				"PI_SESSION_FILE",
+				"CLAUDECODE",
+				"CODEX_THREAD_ID",
+				"CODEX_SANDBOX",
+				"CODEX_MANAGED_BY_NPM",
+				"OPENCODE",
+				"HERMES_SESSION_ID",
+				"HERMES_HOME",
+				"CURSOR_TRACE_ID",
+				"CURSOR_AGENT",
+				"WINDSURF_SESSION",
+				"CODEIUM_EDITOR",
+				"GEMINI_CLI",
+				"QWEN_CODE",
+				"ZED_TERM",
+				"ZED_ENVIRONMENT",
+				"GOOSE_SESSION",
+				"GOOSE_PROVIDER",
+				"CLINE_TASK_ID",
+				"ROO_CODE",
+				"VSCODE_PID",
+			];
+			withoutEnv(detectionKeys, () => {
+				const cases: Array<[string, string]> = [
+					["CURSOR_TRACE_ID", "cursor"],
+					["CURSOR_AGENT", "cursor"],
+					["WINDSURF_SESSION", "windsurf"],
+					["CODEIUM_EDITOR", "windsurf"],
+					["GEMINI_CLI", "gemini"],
+					["QWEN_CODE", "qwen"],
+					["ZED_TERM", "zed"],
+					["ZED_ENVIRONMENT", "zed"],
+					["GOOSE_SESSION", "goose"],
+					["GOOSE_PROVIDER", "goose"],
+					["CLINE_TASK_ID", "cline"],
+					["ROO_CODE", "roo"],
+					["VSCODE_PID", "vscode"],
+				];
+				for (const [key, expected] of cases) {
+					process.env[key] = "1";
+					expect(detectInvoker().harness).toBe(expected);
+					delete process.env[key];
+				}
+
+				// Existing 7-harness priority and explicit CLUE_HARNESS remain intact.
+				process.env.CLAUDECODE = "1";
+				process.env.CURSOR_TRACE_ID = "1";
+				expect(detectInvoker().harness).toBe("claude");
+				delete process.env.CLAUDECODE;
+				expect(detectInvoker().harness).toBe("cursor");
+				process.env.CLUE_HARNESS = "custom-explicit";
+				expect(detectInvoker().harness).toBe("custom-explicit");
+			});
+		} finally {
+			cleanup();
+		}
+	});
+});

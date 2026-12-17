@@ -17,7 +17,13 @@ const HARNESS_INTERNAL_SUBDIRS = [
 	".hermes",
 	".omp",
 	".pi",
+	".cursor",
+	".qwen",
+	join(".codeium", "windsurf"),
 	join(".config", "opencode"),
+	join(".config", "zed"),
+	join(".config", "goose"),
+	".agents",
 	join(".local", "share", "clue"),
 ] as const;
 

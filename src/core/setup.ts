@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { inspectHarnessAdapters, type InstallTarget } from "../adapters/status.ts";
-import { installHarnessAdapter } from "../adapters/install.ts";
+import { installHarnessAdapter, type InstallResult } from "../adapters/install.ts";
 import { indexRecallSessions, type IndexSummary } from "../recall/store.ts";
 import { getCluePaths, loadClueConfig, type ClueConfig, type CluePaths } from "./config.ts";
 import { ensureClueStorage } from "./storage.ts";
@@ -45,6 +45,8 @@ export interface SetupOptions {
 	bin?: string;
 	dryRun?: boolean;
 	strict?: boolean;
+	targets?: InstallTarget[];
+	skip?: InstallTarget[];
 }
 
 function validateBriefs(paths: CluePaths): string | null {
@@ -167,16 +169,31 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 		return report;
 	}
 
-	const detected = inspectHarnessAdapters(homeDir).filter(adapter => adapter.detected);
+	const targetFilter = options.targets ? new Set(options.targets) : null;
+	const skipFilter = new Set(options.skip ?? []);
+	const detected = inspectHarnessAdapters(homeDir).filter(
+		adapter =>
+			adapter.detected &&
+			(!targetFilter || targetFilter.has(adapter.harness)) &&
+			!skipFilter.has(adapter.harness),
+	);
 	if (options.dryRun) {
 		for (const adapter of detected) {
 			try {
 				const applied = installHarnessAdapter({ target: adapter.harness, clueBin: options.bin, homeDir, clueHome: config.home, dryRun: true });
-				const manual = applied.notes.some(note => note.includes("Add to ~/.hermes/config.yaml")) && !adapter.hookWired;
-				const duplicateWarning = applied.notes.some(note => note.includes("double-inject memory"));
-				const staleGuard = adapter.detail.includes("obsolete guard hook");
+				const manual = applied.manualRequired === true && !adapter.wired;
+				const duplicateWarning = (applied.duplicateExtensions?.length ?? 0) > 0;
+				const staleGuard = adapter.warnings.includes("stale-guard-hook");
 				const status = !applied.ok || duplicateWarning || staleGuard ? "failed" : manual && options.strict ? "manual" : "planned";
-				const detail = !applied.ok ? "安装预检失败" : duplicateWarning ? "检测到其他 clue 扩展，可能重复注入" : staleGuard ? "存在已废弃的 guard Hook" : manual && options.strict ? "需要手动配置 Hermes Hook" : "预检通过，计划写入";
+				const detail = !applied.ok
+					? "安装预检失败"
+					: duplicateWarning
+						? "检测到其他 clue 扩展，可能重复注入"
+						: staleGuard
+							? "存在已废弃的 guard Hook"
+							: manual && options.strict
+								? "需要手动配置 Hermes Hook"
+								: "预检通过，计划写入";
 				report.adapters.push({ harness: adapter.harness, status, detail, changes: applied.changes, notes: applied.notes });
 			} catch (error) {
 				report.adapters.push({ harness: adapter.harness, status: "failed", detail: error instanceof Error ? error.message : String(error), changes: [], notes: [] });
@@ -204,10 +221,12 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 	}
 
 	const failedAdapters: SetupAdapterResult[] = [];
+	const appliedByHarness = new Map<InstallTarget, InstallResult>();
 	for (const adapter of detected) {
 		try {
 			const applied = installHarnessAdapter({ target: adapter.harness, clueBin: options.bin, homeDir, clueHome: config.home });
-			const manual = applied.notes.some(note => note.includes("Add to ~/.hermes/config.yaml"));
+			appliedByHarness.set(adapter.harness, applied);
+			const manual = applied.manualRequired === true;
 			const result: SetupAdapterResult = {
 				harness: adapter.harness,
 				status: !applied.ok ? "failed" : manual ? "manual" : "applied",
@@ -234,19 +253,31 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 			continue;
 		}
 		if (result.status === "failed") continue;
-		if (result.harness === "hermes" && !status.hookWired) {
+		if (result.harness === "hermes" && status.hookWired !== true) {
 			result.status = "manual";
 			result.detail = "技能已安装；请按提示手动添加 Hermes Hook";
 			continue;
 		}
-		const extensionDuplicate = (result.harness === "omp" || result.harness === "pi") &&
+		const applied = appliedByHarness.get(result.harness);
+		const extensionDuplicate =
+			(result.harness === "omp" || result.harness === "pi") &&
 			existsSync(join(homeDir, `.${result.harness}`, "agent", "extensions", "clue-memory.ts")) &&
 			existsSync(join(homeDir, `.${result.harness}`, "agent", "extensions", "clue-memory.js"));
-		const duplicateWarning = result.notes.some(note => note.includes("double-inject memory"));
-		const staleGuard = status.detail.includes("obsolete guard hook");
-		if (!status.hookWired || !status.skillWired || status.mcpWired === false || extensionDuplicate || duplicateWarning || staleGuard) {
+		const duplicateWarning = (applied?.duplicateExtensions?.length ?? 0) > 0;
+		const staleGuard = status.warnings.includes("stale-guard-hook");
+		const isMcpOnly = status.tier === "mcp-only";
+		const wiredAndWiredPrereqs = isMcpOnly
+			? status.wired
+			: status.wired && status.skillWired === true && status.mcpWired !== false;
+		if (!wiredAndWiredPrereqs || extensionDuplicate || duplicateWarning || staleGuard) {
 			result.status = "failed";
-			result.detail = extensionDuplicate ? "同时存在 .ts 和 .js 扩展，可能重复注入" : duplicateWarning ? "检测到其他 clue 扩展，可能重复注入" : staleGuard ? "存在已废弃的 guard Hook，请重新安装" : status.detail;
+			result.detail = extensionDuplicate
+				? "同时存在 .ts 和 .js 扩展，可能重复注入"
+				: duplicateWarning
+					? "检测到其他 clue 扩展，可能重复注入"
+					: staleGuard
+						? "存在已废弃的 guard Hook，请重新安装"
+						: status.detail;
 			failedAdapters.push(result);
 		} else {
 			result.status = "verified";

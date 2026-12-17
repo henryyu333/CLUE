@@ -39,6 +39,24 @@ export interface ProjectWorkflowRule {
 	briefSkipSlots?: readonly BriefSlot[];
 }
 
+export interface CustomRecallSource {
+	name: string;
+	format: "markdown-turns" | "jsonl";
+	/** Paths support ~/ expansion and globs (e.g. **\/*.md) or concrete files/directories. */
+	paths: readonly string[];
+	/** jsonl field names (default: role, content, timestamp, cwd). */
+	roleField?: string;
+	contentField?: string;
+	timestampField?: string;
+	cwdField?: string;
+	/** Optional fixed project attribution. */
+	project?: string;
+}
+
+export interface ClueRecallConfig {
+	customSources: readonly CustomRecallSource[];
+}
+
 export interface ClueConfig {
 	home: string;
 	limits: ClueLimits;
@@ -53,6 +71,7 @@ export interface ClueConfig {
 	dreamModelAllowlist: readonly string[];
 	/** Optional user-defined bilingual synonym groups for query expansion (`term -> peers`). */
 	synonyms: Readonly<Record<string, readonly string[]>>;
+	recall: ClueRecallConfig;
 }
 
 export interface CluePaths {
@@ -115,6 +134,7 @@ export const GITIGNORE_LINES = [
 	".recall.lock/",
 	".stats.lock/",
 	".unpack-manifests/",
+	"CORE.md",
 ];
 
 export function resolveClueHome(explicitHome?: string): string {
@@ -183,6 +203,15 @@ export function detectInvoker(): InvokerInfo {
 	else if (env.CODEX_THREAD_ID || env.CODEX_SANDBOX || env.CODEX_MANAGED_BY_NPM) harness = "codex";
 	else if (env.OPENCODE) harness = "opencode";
 	else if (env.HERMES_SESSION_ID || env.HERMES_HOME) harness = "hermes";
+	else if (env.CURSOR_TRACE_ID || env.CURSOR_AGENT) harness = "cursor";
+	else if (env.WINDSURF_SESSION || env.CODEIUM_EDITOR) harness = "windsurf";
+	else if (env.GEMINI_CLI) harness = "gemini";
+	else if (env.QWEN_CODE) harness = "qwen";
+	else if (env.ZED_TERM || env.ZED_ENVIRONMENT) harness = "zed";
+	else if (env.GOOSE_SESSION || env.GOOSE_PROVIDER) harness = "goose";
+	else if (env.CLINE_TASK_ID) harness = "cline";
+	else if (env.ROO_CODE) harness = "roo";
+	else if (env.VSCODE_PID) harness = "vscode";
 	const session = (
 		env.CLUE_SESSION ??
 		env.ANTIGRAVITY_CONVERSATION_ID ??
@@ -207,6 +236,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 	let projectAliases: Record<string, string> = {};
 	let dreamModelAllowlist: readonly string[] = [];
 	let synonyms: Record<string, readonly string[]> = {};
+	let customSources: CustomRecallSource[] = [];
 
 	if (existsSync(configFile)) {
 		try {
@@ -220,6 +250,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 				projectAliases: Record<string, string>;
 				dreamModelAllowlist: string[];
 				synonyms: Record<string, string[]>;
+				recall: { customSources?: unknown };
 			}>;
 			if (raw.limits && typeof raw.limits === "object") {
 				const validated: Partial<ClueLimits> = {};
@@ -275,6 +306,26 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 					if (cleanVals.length > 0) synonyms[cleanK] = cleanVals;
 				}
 			}
+			if (raw.recall && typeof raw.recall === "object" && !Array.isArray(raw.recall) && Array.isArray(raw.recall.customSources)) {
+				for (const item of raw.recall.customSources) {
+					if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+					const rec = item as Record<string, unknown>;
+					const name = typeof rec.name === "string" ? rec.name.trim() : "";
+					const format = rec.format === "markdown-turns" || rec.format === "jsonl" ? rec.format : null;
+					if (!name || !format || !Array.isArray(rec.paths)) continue;
+					const paths = rec.paths
+						.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+						.map(p => p.trim());
+					if (paths.length === 0) continue;
+					const source: CustomRecallSource = { name, format, paths };
+					if (typeof rec.roleField === "string" && rec.roleField.trim()) source.roleField = rec.roleField.trim();
+					if (typeof rec.contentField === "string" && rec.contentField.trim()) source.contentField = rec.contentField.trim();
+					if (typeof rec.timestampField === "string" && rec.timestampField.trim()) source.timestampField = rec.timestampField.trim();
+					if (typeof rec.cwdField === "string" && rec.cwdField.trim()) source.cwdField = rec.cwdField.trim();
+					if (typeof rec.project === "string" && rec.project.trim()) source.project = rec.project.trim();
+					customSources.push(source);
+				}
+			}
 		} catch {
 			// Fall back cleanly to defaults if user config JSON is malformed
 		}
@@ -291,6 +342,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 		projectAliases,
 		dreamModelAllowlist,
 		synonyms,
+		recall: { customSources },
 	};
 }
 

@@ -40,7 +40,7 @@ function staleHarnesses(paths: CluePaths): string[] {
 	const seen = readHarnessSeen(paths);
 	if (Object.keys(seen).length === 0) return [];
 	const latest = new Map(getRecallSources(paths.recallDbPath).map(s => [s.harness, s.latestActiveUpdated]));
-	const wired = new Set(inspectHarnessAdapters().filter(a => a.detected && a.hookWired).map(a => a.harness as string));
+	const wired = new Set(inspectHarnessAdapters().filter(a => a.detected && a.wired).map(a => a.harness as string));
 	const out: string[] = [];
 	for (const [harness, lastSeen] of Object.entries(seen)) {
 		const newest = latest.get(harness);

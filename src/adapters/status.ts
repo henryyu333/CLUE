@@ -1,160 +1,250 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { hasYamlUncommentedPattern, isRecord, parseJsonc, readTomlTableSection, stripYamlComments } from "./patchers.ts";
+import {
+	ADAPTER_TARGETS,
+	genericSkillPath,
+	getAdapterSpec,
+	type AdapterTier,
+	type InstallTarget,
+} from "./registry.ts";
 
-export const ADAPTER_TARGETS = ["agy", "claude", "codex", "hermes", "omp", "pi", "opencode"] as const;
-export type InstallTarget = (typeof ADAPTER_TARGETS)[number];
+export { ADAPTER_TARGETS, type AdapterTier, type InstallTarget } from "./registry.ts";
 
 export interface HarnessAdapterStatus {
 	harness: InstallTarget;
+	tier: AdapterTier;
 	detected: boolean;
-	hookWired: boolean;
-	skillWired: boolean;
+	hookWired: boolean | null;
+	skillWired: boolean | null;
 	mcpWired: boolean | null;
 	nativeMemoryDisabled: boolean | null;
+	warnings: string[];
+	wired: boolean;
 	detail: string;
 }
 
+const CLUE_HOOK_PATTERN = /\bclue(?:\.(?:exe|cmd))?\\?["']?\s+hook\b|[/\\]cli\.ts\\?["']?\s+hook\b/i;
+const CLUE_GUARD_PATTERN = /\bclue(?:\.(?:exe|cmd))?\\?["']?\s+hook\s+guard\b|[/\\]cli\.ts\\?["']?\s+hook\s+guard\b/i;
+
 export function isClueHook(command: string): boolean {
-	return /\bclue(?:\.(?:exe|cmd))?\\?["']?\s+hook\b/i.test(command) || /[/\\]cli\.ts\\?["']?\s+hook\b/i.test(command);
+	return CLUE_HOOK_PATTERN.test(command);
 }
 
 export function isClueGuardHook(command: string): boolean {
-	return /\bclue(?:\.(?:exe|cmd))?\\?["']?\s+hook\s+guard\b/i.test(command) || /[/\\]cli\.ts\\?["']?\s+hook\s+guard\b/i.test(command);
+	return CLUE_GUARD_PATTERN.test(command);
 }
 
-function fileContains(path: string, needle: string): boolean {
+function readText(path: string): string | null {
 	try {
-		return existsSync(path) && readFileSync(path, "utf8").includes(needle);
+		return existsSync(path) ? readFileSync(path, "utf8") : null;
 	} catch {
-		return false;
+		return null;
 	}
 }
 
 function fileHasClueHook(path: string): boolean {
-	try {
-		return isClueHook(readFileSync(path, "utf8"));
-	} catch {
-		return false;
-	}
+	const raw = readText(path);
+	return raw !== null && isClueHook(raw);
 }
 
 function fileHasClueGuardHook(path: string): boolean {
+	const raw = readText(path);
+	return raw !== null && isClueGuardHook(raw);
+}
+
+function jsonHasClueServer(path: string, rootPath: readonly string[]): boolean {
+	const raw = readText(path);
+	if (raw === null) return false;
 	try {
-		return isClueGuardHook(readFileSync(path, "utf8"));
+		let cur: unknown = parseJsonc(raw);
+		for (const seg of rootPath) {
+			if (!isRecord(cur)) return false;
+			cur = cur[seg];
+		}
+		return isRecord(cur) && Object.prototype.hasOwnProperty.call(cur, "clue");
 	} catch {
 		return false;
 	}
 }
 
-export function inspectHarnessAdapters(homeDir = homedir()): HarnessAdapterStatus[] {
-	const status = (
-		harness: InstallTarget,
-		detected: boolean,
-		hookWired: boolean,
-		skillWired: boolean,
-		mcpWired: boolean | null,
-		nativeMemoryDisabled: boolean | null,
-		staleGuard: boolean,
-	): HarnessAdapterStatus => ({
-		harness,
-		detected,
-		hookWired,
-		skillWired,
-		mcpWired,
-		nativeMemoryDisabled,
-		detail: !detected
-			? "not installed"
-			: !hookWired
-				? `not wired (run \`clue install ${harness}\`)`
-				: [
-						"wired",
-						skillWired ? "skill OK" : "",
-						mcpWired === true ? "mcp OK" : "",
-						nativeMemoryDisabled === false ? "warning: native memory is ON" : "",
-						staleGuard ? `obsolete guard hook present (re-run \`clue install ${harness}\`)` : "",
-					]
-						.filter(Boolean)
-						.join(" · "),
-	});
+function gooseHasClueExtension(path: string): boolean {
+	const raw = readText(path);
+	if (raw === null) return false;
+	const lines = stripYamlComments(raw).split(/\r?\n/);
+	const extIdx = lines.findIndex(l => /^extensions:\s*(?:\{\s*\})?\s*$/.test(l.trimEnd()));
+	if (extIdx < 0) return false;
+	for (let i = extIdx + 1; i < lines.length; i++) {
+		const line = lines[i]!;
+		if (!line.trim()) continue;
+		if (!/^\s/.test(line)) break;
+		if (/^\s+clue:\s*$/.test(line.trimEnd())) return true;
+	}
+	return false;
+}
 
-	const extensionName = "clue-memory";
-	const findExtension = (harness: InstallTarget) =>
-		["ts", "js"].map(ext => join(homeDir, `.${harness}`, "agent", "extensions", `${extensionName}.${ext}`)).find(existsSync) ?? "";
-	const ompExt = findExtension("omp");
-	const piExt = findExtension("pi");
+function jsonBooleanSetting(path: string, key: string): boolean | null {
+	const raw = readText(path);
+	if (raw === null) return null;
+	try {
+		const parsed = parseJsonc(raw);
+		if (isRecord(parsed) && typeof parsed[key] === "boolean") return parsed[key] as boolean;
+	} catch {
+		// missing or unreadable settings
+	}
+	return null;
+}
 
-	const agyHooks = join(homeDir, ".gemini", "config", "plugins", "clue", "hooks.json");
-	const agyMcp = join(homeDir, ".gemini", "config", "plugins", "clue", "mcp_config.json");
+function yamlNativeMemoryDisabled(path: string): boolean | null {
+	const raw = readText(path);
+	if (raw === null) return null;
+	if (hasYamlUncommentedPattern(raw, /^[ \t]*memory_enabled:[ \t]*false[ \t]*$/m)) return true;
+	if (hasYamlUncommentedPattern(raw, /^[ \t]*memory_enabled:[ \t]*true[ \t]*$/m)) return false;
+	return null;
+}
+
+function findExtensionFile(homeDir: string, target: "omp" | "pi"): string {
+	const dir = join(homeDir, `.${target}`, "agent", "extensions");
+	return ["ts", "js"].map(ext => join(dir, `clue-memory.${ext}`)).find(existsSync) ?? "";
+}
+
+export function inspectHarnessAdapters(homeDir = homedir(), platform = process.platform): HarnessAdapterStatus[] {
+	const genericSkill = genericSkillPath(homeDir);
+	const agyPluginDir = join(homeDir, ".gemini", "config", "plugins", "clue");
 	const claudeSettings = join(homeDir, ".claude", "settings.json");
-	const claudeJson = join(homeDir, ".claude.json");
-	let claudeNativeOff: boolean | null = null;
-	try {
-		const cfg = JSON.parse(readFileSync(claudeSettings, "utf8")) as Record<string, unknown>;
-		if (typeof cfg.autoMemoryEnabled === "boolean") claudeNativeOff = cfg.autoMemoryEnabled === false;
-	} catch {
-		// missing or unreadable settings
-	}
 	const codexHooks = join(homeDir, ".codex", "hooks.json");
-	const codexToml = join(homeDir, ".codex", "config.toml");
 	const hermesCfg = join(homeDir, ".hermes", "config.yaml");
-	let hermesNativeOff: boolean | null = null;
-	try {
-		const raw = readFileSync(hermesCfg, "utf8");
-		if (/memory_enabled:\s*false/.test(raw)) hermesNativeOff = true;
-		else if (/memory_enabled:\s*true/.test(raw)) hermesNativeOff = false;
-	} catch {
-		// missing or unreadable settings
-	}
-	const ocPlugin = join(homeDir, ".config", "opencode", "plugins", `${extensionName}.js`);
+	const claudeNativeOff = (() => {
+		const value = jsonBooleanSetting(claudeSettings, "autoMemoryEnabled");
+		return value === null ? null : value === false;
+	})();
+	const hermesNativeOff = yamlNativeMemoryDisabled(hermesCfg);
 
-	return [
-		status(
-			"agy",
-			existsSync(join(homeDir, ".gemini")),
-			fileHasClueHook(agyHooks),
-			existsSync(join(homeDir, ".gemini", "config", "plugins", "clue", "skills", "clue", "SKILL.md")),
-			fileContains(agyMcp, '"clue"'),
-			null,
-			fileHasClueGuardHook(agyHooks),
-		),
-		status(
-			"claude",
-			existsSync(join(homeDir, ".claude")),
-			fileHasClueHook(claudeSettings),
-			existsSync(join(homeDir, ".claude", "skills", "clue", "SKILL.md")),
-			fileContains(claudeJson, '"clue"'),
-			claudeNativeOff,
-			fileHasClueGuardHook(claudeSettings),
-		),
-		status(
-			"codex",
-			existsSync(join(homeDir, ".codex")),
-			fileHasClueHook(codexHooks),
-			existsSync(join(homeDir, ".codex", "skills", "clue", "SKILL.md")),
-			fileContains(codexToml, "[mcp_servers.clue]"),
-			null,
-			fileHasClueGuardHook(codexHooks),
-		),
-		status(
-			"hermes",
-			existsSync(join(homeDir, ".hermes")),
-			fileHasClueHook(hermesCfg),
-			existsSync(join(homeDir, ".hermes", "skills", "clue", "SKILL.md")),
-			null,
-			hermesNativeOff,
-			fileHasClueGuardHook(hermesCfg),
-		),
-		status("omp", existsSync(join(homeDir, ".omp")), Boolean(ompExt), Boolean(ompExt), null, null, false),
-		status("pi", existsSync(join(homeDir, ".pi")), Boolean(piExt), Boolean(piExt), null, null, false),
-		status(
-			"opencode",
-			existsSync(join(homeDir, ".config", "opencode")) || existsSync(join(homeDir, ".local", "share", "opencode")),
-			existsSync(ocPlugin),
-			existsSync(ocPlugin),
-			null,
-			null,
-			false,
-		),
-	];
+	function buildStatus(
+		target: InstallTarget,
+		fields: {
+			detected: boolean;
+			hookWired: boolean | null;
+			skillWired: boolean | null;
+			mcpWired: boolean | null;
+			nativeMemoryDisabled: boolean | null;
+			staleGuard: boolean;
+		},
+	): HarnessAdapterStatus {
+		const spec = getAdapterSpec(target);
+		const warnings: string[] = [];
+		if (fields.staleGuard) warnings.push("stale-guard-hook");
+		if (fields.nativeMemoryDisabled === false) warnings.push("native-memory-on");
+		if (fields.hookWired === true && fields.mcpWired === false) warnings.push("mcp-not-wired");
+		const wired = spec.tier === "mcp-only" ? fields.mcpWired === true : fields.hookWired === true;
+		let detail: string;
+		if (!fields.detected) {
+			detail = "not installed";
+		} else if (!wired) {
+			detail = `not wired (run \`clue install ${target}\`)`;
+		} else {
+			detail = [
+				"wired",
+				fields.skillWired === true ? "skill OK" : "",
+				fields.mcpWired === true ? "mcp OK" : "",
+				fields.nativeMemoryDisabled === false ? "warning: native memory is ON" : "",
+				fields.staleGuard ? `obsolete guard hook present (re-run \`clue install ${target}\`)` : "",
+			]
+				.filter(Boolean)
+				.join(" · ");
+		}
+		return {
+			harness: target,
+			tier: spec.tier,
+			detected: fields.detected,
+			hookWired: fields.hookWired,
+			skillWired: fields.skillWired,
+			mcpWired: fields.mcpWired,
+			nativeMemoryDisabled: fields.nativeMemoryDisabled,
+			warnings,
+			wired,
+			detail,
+		};
+	}
+
+	return ADAPTER_TARGETS.map(target => {
+		const spec = getAdapterSpec(target);
+		const detected = spec.detect(homeDir, platform);
+		const hostSkills = spec.hostSkillPaths(homeDir, platform);
+		if (spec.tier === "mcp-only") {
+			const mcpConfig = spec.mcpConfigPath?.(homeDir, platform) ?? "";
+			let mcpWired: boolean;
+			if (spec.mcpKind === "yaml") mcpWired = gooseHasClueExtension(mcpConfig);
+			else mcpWired = jsonHasClueServer(mcpConfig, spec.mcpRootPath ?? ["mcpServers"]);
+			const skillWired = existsSync(genericSkill) || hostSkills.some(existsSync);
+			return buildStatus(target, {
+				detected,
+				hookWired: null,
+				skillWired,
+				mcpWired,
+				nativeMemoryDisabled: null,
+				staleGuard: false,
+			});
+		}
+		if (spec.tier === "extension") {
+			let wiredExt = false;
+			if (target === "omp" || target === "pi") {
+				wiredExt = Boolean(findExtensionFile(homeDir, target));
+			} else if (target === "opencode") {
+				wiredExt = existsSync(join(homeDir, ".config", "opencode", "plugins", "clue-memory.js"));
+			}
+			return buildStatus(target, {
+				detected,
+				hookWired: wiredExt,
+				skillWired: wiredExt,
+				mcpWired: null,
+				nativeMemoryDisabled: null,
+				staleGuard: false,
+			});
+		}
+		if (target === "agy") {
+			const hooks = join(agyPluginDir, "hooks.json");
+			const mcp = join(agyPluginDir, "mcp_config.json");
+			return buildStatus(target, {
+				detected,
+				hookWired: fileHasClueHook(hooks),
+				skillWired: existsSync(join(agyPluginDir, "skills", "clue", "SKILL.md")),
+				mcpWired: jsonHasClueServer(mcp, ["mcpServers"]),
+				nativeMemoryDisabled: null,
+				staleGuard: fileHasClueGuardHook(hooks),
+			});
+		}
+		if (target === "claude") {
+			return buildStatus(target, {
+				detected,
+				hookWired: fileHasClueHook(claudeSettings),
+				skillWired: existsSync(join(homeDir, ".claude", "skills", "clue", "SKILL.md")),
+				mcpWired: jsonHasClueServer(join(homeDir, ".claude.json"), ["mcpServers"]),
+				nativeMemoryDisabled: claudeNativeOff,
+				staleGuard: fileHasClueGuardHook(claudeSettings),
+			});
+		}
+		if (target === "codex") {
+			const tomlRaw = readText(join(homeDir, ".codex", "config.toml")) ?? "";
+			return buildStatus(target, {
+				detected,
+				hookWired: fileHasClueHook(codexHooks),
+				skillWired: existsSync(join(homeDir, ".codex", "skills", "clue", "SKILL.md")),
+				mcpWired: readTomlTableSection(tomlRaw, "mcp_servers.clue") !== null,
+				nativeMemoryDisabled: null,
+				staleGuard: fileHasClueGuardHook(codexHooks),
+			});
+		}
+		// hermes
+		const hermesRaw = readText(hermesCfg);
+		return buildStatus(target, {
+			detected,
+			hookWired: hermesRaw !== null && hasYamlUncommentedPattern(hermesRaw, CLUE_HOOK_PATTERN),
+			skillWired: existsSync(join(homeDir, ".hermes", "skills", "clue", "SKILL.md")),
+			mcpWired: null,
+			nativeMemoryDisabled: hermesNativeOff,
+			staleGuard: hermesRaw !== null && hasYamlUncommentedPattern(hermesRaw, CLUE_GUARD_PATTERN),
+		});
+	});
 }

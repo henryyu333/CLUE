@@ -108,7 +108,7 @@ declare module "node:child_process" {
 	export function spawnSync(
 		file: string,
 		args: readonly string[],
-		options: { encoding: "utf8"; env?: Record<string, string | undefined>; input?: string; timeout?: number },
+		options: { encoding: "utf8"; env?: Record<string, string | undefined>; input?: string; timeout?: number; cwd?: string },
 	): { status: number | null; stdout: string; stderr: string };
 	export function execFileSync(
 		file: string,
@@ -175,6 +175,7 @@ declare module "node:fs" {
 	export function renameSync(oldPath: string, newPath: string): void;
 	export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
 	export function readlinkSync(path: string): string;
+	export function symlinkSync(target: string, path: string): void;
 	export function statSync(path: string): Stats;
 	export function lstatSync(path: string): Stats & { isSymbolicLink(): boolean };
 	export function chmodSync(path: string, mode: number): void;
