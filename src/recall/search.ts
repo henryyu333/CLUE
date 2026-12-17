@@ -1,3 +1,4 @@
+import { existsSync, statSync } from "node:fs";
 import {
 	extractBestSnippet,
 	normalizeSearchText,
@@ -7,6 +8,7 @@ import {
 } from "../core/text.ts";
 import { openRecallDbForRead } from "./db.ts";
 import type { RecallHarness } from "./parsers.ts";
+import { statSqliteWithWal } from "./parsers/common.ts";
 
 export interface RecallOptions {
 	query: string;
@@ -156,6 +158,41 @@ export function getRecallSources(dbPath: string): Array<{
 		}>;
 	} finally {
 		db.close();
+	}
+}
+
+/**
+ * Lightweight read-only freshness probe for one indexed session's source file.
+ * Missing sources (historical archive snapshots) and any errors conservatively report fresh.
+ */
+export function isSessionSourceStale(dbPath: string, session: Record<string, unknown>): boolean {
+	try {
+		const sourcePath = typeof session.source_path === "string" ? session.source_path.trim() : "";
+		const sourceKey = typeof session.source_key === "string" ? session.source_key.trim() : "";
+		if (!sourcePath || !sourceKey) return false;
+		if (!existsSync(sourcePath)) return false;
+		let current: { mtimeMs: number; sizeBytes: number };
+		if (/\.(?:db|sqlite|vscdb)$/.test(sourcePath.toLowerCase())) {
+			current = statSqliteWithWal(sourcePath);
+		} else {
+			const st = statSync(sourcePath);
+			current = { mtimeMs: Math.floor(st.mtimeMs), sizeBytes: st.size };
+		}
+		const db = openRecallDbForRead(dbPath);
+		if (!db) return false;
+		try {
+			const row = db
+				.query(
+					"SELECT mtime_ms, size_bytes FROM index_sources WHERE source_key = ? OR path = ? ORDER BY mtime_ms DESC LIMIT 1",
+				)
+				.get(sourceKey, sourcePath) as { mtime_ms: number; size_bytes: number } | null;
+			if (!row) return false;
+			return row.mtime_ms !== current.mtimeMs || row.size_bytes !== current.sizeBytes;
+		} finally {
+			db.close();
+		}
+	} catch {
+		return false;
 	}
 }
 

@@ -633,7 +633,7 @@ describe("v0.1.3 MCP protocol upgrades", () => {
 		}
 	});
 
-	test("stdio roots/list round-trip sets rootCwd without blocking and ignores internal roots", () => {
+	test("stdio roots/list round-trip sets rootCwd without blocking and clears on internal-only or empty roots", () => {
 		const { dir, cleanup } = makeTempEnv();
 		const workspaceRoot = mkdtempSync(join(tmpdir(), "clue-mcp-roots-"));
 		try {
@@ -692,6 +692,20 @@ async function main() {
   send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "memory_context", arguments: {} } });
   let afterInternal = await next();
   while (afterInternal.id !== 3) afterInternal = await next();
+  send({ jsonrpc: "2.0", method: "notifications/roots/list_changed" });
+  const rootsReq3 = await next();
+  if (rootsReq3.method !== "roots/list") throw new Error("expected third roots/list");
+  send({ jsonrpc: "2.0", id: rootsReq3.id, result: { roots: [{ uri: "file://" + workspacePath }] } });
+  send({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "memory_context", arguments: {} } });
+  let afterReset = await next();
+  while (afterReset.id !== 5) afterReset = await next();
+  send({ jsonrpc: "2.0", method: "notifications/roots/list_changed" });
+  const rootsReq4 = await next();
+  if (rootsReq4.method !== "roots/list") throw new Error("expected fourth roots/list");
+  send({ jsonrpc: "2.0", id: rootsReq4.id, result: { roots: [] } });
+  send({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_context", arguments: {} } });
+  let afterEmpty = await next();
+  while (afterEmpty.id !== 6) afterEmpty = await next();
   child.stdin.end();
   await new Promise(resolve => child.on("close", resolve));
   console.log(JSON.stringify({
@@ -699,6 +713,8 @@ async function main() {
     beforeText: before.result.content[0].text,
     afterText: after.result.content[0].text,
     afterInternalText: afterInternal.result.content[0].text,
+    afterResetText: afterReset.result.content[0].text,
+    afterEmptyText: afterEmpty.result.content[0].text,
   }));
 }
 main().catch(err => {
@@ -723,11 +739,15 @@ main().catch(err => {
 				beforeText: string;
 				afterText: string;
 				afterInternalText: string;
+				afterResetText: string;
+				afterEmptyText: string;
 			};
 			expect(parsed.rootsId.startsWith("clue-roots-")).toBe(true);
 			expect(parsed.beforeText).toContain("Project: default");
 			expect(parsed.afterText).toContain("Project: nebula");
-			expect(parsed.afterInternalText).toContain("Project: nebula");
+			expect(parsed.afterInternalText).toContain("Project: default");
+			expect(parsed.afterResetText).toContain("Project: nebula");
+			expect(parsed.afterEmptyText).toContain("Project: default");
 		} finally {
 			cleanup();
 			rmSync(workspaceRoot, { recursive: true, force: true });
@@ -809,6 +829,70 @@ main().catch(err => {
 		} finally {
 			restoreEnv("HOME", prevHome);
 			restoreEnv("USERPROFILE", prevUserProfile);
+			cleanup();
+			rmSync(fakeHome, { recursive: true, force: true });
+		}
+	});
+
+	test("memory_show refreshes a stale active session source before rendering appended turns", () => {
+		const { dir, cleanup } = makeTempEnv();
+		const fakeHome = mkdtempSync(join(tmpdir(), "clue-mcp-fresh-home-"));
+		try {
+			const claudeDir = join(fakeHome, ".claude", "projects", "-Users-alice-workspace-alpha");
+			mkdirSync(claudeDir, { recursive: true });
+			const transcriptPath = join(claudeDir, "fresh-session.jsonl");
+			const line = (content: string) =>
+				JSON.stringify({
+					type: "user",
+					cwd: "/Users/alice/workspace/alpha",
+					timestamp: "2026-12-15T10:00:00.000Z",
+					message: { role: "user", content },
+				});
+			const initial = `${line("FIRST_FRESH_TURN")}\n`;
+			writeFileSync(transcriptPath, initial);
+			const env: Record<string, string | undefined> = {
+				...process.env,
+				HOME: fakeHome,
+				USERPROFILE: fakeHome,
+				CLUE_MODE: "normal",
+			};
+			delete env.CLUE_CLEAN;
+			delete env.CLUE_ROLE;
+			delete env.CLUE_HARNESS;
+			delete env.CLUE_BOOT_CHANNEL;
+			const showViaMcp = (): string => {
+				const input = [
+					JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: 2,
+						method: "tools/call",
+						params: {
+							name: "memory_show",
+							arguments: { sessionId: "claude:fresh-session", allProjects: true },
+						},
+					}),
+				].join("\n") + "\n";
+				const out = execFileSync(process.execPath, [join(process.cwd(), "src", "cli.ts"), "mcp", "--home", dir], {
+					cwd: process.cwd(),
+					input,
+					encoding: "utf8",
+					timeout: 10000,
+					env,
+				});
+				const lines = out
+					.trim()
+					.split("\n")
+					.map(line => JSON.parse(line) as { id?: number; result?: { content?: Array<{ text?: string }> } });
+				return lines.find(line => line.id === 2)?.result?.content?.[0]?.text ?? "";
+			};
+
+			expect(showViaMcp()).toContain("FIRST_FRESH_TURN");
+			writeFileSync(transcriptPath, `${initial}${line("APPENDED_FRESH_TURN")}\n`);
+			const refreshed = showViaMcp();
+			expect(refreshed).toContain("APPENDED_FRESH_TURN");
+			expect(refreshed).toContain("Messages: 2");
+		} finally {
 			cleanup();
 			rmSync(fakeHome, { recursive: true, force: true });
 		}

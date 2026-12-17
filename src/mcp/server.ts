@@ -38,7 +38,13 @@ import {
 	type MemoryBatchOperation,
 	type MemoryKind,
 } from "../core/index.ts";
-import { indexRecallSessions, recallSessions, showSessionWindow, type RecallHarness } from "../recall/index.ts";
+import {
+	indexRecallSessions,
+	isSessionSourceStale,
+	recallSessions,
+	showSessionWindow,
+	type RecallHarness,
+} from "../recall/index.ts";
 
 export interface McpRuntimeContext {
 	version: string;
@@ -614,6 +620,16 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					customSources: config.recall.customSources,
 				});
 				res = showSessionWindow(paths.recallDbPath, showOpts);
+			} else if (res.ok && res.session && isSessionSourceStale(paths.recallDbPath, res.session)) {
+				indexRecallSessions(paths.recallDbPath, {
+					harness: String(res.session.harness),
+					lockPath: paths.recallLockPath,
+					worktreeSuffixes: config.worktreeSuffixes,
+					workspaceRoots: config.workspaceRoots,
+					projectAliases: config.projectAliases,
+					customSources: config.recall.customSources,
+				});
+				res = showSessionWindow(paths.recallDbPath, showOpts);
 			}
 			return toolText(res.message, !res.ok);
 		}
@@ -930,8 +946,7 @@ export async function runMcpStdioServer(ctx: McpRuntimeContext): Promise<void> {
 				if (typeof req?.id === "string" && pendingRoots.has(req.id)) {
 					pendingRoots.delete(req.id);
 					if (req.error === undefined) {
-						const rootPath = firstValidRootPath(req.result);
-						if (rootPath) ctx.rootCwd = rootPath;
+						ctx.rootCwd = firstValidRootPath(req.result);
 					}
 					return;
 				}
