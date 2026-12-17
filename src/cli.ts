@@ -252,7 +252,7 @@ Write (direct commit to Git; conflict-free logical undo):
   clue undo [--session <id> | <sha>]
 
 Server & Wiring:
-  clue mcp [--home <dir>] [--cwd <dir>]
+  clue mcp [--home <dir>] [--cwd <dir>] [--profile full|compact]
   clue wrap | clue migrate | clue restore | clue accept "<reason>" | clue lock | clue unlock
   clue setup [--dry-run] [--json] [--strict] [--targets a,b] [--skip c,d]
   clue digest [--out <path>] [--json]
@@ -265,7 +265,8 @@ Environment:
   CLUE_HOME    memory directory (default: ~/.clue)
   CLUE_ROLE    "worker" makes this process read-only
   CLUE_MODE    "normal" (default) | "core-only" | "clean" (blank-slate testing mode)
-  CLUE_MODEL   optional current model name for flagship dream gating`);
+  CLUE_MODEL   optional current model name for flagship dream gating
+  CLUE_MCP_TOOLS  "compact" exposes the 8-tool compact MCP profile (default: full)`);
 }
 
 async function runHookCommand(sub: string, flags: Record<string, string | boolean>): Promise<void> {
@@ -395,12 +396,17 @@ async function main(): Promise<void> {
 	}
 	if (cmd === "mcp") {
 		const inv = detectInvoker();
+		const rawProfile = (getFlagStr(flags, "profile") ?? process.env.CLUE_MCP_TOOLS ?? "").trim().toLowerCase() || "full";
+		if (rawProfile !== "full" && rawProfile !== "compact") {
+			fail("Usage: clue mcp [--home <dir>] [--cwd <dir>] [--profile full|compact]");
+		}
 		await runMcpStdioServer({
 			version: VERSION,
 			explicitHome: getFlagStr(flags, "home"),
 			defaultCwd: getFlagStr(flags, "cwd") ?? process.cwd(),
 			harness: inv.harness === "cli" ? "mcp" : inv.harness,
 			session: inv.session,
+			profile: rawProfile,
 		});
 		return;
 	}

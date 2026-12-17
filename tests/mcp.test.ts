@@ -1,20 +1,28 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { commitMemoryGit, ensureClueStorage, loadClueConfig, readMemories, rememberMemory } from "../src/core/index.ts";
-import { handleMcpRequest } from "../src/mcp/server.ts";
+import { handleMcpRequest, type McpRuntimeContext } from "../src/mcp/server.ts";
+import { recallSessions } from "../src/recall/index.ts";
 
 function makeTempEnv() {
 	const dir = mkdtempSync(join(tmpdir(), "clue-mcp-"));
 	const config = loadClueConfig(dir);
 	const paths = ensureClueStorage(config);
 	commitMemoryGit(paths.home, "chore: init mcp test");
+	const ctx: McpRuntimeContext = {
+		version: "0.9.0",
+		explicitHome: dir,
+		defaultCwd: "/tmp/workspace/demo",
+		harness: "mcp",
+		session: "mcp-s1",
+	};
 	return {
 		dir,
 		paths,
-		ctx: { version: "0.9.0", explicitHome: dir, defaultCwd: "/tmp/workspace/demo", harness: "mcp", session: "mcp-s1" },
+		ctx,
 		cleanup: () => rmSync(dir, { recursive: true, force: true }),
 	};
 }
@@ -107,7 +115,15 @@ describe("clue stdio MCP server (v0.9)", () => {
 		try {
 			const toolsRes = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, ctx);
 			const names = ((toolsRes?.result as { tools: Array<{ name: string }> }).tools).map(t => t.name);
-			expect(names).toEqual(["memory_get", "memory_search", "memory_context", "memory_trace", "memory_recall", "memory_show"]);
+			expect(names).toEqual([
+				"memory_get",
+				"memory_search",
+				"memory_context",
+				"memory_trace",
+				"memory_recall",
+				"memory_show",
+				"memory_receipt",
+			]);
 
 			const blocked = handleMcpRequest(
 				{
@@ -360,6 +376,485 @@ describe("clue stdio MCP server (v0.9)", () => {
 		} finally {
 			src.cleanup();
 			dst.cleanup();
+		}
+	});
+});
+
+function restoreEnv(key: string, value: string | undefined): void {
+	if (value === undefined) delete process.env[key];
+	else process.env[key] = value;
+}
+
+function toolTextOf(res: { result?: unknown } | null): string {
+	const result = res?.result as { content?: Array<{ text?: string }> } | undefined;
+	return result?.content?.[0]?.text ?? "";
+}
+
+describe("v0.1.3 MCP protocol upgrades", () => {
+	test("publishes standard annotations, dual alwaysLoad meta, schema updates, and compact profiles", () => {
+		const { ctx, cleanup } = makeTempEnv();
+		const prevRole = process.env.CLUE_ROLE;
+		const prevProfile = process.env.CLUE_MCP_TOOLS;
+		try {
+			delete process.env.CLUE_ROLE;
+			delete process.env.CLUE_MCP_TOOLS;
+			interface ListingTool {
+				name: string;
+				annotations?: Record<string, unknown>;
+				_meta?: Record<string, unknown>;
+				inputSchema: { properties?: Record<string, Record<string, unknown>> };
+			}
+			const list = (runtime: McpRuntimeContext = ctx): ListingTool[] => {
+				const res = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, runtime);
+				const result = res?.result as { tools: ListingTool[] };
+				return result.tools;
+			};
+			const tools = list();
+			const byName = new Map(tools.map(tool => [tool.name, tool]));
+			const readExpected = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+			for (const name of [
+				"memory_get",
+				"memory_search",
+				"memory_context",
+				"memory_trace",
+				"memory_recall",
+				"memory_show",
+				"memory_receipt",
+			]) {
+				expect(byName.get(name)?.annotations).toEqual(readExpected);
+			}
+			const baseWrite = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+			const writeExpected: Record<string, Record<string, unknown>> = {
+				memory_remember: baseWrite,
+				memory_update: baseWrite,
+				memory_forget: { ...baseWrite, destructiveHint: true },
+				memory_brief: { ...baseWrite, idempotentHint: true },
+				memory_undo: { ...baseWrite, destructiveHint: true },
+				memory_dream: { ...baseWrite, destructiveHint: true },
+				memory_pack: baseWrite,
+				memory_unpack: { ...baseWrite, destructiveHint: true },
+			};
+			for (const [name, expected] of Object.entries(writeExpected)) {
+				expect(byName.get(name)?.annotations).toEqual(expected);
+			}
+			for (const name of ["memory_get", "memory_search", "memory_recall", "memory_show"]) {
+				expect(byName.get(name)?._meta).toEqual({ alwaysLoaded: true, "anthropic/alwaysLoad": true });
+			}
+
+			const searchProps = byName.get("memory_search")?.inputSchema.properties ?? {};
+			expect(searchProps.strictScope).toEqual({ type: "boolean" });
+			const recallProps = byName.get("memory_recall")?.inputSchema.properties ?? {};
+			expect(recallProps.until).toEqual({ type: "string" });
+			expect(recallProps.harness).toEqual({
+				type: "string",
+				description:
+					"Optional harness filter, e.g. claude, codex, cursor, zed, goose, gemini, cline, roo, agy, omp, pi, opencode, hermes",
+			});
+			const recallHarness = recallProps.harness ?? {};
+			expect("enum" in recallHarness).toBe(false);
+			for (const name of ["memory_remember", "memory_update"]) {
+				const props = byName.get(name)?.inputSchema.properties ?? {};
+				expect(props.aliases).toEqual({ type: "array", items: { type: "string" } });
+				expect(props.expiresAt).toEqual({ type: "string" });
+			}
+
+			const compactExpected = [
+				"memory_get",
+				"memory_search",
+				"memory_recall",
+				"memory_show",
+				"memory_remember",
+				"memory_update",
+				"memory_forget",
+				"memory_brief",
+			];
+			expect(list({ ...ctx, profile: "compact" }).map(tool => tool.name)).toEqual(compactExpected);
+
+			process.env.CLUE_MCP_TOOLS = "compact";
+			expect(list().map(tool => tool.name)).toEqual(compactExpected);
+			delete process.env.CLUE_MCP_TOOLS;
+
+			process.env.CLUE_ROLE = "worker";
+			expect(list({ ...ctx, profile: "compact" }).map(tool => tool.name)).toEqual([
+				"memory_get",
+				"memory_search",
+				"memory_recall",
+				"memory_show",
+			]);
+			expect(list().map(tool => tool.name)).toEqual([
+				"memory_get",
+				"memory_search",
+				"memory_context",
+				"memory_trace",
+				"memory_recall",
+				"memory_show",
+				"memory_receipt",
+			]);
+		} finally {
+			restoreEnv("CLUE_ROLE", prevRole);
+			restoreEnv("CLUE_MCP_TOOLS", prevProfile);
+			cleanup();
+		}
+	});
+
+	test("initialize instructions adapt across clean, hook, and MCP-only channels with truncation", () => {
+		const { dir, paths, ctx, cleanup } = makeTempEnv();
+		const prev = {
+			mode: process.env.CLUE_MODE,
+			clean: process.env.CLUE_CLEAN,
+			boot: process.env.CLUE_BOOT_CHANNEL,
+			role: process.env.CLUE_ROLE,
+		};
+		try {
+			delete process.env.CLUE_MODE;
+			delete process.env.CLUE_CLEAN;
+			delete process.env.CLUE_BOOT_CHANNEL;
+			delete process.env.CLUE_ROLE;
+			const config = loadClueConfig(dir);
+			const pinned = rememberMemory(
+				config,
+				paths,
+				{
+					kind: "preference",
+					scope: "global",
+					title: "核心注入规则",
+					body: "PINNED_CORE_INSTRUCTION_4c1",
+					boundary: "适用于所有工作",
+					pinned: true,
+				},
+				{ invoker: { harness: "cli", session: "human" } },
+			);
+			expect(pinned.ok).toBe(true);
+
+			const initInstructions = (overrides: Partial<McpRuntimeContext>): string => {
+				const res = handleMcpRequest(
+					{ jsonrpc: "2.0", id: 1, method: "initialize" },
+					{ ...ctx, ...overrides },
+				);
+				const result = res?.result as { instructions?: unknown };
+				return typeof result?.instructions === "string" ? result.instructions : "";
+			};
+
+			const mcpOnly = initInstructions({ harness: "cursor" });
+			expect(mcpOnly).toContain("PINNED_CORE_INSTRUCTION_4c1");
+			expect(mcpOnly).toContain("memory_get");
+			expect(mcpOnly.length).toBeLessThanOrEqual(1500);
+
+			const hookInferred = initInstructions({ harness: "claude" });
+			expect(hookInferred.length).toBeLessThanOrEqual(300);
+			expect(hookInferred).not.toContain("PINNED_CORE_INSTRUCTION_4c1");
+			expect(hookInferred).toContain("memory_get");
+			expect(hookInferred.toLowerCase()).toContain("hook");
+
+			const explicitMcp = initInstructions({ harness: "claude", bootChannel: "mcp" });
+			expect(explicitMcp).toContain("PINNED_CORE_INSTRUCTION_4c1");
+			expect(explicitMcp.length).toBeLessThanOrEqual(1500);
+
+			process.env.CLUE_BOOT_CHANNEL = "hook";
+			const envHook = initInstructions({ harness: "cursor" });
+			expect(envHook.length).toBeLessThanOrEqual(300);
+			expect(envHook).not.toContain("PINNED_CORE_INSTRUCTION_4c1");
+
+			process.env.CLUE_BOOT_CHANNEL = "mcp";
+			const envMcp = initInstructions({ harness: "claude" });
+			expect(envMcp).toContain("PINNED_CORE_INSTRUCTION_4c1");
+			delete process.env.CLUE_BOOT_CHANNEL;
+
+			process.env.CLUE_MODE = "clean";
+			const clean = initInstructions({ harness: "cursor" });
+			expect(clean.length).toBeLessThanOrEqual(300);
+			expect(clean).not.toContain("PINNED_CORE_INSTRUCTION_4c1");
+			expect(clean.toLowerCase()).toContain("clean");
+			delete process.env.CLUE_MODE;
+
+			// Large pinned core must be hard-truncated under the 1,500-char MCP limit.
+			writeFileSync(join(dir, "clue.config.json"), JSON.stringify({ limits: { bootCoreChars: 4000 } }));
+			for (let i = 0; i < 4; i++) {
+				const long = rememberMemory(
+					loadClueConfig(dir),
+					paths,
+					{
+						kind: "preference",
+						scope: "global",
+						title: `长置顶规则${i}`,
+						body: `LONG_${i}_${"x".repeat(390)}`,
+						pinned: true,
+					},
+					{ invoker: { harness: "cli", session: "human" } },
+				);
+				expect(long.ok).toBe(true);
+			}
+			const truncated = initInstructions({ harness: "zed" });
+			expect(truncated.length).toBeLessThanOrEqual(1500);
+			expect(truncated.endsWith("…")).toBe(true);
+			expect(truncated).toContain("LONG_3_");
+		} finally {
+			restoreEnv("CLUE_MODE", prev.mode);
+			restoreEnv("CLUE_CLEAN", prev.clean);
+			restoreEnv("CLUE_BOOT_CHANNEL", prev.boot);
+			restoreEnv("CLUE_ROLE", prev.role);
+			cleanup();
+		}
+	});
+
+	test("callTool resolves cwd priority args.cwd -> rootCwd -> defaultCwd and ignores internal roots", () => {
+		const { ctx, cleanup } = makeTempEnv();
+		try {
+			const context = { ...ctx, defaultCwd: "/tmp/workspace/default", rootCwd: "/tmp/workspace/nebula" };
+			const callContext = (arguments_: Record<string, unknown>) =>
+				toolTextOf(
+					handleMcpRequest(
+						{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_context", arguments: arguments_ } },
+						context,
+					),
+				);
+			expect(callContext({})).toContain("Project: nebula");
+			expect(callContext({ cwd: "/tmp/workspace/override" })).toContain("Project: override");
+
+			const internalRoot = join(homedir(), ".gemini", "config", "plugins", "clue");
+			expect(
+				toolTextOf(
+					handleMcpRequest(
+						{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_context", arguments: {} } },
+						{ ...ctx, defaultCwd: "/tmp/workspace/default", rootCwd: internalRoot },
+					),
+				),
+			).toContain("Project: default");
+			expect(
+				toolTextOf(
+					handleMcpRequest(
+						{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_context", arguments: {} } },
+						{ ...ctx, defaultCwd: internalRoot },
+					),
+				),
+			).toContain("Project: unknown");
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("stdio roots/list round-trip sets rootCwd without blocking and ignores internal roots", () => {
+		const { dir, cleanup } = makeTempEnv();
+		const workspaceRoot = mkdtempSync(join(tmpdir(), "clue-mcp-roots-"));
+		try {
+			const workspace = join(workspaceRoot, "nebula");
+			mkdirSync(workspace, { recursive: true });
+			const internalRoot = join(homedir(), ".gemini", "config", "plugins", "clue");
+			const scriptPath = join(workspaceRoot, "roots-client.mjs");
+			writeFileSync(
+				scriptPath,
+				`import { spawn } from "node:child_process";
+const [cli, homeDir, workspacePath, internalRoot] = process.argv.slice(2);
+const child = spawn(process.execPath, [cli, "mcp", "--home", homeDir, "--cwd", "/tmp/workspace/default"], { stdio: ["pipe", "pipe", "pipe"] });
+let buffer = "";
+const pending = [];
+const waiters = [];
+child.stdout.setEncoding("utf8");
+child.stdout.on("data", chunk => {
+  buffer += chunk;
+  while (true) {
+    const idx = buffer.indexOf("\\n");
+    if (idx < 0) break;
+    const line = buffer.slice(0, idx);
+    buffer = buffer.slice(idx + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    const waiter = waiters.shift();
+    if (waiter) waiter(msg);
+    else pending.push(msg);
+  }
+});
+function next() {
+  if (pending.length > 0) return Promise.resolve(pending.shift());
+  const { promise, resolve } = Promise.withResolvers();
+  waiters.push(resolve);
+  return promise;
+}
+function send(msg) {
+  child.stdin.write(JSON.stringify(msg) + "\\n");
+}
+async function main() {
+  send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: { roots: {} } } });
+  await next();
+  send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const rootsReq = await next();
+  if (rootsReq.method !== "roots/list") throw new Error("expected roots/list, got " + JSON.stringify(rootsReq));
+  send({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "memory_context", arguments: {} } });
+  const before = await next();
+  send({ jsonrpc: "2.0", id: rootsReq.id, result: { roots: [{ uri: "file://" + workspacePath }] } });
+  send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_context", arguments: {} } });
+  let after = await next();
+  while (after.id !== 2) after = await next();
+  send({ jsonrpc: "2.0", method: "notifications/roots/list_changed" });
+  const rootsReq2 = await next();
+  if (rootsReq2.method !== "roots/list") throw new Error("expected second roots/list");
+  send({ jsonrpc: "2.0", id: rootsReq2.id, result: { roots: [{ uri: "file://" + internalRoot }] } });
+  send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "memory_context", arguments: {} } });
+  let afterInternal = await next();
+  while (afterInternal.id !== 3) afterInternal = await next();
+  child.stdin.end();
+  await new Promise(resolve => child.on("close", resolve));
+  console.log(JSON.stringify({
+    rootsId: rootsReq.id,
+    beforeText: before.result.content[0].text,
+    afterText: after.result.content[0].text,
+    afterInternalText: afterInternal.result.content[0].text,
+  }));
+}
+main().catch(err => {
+  child.kill();
+  console.error(String(err));
+  process.exit(1);
+});
+`,
+			);
+			const env: Record<string, string | undefined> = { ...process.env, CLUE_MODE: "normal" };
+			delete env.CLUE_CLEAN;
+			delete env.CLUE_ROLE;
+			delete env.CLUE_HARNESS;
+			delete env.CLUE_BOOT_CHANNEL;
+			const out = execFileSync(
+				process.execPath,
+				[scriptPath, join(process.cwd(), "src", "cli.ts"), dir, workspace, internalRoot],
+				{ cwd: process.cwd(), encoding: "utf8", timeout: 15000, env },
+			);
+			const parsed = JSON.parse(out) as {
+				rootsId: string;
+				beforeText: string;
+				afterText: string;
+				afterInternalText: string;
+			};
+			expect(parsed.rootsId.startsWith("clue-roots-")).toBe(true);
+			expect(parsed.beforeText).toContain("Project: default");
+			expect(parsed.afterText).toContain("Project: nebula");
+			expect(parsed.afterInternalText).toContain("Project: nebula");
+		} finally {
+			cleanup();
+			rmSync(workspaceRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("memory_show reads indexed sessions directly and only indexes when a lookup misses", () => {
+		const { dir, paths, cleanup } = makeTempEnv();
+		const fakeHome = mkdtempSync(join(tmpdir(), "clue-mcp-home-"));
+		const prevHome = process.env.HOME;
+		const prevUserProfile = process.env.USERPROFILE;
+		try {
+			process.env.HOME = fakeHome;
+			process.env.USERPROFILE = fakeHome;
+			const claudeDir = join(fakeHome, ".claude", "projects", "-Users-alice-workspace-alpha");
+			mkdirSync(claudeDir, { recursive: true });
+			const transcript = (marker: string, cwd: string) =>
+				[
+					JSON.stringify({
+						type: "user",
+						cwd,
+						timestamp: "2026-12-15T10:00:00.000Z",
+						message: { role: "user", content: marker },
+					}),
+					JSON.stringify({
+						type: "assistant",
+						cwd,
+						timestamp: "2026-12-15T10:00:05.000Z",
+						message: { role: "assistant", content: [{ type: "text", text: "recorded answer" }] },
+					}),
+				].join("\n") + "\n";
+			writeFileSync(join(claudeDir, "alpha-session.jsonl"), transcript("ALPHAUNIQUETOKEN", "/Users/alice/workspace/alpha"));
+
+			const env: Record<string, string | undefined> = {
+				...process.env,
+				HOME: fakeHome,
+				USERPROFILE: fakeHome,
+				CLUE_MODE: "normal",
+			};
+			delete env.CLUE_CLEAN;
+			delete env.CLUE_ROLE;
+			delete env.CLUE_HARNESS;
+			delete env.CLUE_BOOT_CHANNEL;
+			const showViaMcp = (sessionId: string): string => {
+				const input = [
+					JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: 2,
+						method: "tools/call",
+						params: { name: "memory_show", arguments: { sessionId, allProjects: true } },
+					}),
+				].join("\n") + "\n";
+				const out = execFileSync(process.execPath, [join(process.cwd(), "src", "cli.ts"), "mcp", "--home", dir], {
+					cwd: process.cwd(),
+					input,
+					encoding: "utf8",
+					timeout: 10000,
+					env,
+				});
+				const lines = out.trim().split("\n").map(line => JSON.parse(line) as { id?: number; result?: { content?: Array<{ text?: string }> } });
+				const found = lines.find(line => line.id === 2);
+				return found?.result?.content?.[0]?.text ?? "";
+			};
+
+			expect(showViaMcp("claude:alpha-session")).toContain("ALPHAUNIQUETOKEN");
+
+			writeFileSync(
+				join(claudeDir, "beta-session.jsonl"),
+				transcript("BETAUNIQUETOKEN", "/Users/alice/workspace/beta"),
+			);
+			// Existing session is served directly from recall.db without re-indexing the new transcript.
+			expect(showViaMcp("claude:alpha-session")).toContain("ALPHAUNIQUETOKEN");
+			expect(recallSessions(paths.recallDbPath, { query: "BETAUNIQUETOKEN", allProjects: true })).toHaveLength(0);
+
+			// Missing session triggers the one-time index + retry fallback.
+			expect(showViaMcp("claude:beta-session")).toContain("BETAUNIQUETOKEN");
+			expect(recallSessions(paths.recallDbPath, { query: "BETAUNIQUETOKEN", allProjects: true }).length).toBeGreaterThan(0);
+		} finally {
+			restoreEnv("HOME", prevHome);
+			restoreEnv("USERPROFILE", prevUserProfile);
+			cleanup();
+			rmSync(fakeHome, { recursive: true, force: true });
+		}
+	});
+
+	test("clue mcp CLI supports --profile compact and CLUE_MCP_TOOLS=compact", () => {
+		const { dir, cleanup } = makeTempEnv();
+		try {
+			const env: Record<string, string | undefined> = { ...process.env, CLUE_MODE: "normal" };
+			delete env.CLUE_ROLE;
+			delete env.CLUE_CLEAN;
+			delete env.CLUE_HARNESS;
+			delete env.CLUE_BOOT_CHANNEL;
+			delete env.CLUE_MCP_TOOLS;
+			const input =
+				[
+					JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+					JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+				].join("\n") + "\n";
+			const toolNames = (args: string[], extraEnv: Record<string, string | undefined> = {}): string[] => {
+				const out = execFileSync(process.execPath, [join(process.cwd(), "src", "cli.ts"), "mcp", "--home", dir, ...args], {
+					cwd: process.cwd(),
+					input,
+					encoding: "utf8",
+					timeout: 10000,
+					env: { ...env, ...extraEnv },
+				});
+				const lines = out.trim().split("\n").map(line => JSON.parse(line) as { id?: number; result?: { tools?: Array<{ name: string }> } });
+				const listLine = lines.find(line => line.id === 2);
+				return (listLine?.result?.tools ?? []).map(tool => tool.name);
+			};
+			const compactExpected = [
+				"memory_get",
+				"memory_search",
+				"memory_recall",
+				"memory_show",
+				"memory_remember",
+				"memory_update",
+				"memory_forget",
+				"memory_brief",
+			];
+			expect(toolNames(["--profile", "compact"])).toEqual(compactExpected);
+			expect(toolNames([], { CLUE_MCP_TOOLS: "compact" })).toEqual(compactExpected);
+			expect(toolNames(["--profile", "full"], { CLUE_MCP_TOOLS: "compact" })).toHaveLength(15);
+		} finally {
+			cleanup();
 		}
 	});
 });

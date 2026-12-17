@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import {
 	buildDreamPacket,
 	buildDreamPlan,
@@ -19,8 +20,10 @@ import {
 	markDreamDone,
 	packMemoryBundle,
 	partitionBootMemories,
+	redactSecrets,
 	rememberMemory,
 	renderReceiptText,
+	resolveClueMode,
 	resolveProjectIdentity,
 	searchMemories,
 	setMemoryArchived,
@@ -43,6 +46,9 @@ export interface McpRuntimeContext {
 	defaultCwd?: string;
 	harness?: string;
 	session?: string;
+	profile?: "full" | "compact";
+	bootChannel?: "hook" | "mcp";
+	rootCwd?: string;
 }
 
 interface JsonRpcRequest {
@@ -50,6 +56,8 @@ interface JsonRpcRequest {
 	id?: string | number | null;
 	method?: string;
 	params?: Record<string, unknown>;
+	result?: unknown;
+	error?: { code?: number; message?: string; data?: unknown };
 }
 
 interface JsonRpcResponse {
@@ -64,14 +72,42 @@ interface McpToolDef {
 	description: string;
 	inputSchema: Record<string, unknown>;
 	_meta?: Record<string, unknown>;
+	annotations?: {
+		title?: string;
+		readOnlyHint?: boolean;
+		destructiveHint?: boolean;
+		idempotentHint?: boolean;
+		openWorldHint?: boolean;
+	};
 }
 
-function listTools(worker: boolean): McpToolDef[] {
+const READ_ONLY_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const WRITE_ANNOTATIONS = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const HOT_TOOL_META = { alwaysLoaded: true, "anthropic/alwaysLoad": true };
+const COMPACT_TOOL_NAMES: Record<string, true> = {
+	memory_get: true,
+	memory_search: true,
+	memory_recall: true,
+	memory_show: true,
+	memory_remember: true,
+	memory_update: true,
+	memory_forget: true,
+	memory_brief: true,
+};
+const COMPACT_WORKER_TOOL_NAMES: Record<string, true> = {
+	memory_get: true,
+	memory_search: true,
+	memory_recall: true,
+	memory_show: true,
+};
+
+function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpToolDef[] {
 	const readTools: McpToolDef[] = [
 		{
 			name: "memory_get",
 			description: "Fetch full body, applicability boundary, and transcript evidence for one or more memory IDs seen in the boot index.",
-			_meta: { alwaysLoaded: true },
+			_meta: HOT_TOOL_META,
+			annotations: READ_ONLY_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -89,13 +125,15 @@ function listTools(worker: boolean): McpToolDef[] {
 			name: "memory_search",
 			description:
 				"Search personal memories (preferences, decisions, pitfalls). Separate synonyms with | to search multiple phrasings at once.",
-			_meta: { alwaysLoaded: true },
+			_meta: HOT_TOOL_META,
+			annotations: READ_ONLY_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
 					query: { type: "string", description: 'Keywords or synonyms separated by |, e.g. "build error | compilation"' },
 					kind: { type: "string", enum: ["all", "preference", "decision", "pitfall"] },
 					scope: { type: "string", description: 'Filter scope ("global" or a project key)' },
+					strictScope: { type: "boolean" },
 					pathHint: { type: "string", description: "Optional current file/module path hint to boost path-scoped memories" },
 					cwd: { type: "string", description: "Working directory to infer current project scope" },
 					limit: { type: "number", description: "Max results (1-20, default 8)" },
@@ -107,6 +145,7 @@ function listTools(worker: boolean): McpToolDef[] {
 		{
 			name: "memory_context",
 			description: "Return current project identity, project brief, pinned core memories, and memory store stats.",
+			annotations: READ_ONLY_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -119,6 +158,7 @@ function listTools(worker: boolean): McpToolDef[] {
 			name: "memory_trace",
 			description:
 				"Inspect which core memories were injected at boot and which memories were actively read/searched during this session. Use when the user asks whether an old memory influenced a decision.",
+			annotations: READ_ONLY_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -132,17 +172,23 @@ function listTools(worker: boolean): McpToolDef[] {
 		{
 			name: "memory_recall",
 			description:
-				"Search verbatim past conversations across all installed AI harnesses (OMP, AGY, Claude Code, Codex, Pi, OpenCode, Hermes). Defaults to current project + global for privacy; pass allProjects=true only when cross-project recall is explicitly needed.",
-			_meta: { alwaysLoaded: true },
+				"Search verbatim past conversations across all installed AI harnesses. Defaults to current project + global for privacy; pass allProjects=true only when cross-project recall is explicitly needed.",
+			_meta: HOT_TOOL_META,
+			annotations: READ_ONLY_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
 					query: { type: "string", description: "Search query in past conversations (fast indexed search for both CJK and English)" },
-					harness: { type: "string", enum: ["omp", "claude", "codex", "agy", "pi", "opencode", "hermes"] },
+					harness: {
+						type: "string",
+						description:
+							"Optional harness filter, e.g. claude, codex, cursor, zed, goose, gemini, cline, roo, agy, omp, pi, opencode, hermes",
+					},
 					project: { type: "string", description: "Optional project key filter" },
 					allProjects: { type: "boolean", description: "Set true to search across other unrelated projects (default false)" },
 					cwd: { type: "string" },
 					since: { type: "string", description: 'Time window, e.g. "2d", "30d", or ISO date' },
+					until: { type: "string" },
 					limit: { type: "number", description: "Max results (1-30, default 8)" },
 					includeNoise: { type: "boolean" },
 				},
@@ -153,7 +199,8 @@ function listTools(worker: boolean): McpToolDef[] {
 			name: "memory_show",
 			description:
 				"Read verbatim messages around a sequence number from a recalled conversation. Enforces the current project fence unless allProjects=true.",
-			_meta: { alwaysLoaded: true },
+			_meta: HOT_TOOL_META,
+			annotations: READ_ONLY_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -170,15 +217,34 @@ function listTools(worker: boolean): McpToolDef[] {
 				required: ["sessionId"],
 			},
 		},
+		{
+			name: "memory_receipt",
+			description: "Return a concise plain-language summary of memory changes made in this session (or structured JSON when json=true).",
+			annotations: READ_ONLY_ANNOTATIONS,
+			inputSchema: {
+				type: "object",
+				properties: {
+					cwd: { type: "string" },
+					project: { type: "string" },
+					session: { type: "string" },
+					since: { type: "string", description: 'Fallback window if no session id (e.g. "2h")' },
+					json: { type: "boolean", description: "Return structured JSON (schemaVersion: 2)" },
+				},
+			},
+		},
 	];
 
-	if (worker) return readTools;
+	if (worker) {
+		if (profile === "compact") return readTools.filter(tool => COMPACT_WORKER_TOOL_NAMES[tool.name] === true);
+		return readTools;
+	}
 
 	const writeTools: McpToolDef[] = [
 		{
 			name: "memory_remember",
 			description:
 				"Save a personal memory and commit it to Git. Use memory_undo or memory_forget to reverse a change.",
+			annotations: WRITE_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -194,6 +260,8 @@ function listTools(worker: boolean): McpToolDef[] {
 					scope: { type: "string", description: '"global" or project key (defaults to global for preference, current project otherwise)' },
 					cwd: { type: "string" },
 					tags: { type: "array", items: { type: "string" }, description: "Optional search tags" },
+					aliases: { type: "array", items: { type: "string" } },
+					expiresAt: { type: "string" },
 					source: { type: "string", description: "Optional provenance (session id, commit, or file)" },
 					session: { type: "string", description: "Optional explicit session ID override for multi-session MCP hosts" },
 				},
@@ -204,6 +272,7 @@ function listTools(worker: boolean): McpToolDef[] {
 			name: "memory_update",
 			description:
 				"Update an existing non-pinned memory by ID and commit to Git. Pinned (📌) memories are protected against AI edits and can only be changed by the user via CLI.",
+			annotations: WRITE_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -216,6 +285,8 @@ function listTools(worker: boolean): McpToolDef[] {
 					kind: { type: "string", enum: ["preference", "decision", "pitfall"] },
 					scope: { type: "string" },
 					tags: { type: "array", items: { type: "string" } },
+					aliases: { type: "array", items: { type: "string" } },
+					expiresAt: { type: "string" },
 					source: { type: "string" },
 					session: { type: "string" },
 				},
@@ -226,6 +297,7 @@ function listTools(worker: boolean): McpToolDef[] {
 			name: "memory_forget",
 			description:
 				"Archive a non-pinned memory by ID (optionally recording supersededBy) or restore it with restore: true. Pinned (📌) memories cannot be archived via MCP.",
+			annotations: { ...WRITE_ANNOTATIONS, destructiveHint: true },
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -241,6 +313,7 @@ function listTools(worker: boolean): McpToolDef[] {
 		{
 			name: "memory_brief",
 			description: "Update or clear the current project's 2-line brief (goal + checkpoint).",
+			annotations: { ...WRITE_ANNOTATIONS, idempotentHint: true },
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -254,22 +327,9 @@ function listTools(worker: boolean): McpToolDef[] {
 			},
 		},
 		{
-			name: "memory_receipt",
-			description: "Return a concise plain-language summary of memory changes made in this session (or structured JSON when json=true).",
-			inputSchema: {
-				type: "object",
-				properties: {
-					cwd: { type: "string" },
-					project: { type: "string" },
-					session: { type: "string" },
-					since: { type: "string", description: 'Fallback window if no session id (e.g. "2h")' },
-					json: { type: "boolean", description: "Return structured JSON (schemaVersion: 2)" },
-				},
-			},
-		},
-		{
 			name: "memory_undo",
 			description: "Conflict-free logical undo of the last memory commit (or all commits from this session when scope='session').",
+			annotations: { ...WRITE_ANNOTATIONS, destructiveHint: true },
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -283,6 +343,7 @@ function listTools(worker: boolean): McpToolDef[] {
 			name: "memory_dream",
 			description:
 				"Inspect or apply a memory tidy plan and recent unreviewed sessions. Obtain user confirmation before calling action='apply'.",
+			annotations: { ...WRITE_ANNOTATIONS, destructiveHint: true },
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -315,6 +376,7 @@ function listTools(worker: boolean): McpToolDef[] {
 			name: "memory_pack",
 			description:
 				"Export a portable, secret-scrubbed migration bundle (.cluepack.gz) containing memories, briefs, config, and ONLY the past conversation transcripts referenced by memory evidence/source (skips unrelated chats by default so the bundle stays small and evidence links stay intact on a new machine).",
+			annotations: WRITE_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -329,6 +391,7 @@ function listTools(worker: boolean): McpToolDef[] {
 			name: "memory_unpack",
 			description:
 				"Import a clue migration bundle (.cluepack.gz or .json) on a new machine: safely merges memories (deduping and remapping superseded_by links), merges newer project briefs, imports bundled evidence transcripts into recall.db, and commits atomically (undoable via memory_undo).",
+			annotations: { ...WRITE_ANNOTATIONS, destructiveHint: true },
 			inputSchema: {
 				type: "object",
 				properties: {
@@ -342,7 +405,9 @@ function listTools(worker: boolean): McpToolDef[] {
 		},
 	];
 
-	return [...readTools, ...writeTools];
+	const allTools = [...readTools, ...writeTools];
+	if (profile === "compact") return allTools.filter(tool => COMPACT_TOOL_NAMES[tool.name] === true);
+	return allTools;
 }
 
 function toolText(text: string, isError = false): { content: Array<{ type: "text"; text: string }>; isError?: boolean } {
@@ -353,6 +418,47 @@ function resolveEnv(ctx: McpRuntimeContext): { config: ClueConfig; paths: CluePa
 	const config = loadClueConfig(ctx.explicitHome);
 	const paths = ensureClueStorage(config);
 	return { config, paths };
+}
+
+const HOOK_INSTRUCTIONS =
+	"clue memory is already injected by the host hook at session start; do not duplicate or restate it. Use memory_get / memory_search / memory_recall on demand for details, and memory_show to expand a transcript window.";
+const CLEAN_INSTRUCTIONS =
+	"clue memory is in clean mode: no personal memories are injected or auto-loaded. Memory tools remain available only on explicit user request.";
+const MCP_RULES =
+	"clue personal memory is available here. Use memory_get <id> to expand a memory, memory_search to search preferences/decisions/pitfalls, and memory_recall / memory_show to search past conversations. Write or update memories only when the user asks.";
+
+function truncateInstructions(text: string, maxLength: number): string {
+	if (text.length <= maxLength) return text;
+	return `${text.slice(0, maxLength - 1)}…`;
+}
+
+function resolveBootChannel(ctx: McpRuntimeContext): "hook" | "mcp" {
+	if (ctx.bootChannel === "hook" || ctx.bootChannel === "mcp") return ctx.bootChannel;
+	const env = (process.env.CLUE_BOOT_CHANNEL ?? "").trim().toLowerCase();
+	if (env === "hook" || env === "mcp") return env;
+	const harness = (ctx.harness ?? "").trim().toLowerCase();
+	if (harness === "agy" || harness === "claude" || harness === "codex" || harness === "hermes") return "hook";
+	return "mcp";
+}
+
+function buildInitializeInstructions(ctx: McpRuntimeContext): string {
+	if (resolveClueMode() === "clean") return truncateInstructions(CLEAN_INSTRUCTIONS, 300);
+	if (resolveBootChannel(ctx) === "hook") return truncateInstructions(HOOK_INSTRUCTIONS, 300);
+	let body = MCP_RULES;
+	try {
+		const { config, paths } = resolveEnv(ctx);
+		const { core } = partitionBootMemories(config, paths, null);
+		if (core.length > 0) {
+			const lines = core.map(m => {
+				const boundary = m.boundary ? ` (when: ${m.boundary})` : "";
+				return `- [#${m.id}] ${m.body}${boundary}`;
+			});
+			body = `${MCP_RULES}\n\nGlobal pinned core:\n${lines.join("\n")}`;
+		}
+	} catch {
+		// Keep the minimal usage rules if the memory store cannot be read.
+	}
+	return truncateInstructions(redactSecrets(body), 1500);
 }
 
 function asStr(v: unknown): string | undefined {
@@ -376,9 +482,10 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 	const worker = isWorkerRole();
 	const { config, paths } = resolveEnv(ctx);
 	const explicitCwd = asStr(args.cwd);
+	const rootCwd = ctx.rootCwd && !isHarnessInternalDir(ctx.rootCwd) ? ctx.rootCwd : undefined;
 	const fallbackCwd = ctx.defaultCwd ?? process.cwd();
-	const internalHostDir = !explicitCwd && isHarnessInternalDir(fallbackCwd);
-	const cwd = explicitCwd ?? fallbackCwd;
+	const internalHostDir = !explicitCwd && !rootCwd && isHarnessInternalDir(fallbackCwd);
+	const cwd = explicitCwd ?? rootCwd ?? fallbackCwd;
 	const identity = resolveProjectIdentity(cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 	const projectKey = asStr(args.project)?.toLowerCase() ?? identity.projectKey;
 	const session = asStr(args.session) ?? ctx.session ?? "";
@@ -485,13 +592,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const sessionId = asStr(args.sessionId);
 			if (!sessionId) return toolText("memory_show 需要 sessionId。", true);
 			const allProjects = asBool(args.allProjects);
-			indexRecallSessions(paths.recallDbPath, {
-				lockPath: paths.recallLockPath,
-				worktreeSuffixes: config.worktreeSuffixes,
-				workspaceRoots: config.workspaceRoots,
-				projectAliases: config.projectAliases,
-			});
-			const res = showSessionWindow(paths.recallDbPath, {
+			const showOpts = {
 				idPrefix: sessionId,
 				project: projectKey ?? (internalHostDir ? "__global_only__" : null),
 				allProjects,
@@ -500,7 +601,18 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				offset: asNum(args.offset),
 				limit: asNum(args.limit),
 				full: asBool(args.full),
-			});
+			};
+			let res = showSessionWindow(paths.recallDbPath, showOpts);
+			const crossProjectDenied = !res.ok && res.message.includes("属于其他项目");
+			if (!res.ok && !crossProjectDenied) {
+				indexRecallSessions(paths.recallDbPath, {
+					lockPath: paths.recallLockPath,
+					worktreeSuffixes: config.worktreeSuffixes,
+					workspaceRoots: config.workspaceRoots,
+					projectAliases: config.projectAliases,
+				});
+				res = showSessionWindow(paths.recallDbPath, showOpts);
+			}
 			return toolText(res.message, !res.ok);
 		}
 
@@ -711,6 +823,7 @@ export function handleMcpRequest(req: JsonRpcRequest, ctx: McpRuntimeContext): J
 				protocolVersion: requested,
 				capabilities: { tools: {} },
 				serverInfo: { name: "clue", version: ctx.version },
+				instructions: buildInitializeInstructions(ctx),
 			},
 		};
 	}
@@ -720,7 +833,9 @@ export function handleMcpRequest(req: JsonRpcRequest, ctx: McpRuntimeContext): J
 	}
 
 	if (req.method === "tools/list") {
-		return { jsonrpc: "2.0", id, result: { tools: listTools(isWorkerRole()) } };
+		const envProfile = (process.env.CLUE_MCP_TOOLS ?? "").trim().toLowerCase() === "compact" ? "compact" : "full";
+		const profile = ctx.profile ?? envProfile;
+		return { jsonrpc: "2.0", id, result: { tools: listTools(isWorkerRole(), profile) } };
 	}
 
 	if (req.method === "tools/call") {
@@ -746,6 +861,32 @@ export function handleMcpRequest(req: JsonRpcRequest, ctx: McpRuntimeContext): J
 	return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${req.method}` } };
 }
 
+function clientSupportsRoots(params: Record<string, unknown> | undefined): boolean {
+	const capabilities = params?.capabilities;
+	if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) return false;
+	if (!("roots" in capabilities)) return false;
+	const roots = capabilities.roots;
+	return roots === true || (typeof roots === "object" && roots !== null && !Array.isArray(roots));
+}
+
+function firstValidRootPath(result: unknown): string | undefined {
+	if (!result || typeof result !== "object" || Array.isArray(result) || !("roots" in result)) return undefined;
+	const roots = result.roots;
+	if (!Array.isArray(roots)) return undefined;
+	for (const root of roots) {
+		if (!root || typeof root !== "object" || Array.isArray(root) || !("uri" in root)) continue;
+		const uri = root.uri;
+		if (typeof uri !== "string" || !/^file:/i.test(uri)) continue;
+		try {
+			const path = fileURLToPath(uri);
+			if (!isHarnessInternalDir(path)) return path;
+		} catch {
+			// Skip malformed file URIs.
+		}
+	}
+	return undefined;
+}
+
 /**
  * Pure stdio MCP server (no background daemon, no ports): starts on demand when a client connects
  * and exits cleanly when stdin closes. Supports both newline-delimited JSON and Content-Length framing.
@@ -753,9 +894,12 @@ export function handleMcpRequest(req: JsonRpcRequest, ctx: McpRuntimeContext): J
 export async function runMcpStdioServer(ctx: McpRuntimeContext): Promise<void> {
 	let framing: "unknown" | "line" | "lsp" = "unknown";
 	let buf = Buffer.alloc(0);
+	let clientRootsSupported = false;
+	let rootsRequestSeq = 0;
+	const pendingRoots = new Set<string>();
 
-	const writeResponse = (res: JsonRpcResponse) => {
-		const body = JSON.stringify(res);
+	const writeMessage = (message: unknown) => {
+		const body = JSON.stringify(message);
 		if (framing === "lsp") {
 			const header = `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n`;
 			process.stdout.write(header + body);
@@ -763,12 +907,41 @@ export async function runMcpStdioServer(ctx: McpRuntimeContext): Promise<void> {
 			process.stdout.write(`${body}\n`);
 		}
 	};
+	const writeResponse = (res: JsonRpcResponse) => writeMessage(res);
+
+	const requestRoots = () => {
+		const id = `clue-roots-${Date.now().toString(36)}-${++rootsRequestSeq}`;
+		pendingRoots.add(id);
+		writeMessage({ jsonrpc: "2.0", id, method: "roots/list", params: {} });
+		const timer = setTimeout(() => {
+			pendingRoots.delete(id);
+		}, 500);
+		(timer as unknown as { unref?: () => void }).unref?.();
+	};
 
 	const dispatch = (raw: string) => {
 		const trimmed = raw.trim();
 		if (!trimmed) return;
 		try {
 			const req = JSON.parse(trimmed) as JsonRpcRequest;
+			if (typeof req?.method !== "string") {
+				if (typeof req?.id === "string" && pendingRoots.has(req.id)) {
+					pendingRoots.delete(req.id);
+					if (req.error === undefined) {
+						const rootPath = firstValidRootPath(req.result);
+						if (rootPath) ctx.rootCwd = rootPath;
+					}
+					return;
+				}
+				if (typeof req?.id === "string" && req.id.startsWith("clue-roots-")) return;
+			} else if (req.method === "initialize") {
+				clientRootsSupported = clientSupportsRoots(req.params);
+			} else if (
+				clientRootsSupported &&
+				(req.method === "notifications/initialized" || req.method === "notifications/roots/list_changed")
+			) {
+				requestRoots();
+			}
 			const res = handleMcpRequest(req, ctx);
 			if (res) writeResponse(res);
 		} catch (err) {
