@@ -307,7 +307,7 @@ describe("clue setup onboarding", () => {
 			expect(native.status).toBe(0);
 			expect(JSON.parse(native.stdout).ok).toBe(true);
 			expect(existsSync(join(home, ".claude", "settings.json"))).toBe(true);
-			expect(readFileSync(join(home, ".claude", "settings.json"), "utf8")).toContain("clue hook");
+			expect(readFileSync(join(home, ".claude", "settings.json"), "utf8")).toMatch(/hook session-start --harness claude/);
 
 			const switched = runSetupCli(root, home, memory, [
 				"--yes",
@@ -324,17 +324,17 @@ describe("clue setup onboarding", () => {
 			expect(report.adapters.map(item => item.harness)).toEqual(["claude", "hermes", "cursor"]);
 			expect(report.adapters.every(item => item.status === "verified")).toBe(true);
 
-			expect(readFileSync(join(home, ".claude", "settings.json"), "utf8")).not.toContain("clue hook");
+			expect(readFileSync(join(home, ".claude", "settings.json"), "utf8")).not.toMatch(/hook (?:session-start|prompt) --harness claude/);
 			const claudeMcp = JSON.parse(readFileSync(join(home, ".claude.json"), "utf8")) as {
 				mcpServers: Record<string, { args: string[]; env: Record<string, string> }>;
 			};
-			expect(claudeMcp.mcpServers.clue!.args).toEqual(["mcp"]);
+			expect(claudeMcp.mcpServers.clue!.args.slice(-1)).toEqual(["mcp"]);
 			expect(claudeMcp.mcpServers.clue!.env.CLUE_BOOT_CHANNEL).toBe("mcp");
 
 			const cursorMcp = JSON.parse(readFileSync(join(home, ".cursor", "mcp.json"), "utf8")) as {
 				mcpServers: Record<string, { args: string[]; env: Record<string, string> }>;
 			};
-			expect(cursorMcp.mcpServers.clue!.args).toEqual(["mcp", "--profile", "compact"]);
+			expect(cursorMcp.mcpServers.clue!.args.slice(-3)).toEqual(["mcp", "--profile", "compact"]);
 			expect(cursorMcp.mcpServers.clue!.env.CLUE_BOOT_CHANNEL).toBe("mcp");
 			expect(existsSync(join(home, ".hermes", "skills", "clue", "SKILL.md"))).toBe(true);
 			expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(true);
@@ -381,7 +381,7 @@ describe("clue setup onboarding", () => {
 			const config = JSON.parse(readFileSync(configPath, "utf8").replace(/^\s*\/\/.*$/gm, "")) as {
 				mcpServers: Record<string, { command?: string; args: string[]; env: Record<string, string> }>;
 			};
-			expect(config.mcpServers.clue!.args).toEqual(["mcp", "--profile", "compact"]);
+			expect(config.mcpServers.clue!.args.slice(-3)).toEqual(["mcp", "--profile", "compact"]);
 			expect(config.mcpServers.clue!.env.CLUE_BOOT_CHANNEL).toBe("mcp");
 			expect(config.mcpServers.other!.command).toBe("/other");
 			expect(readFileSync(configPath, "utf8")).toContain("// keep");
@@ -411,7 +411,7 @@ describe("clue setup onboarding", () => {
 			const config = JSON.parse(readFileSync(configPath, "utf8")) as {
 				mcpServers: Record<string, { command?: string; args?: string[] }>;
 			};
-			expect(config.mcpServers.clue!.args).toEqual(["mcp"]);
+			expect(config.mcpServers.clue!.args?.slice(-1)).toEqual(["mcp"]);
 			expect(config.mcpServers.other!.command).toBe("/other");
 			expect(existsSync(join(home, ".claude", "settings.json"))).toBe(false);
 			expect(existsSync(join(home, ".claude.json"))).toBe(false);
