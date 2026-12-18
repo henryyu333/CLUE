@@ -29,13 +29,13 @@ The installer supports macOS, Windows, and Linux on x64 and arm64. It verifies S
 To install a specific version:
 
 ```bash
-export CLUE_VERSION=v0.1.2
-curl -fsSL https://github.com/henryyu333/CLUE/releases/download/v0.1.2/install.sh | sh
+export CLUE_VERSION=v0.1.3
+curl -fsSL https://github.com/henryyu333/CLUE/releases/download/v0.1.3/install.sh | sh
 ```
 
 ```powershell
-$env:CLUE_VERSION = "v0.1.2"
-irm https://github.com/henryyu333/CLUE/releases/download/v0.1.2/install.ps1 | iex
+$env:CLUE_VERSION = "v0.1.3"
+irm https://github.com/henryyu333/CLUE/releases/download/v0.1.3/install.ps1 | iex
 ```
 
 ## Use
@@ -56,26 +56,36 @@ clue setup
 Useful checks:
 
 ```bash
-clue setup --dry-run   # show planned changes without writing
-clue setup --strict    # fail if manual steps or detected tools remain unresolved
-clue setup --json      # machine-readable report
-clue doctor --adapters # inspect current wiring
+clue setup --dry-run            # show planned changes without writing
+clue setup --targets cursor,zed # wire specific tools only (or --skip ...)
+clue setup --strict             # fail if manual steps or detected tools remain unresolved
+clue setup --json               # machine-readable report
+clue doctor --adapters          # inspect current wiring across all 17 tools
+clue uninstall <target|--all>   # cleanly unwire clue while preserving comments & user config
+clue digest                     # optionally export a read-only CORE.md summary of global pinned core
 ```
 
 `setup` detects installed agents, backs up changed configuration, wires hooks/MCP/extensions, builds the conversation index, and verifies each tool. It preserves `CLUE_HOME` and `clue.config.json`. Repeat runs are safe.
 
-## Supported agents
+## Supported agents (17 harnesses)
 
-| Agent | Integration |
-| :--- | :--- |
-| Antigravity (AGY) | Hooks + stdio MCP; indexes terminal, ACP, and legacy sessions |
-| Claude Code | Hooks + stdio MCP |
-| Codex | Hooks + stdio MCP |
-| OMP | In-process extension; automatic memory injection and memory tools |
-| pi | In-process extension; works with Node.js `^22.19 || >=23.8` and Bun |
-| OpenCode | Plugin + CLI |
-| Hermes | Partial: skill installed automatically; hook YAML printed for manual setup |
-| Other MCP clients | Run `clue mcp` |
+| Agent | Tier | Integration & Session Recall |
+| :--- | :--- | :--- |
+| Antigravity (AGY) | Hook + MCP | Hooks + stdio MCP + Skill; indexes terminal, ACP, and legacy sessions |
+| Claude Code | Hook + MCP | Hooks + stdio MCP + Skill; indexes `~/.claude/projects/*.jsonl` |
+| Codex | Hook + MCP | Hooks + comment-safe TOML MCP + Skill; indexes `.jsonl` & `.jsonl.zst` |
+| OMP | Extension | In-process extension; automatic memory injection, tools & session recall |
+| pi | Extension | In-process extension (Node.js `^22.19 \|\| >=23.8` & Bun) & session recall |
+| OpenCode | Extension | Plugin + CLI; WAL-aware SQLite session recall |
+| Hermes | Hook | Skill installed automatically; hook YAML printed for manual setup; SQLite recall |
+| Cursor | MCP + Skill | JSONC MCP (`~/.cursor/mcp.json`) + shared skill; recalls `agent-transcripts` & `state.vscdb` |
+| Zed | MCP + Skill | JSONC `context_servers` + shared skill; recalls Zstd-compressed `threads.db` |
+| Goose | MCP + Skill | Comment-safe YAML `extensions` + shared skill; recalls WAL `sessions.db` & legacy JSONL |
+| Gemini CLI | MCP + Skill | JSONC MCP (`~/.gemini/settings.json`) + shared skill; recalls `~/.gemini/tmp/*/chats/` |
+| Cline / Roo Code | MCP + Skill | VS Code/Cursor globalStorage JSONC MCP + shared skill; recalls task histories |
+| Windsurf / Qwen / VS Code / Claude Desktop | MCP + Skill | Comment-safe JSONC MCP + shared skill (`~/.agents/skills/clue/SKILL.md`) |
+| Custom logs (Aider, SpecStory, exports) | Declarative | Configure `recall.customSources[]` (`markdown-turns` or `jsonl`) in `clue.config.json` |
+| Other MCP clients | MCP | Run `clue mcp` (`--profile compact` or `CLUE_MCP_TOOLS=compact` for 8-tool mode) |
 
 Source and standalone installations support **macOS, Windows, and Linux**. OMP and pi extensions are self-contained in the standalone binary; no Bun installation is required on the target machine.
 
@@ -172,7 +182,7 @@ Run the Linux installer **inside the WSL distro**. Windows and WSL have separate
 - **Read:** `clue boot` · `clue status` · `clue list` · `clue get <id...>` · `clue search "a | b"` · `clue brief` · `clue recall "<query>"` · `clue show <id-prefix> --around <seq>`
 - **Write:** `clue remember --kind <preference|decision|pitfall> --title "..." --body "..."` · `clue update <id> ...` · `clue forget <id>` · `clue unarchive <id>` · `clue pin|unpin <id>` · `clue brief --goal "..." --checkpoint "..."`
 - **History:** `clue trace` · `clue receipt` · `clue undo` · `clue log`
-- **Maintenance:** `clue setup` · `clue index` · `clue doctor --adapters` · `clue pack` · `clue unpack <file>` · `clue mcp` · `clue dream` · `clue export`
+- **Maintenance:** `clue setup` · `clue install` · `clue uninstall` · `clue digest` · `clue index` · `clue doctor --adapters` · `clue pack` · `clue unpack <file>` · `clue mcp [--profile compact]` · `clue dream` · `clue export`
 
 Run `clue --help` for all flags.
 

@@ -58,8 +58,8 @@ Each project can also hold one slim 2-line status card (`brief`): `goal` + `chec
 clue get 12 32
 clue search "build error | compilation" [--kind pitfall] [--path-hint "src/ui"]
 clue trace [--session <id>]
-clue recall "<words>" [--harness omp|claude|codex|agy|pi|opencode|hermes] [--all-projects] [--since 30d]
-clue show <session-id-prefix> --around <seq>
+clue recall "<words>" [--harness <name>] [--all-projects] [--since 30d] [--until <date>]
+clue show <session-id-prefix> --around <seq> [--full]
 
 # Direct write (auto-commits to Git)
 clue remember --kind pitfall --title "Windows Git 默认转换换行" --body "Windows 上 Git 可能把 LF 转换成 CRLF，导致文本比较出现整文件差异；记忆仓库需要固定换行策略。" --boundary "仅限 Windows 上的 Git 文本仓库" --tags "windows,git,line-endings,换行" --evidence "agy:abc123#14"
@@ -75,5 +75,7 @@ clue dream [--full] [--json]                           # actionable tidy plan + 
 clue dream --apply [--only 1,3]                        # apply confirmed tidy plan atomically in 1 commit (undoable via clue undo)
 clue pack [--out backup.cluepack.gz]                   # export lightweight migration bundle (memories + referenced transcripts only)
 clue unpack backup.cluepack.gz [--dry-run]             # safely merge/import bundle on a new machine (undoable via clue undo)
-clue doctor --adapters                                 # check memory integrity, hooks, skills, and MCP wiring
+clue doctor --adapters                                 # check memory integrity, hooks, skills, and MCP wiring across 17 hosts
+clue uninstall <target|--all> [--dry-run]              # surgically unwire clue while keeping user config & comments intact
+clue digest [--out <path>]                             # opt-in export of read-only CORE.md summary of global pinned core
 ```

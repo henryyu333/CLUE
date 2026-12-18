@@ -29,13 +29,13 @@ irm https://github.com/henryyu333/CLUE/releases/latest/download/install.ps1 | ie
 安装指定版本：
 
 ```bash
-export CLUE_VERSION=v0.1.2
-curl -fsSL https://github.com/henryyu333/CLUE/releases/download/v0.1.2/install.sh | sh
+export CLUE_VERSION=v0.1.3
+curl -fsSL https://github.com/henryyu333/CLUE/releases/download/v0.1.3/install.sh | sh
 ```
 
 ```powershell
-$env:CLUE_VERSION = "v0.1.2"
-irm https://github.com/henryyu333/CLUE/releases/download/v0.1.2/install.ps1 | iex
+$env:CLUE_VERSION = "v0.1.3"
+irm https://github.com/henryyu333/CLUE/releases/download/v0.1.3/install.ps1 | iex
 ```
 
 ## 使用
@@ -56,26 +56,36 @@ clue setup
 常用检查：
 
 ```bash
-clue setup --dry-run   # 只显示计划，不写文件
-clue setup --strict    # 有手动项或未解决工具时返回失败
-clue setup --json      # 输出机器可读报告
-clue doctor --adapters # 检查当前接入状态
+clue setup --dry-run            # 只显示计划，不写文件
+clue setup --targets cursor,zed # 仅接入指定工具（或用 --skip 跳过）
+clue setup --strict             # 有手动项或未解决工具时返回失败
+clue setup --json               # 输出机器可读报告
+clue doctor --adapters          # 检查全部 17 端接入状态
+clue uninstall <target|--all>   # 精准卸载 clue，保留原配置注释与用户配置
+clue digest                     # 按需导出全局置顶核心的只读摘要 CORE.md
 ```
 
 `setup` 会检测已安装工具、备份被修改的配置、接入 Hooks/MCP/扩展、建立历史会话索引，并逐工具验证。它保留 `CLUE_HOME` 和 `clue.config.json`，重复运行安全。
 
-## 支持的 AI 工具
+## 支持的 AI 工具（17 端）
 
-| 工具 | 接入方式 |
-| :--- | :--- |
-| Antigravity (AGY) | Hooks + stdio MCP；索引终端、ACP 和旧版会话 |
-| Claude Code | Hooks + stdio MCP |
-| Codex | Hooks + stdio MCP |
-| OMP | 进程内扩展；自动注入记忆并提供记忆工具 |
-| pi | 进程内扩展；支持 Node.js `^22.19 || >=23.8` 和 Bun |
-| OpenCode | 插件 + CLI |
-| Hermes | 部分支持：自动安装技能，Hook YAML 需手动粘贴 |
-| 其他 MCP 客户端 | 运行 `clue mcp` |
+| 工具 | 接入层级 | 接线方式与历史会话召回 |
+| :--- | :--- | :--- |
+| Antigravity (AGY) | Hook + MCP | Hooks + stdio MCP + 技能；索引终端、ACP 与旧版会话 |
+| Claude Code | Hook + MCP | Hooks + stdio MCP + 技能；索引 `~/.claude/projects/*.jsonl` |
+| Codex | Hook + MCP | Hooks + 保留注释的 TOML MCP + 技能；索引 `.jsonl` 与 `.jsonl.zst` |
+| OMP | 进程内扩展 | 自动注入记忆、内置工具与历史会话召回 |
+| pi | 进程内扩展 | 支持 Node.js `^22.19 \|\| >=23.8` 和 Bun，内置历史会话召回 |
+| OpenCode | 插件 + CLI | 自动插件接线；WAL 感知 SQLite 会话召回 |
+| Hermes | Hook | 自动安装技能，打印 Hook YAML 供手动粘贴；SQLite 会话召回 |
+| Cursor | MCP + 技能 | JSONC MCP（`~/.cursor/mcp.json`）+ 通用技能；召回 `agent-transcripts` 与 `state.vscdb` |
+| Zed | MCP + 技能 | JSONC `context_servers` + 通用技能；召回 Zstd 压缩的 `threads.db` |
+| Goose | MCP + 技能 | 保留注释的 YAML `extensions` + 通用技能；召回 WAL `sessions.db` 与旧版 JSONL |
+| Gemini CLI | MCP + 技能 | JSONC MCP（`~/.gemini/settings.json`）+ 通用技能；召回 `~/.gemini/tmp/*/chats/` |
+| Cline / Roo Code | MCP + 技能 | VS Code/Cursor globalStorage JSONC MCP + 通用技能；召回任务历史 |
+| Windsurf / Qwen / VS Code / Claude Desktop | MCP + 技能 | 保留注释的 JSONC MCP + 通用技能（`~/.agents/skills/clue/SKILL.md`） |
+| 自定义历史源（Aider、SpecStory、导出文件） | 声明式配置 | 在 `clue.config.json` 配置 `recall.customSources[]`（`markdown-turns` / `jsonl`） |
+| 其他 MCP 客户端 | MCP | 运行 `clue mcp`（支持 `--profile compact` 或 `CLUE_MCP_TOOLS=compact` 8 工具精简档） |
 
 源码与单文件安装都支持 **macOS、Windows 和 Linux**。单文件程序内置完整的 OMP/pi 扩展，目标机器不需要安装 Bun。
 
@@ -172,7 +182,7 @@ bun run build
 - **读取**：`clue boot` · `clue status` · `clue list` · `clue get <id...>` · `clue search "说法1 | 说法2"` · `clue brief` · `clue recall "<查询>"` · `clue show <id-prefix> --around <序号>`
 - **写入**：`clue remember --kind <preference|decision|pitfall> --title "..." --body "..."` · `clue update <id> ...` · `clue forget <id>` · `clue unarchive <id>` · `clue pin|unpin <id>` · `clue brief --goal "..." --checkpoint "..."`
 - **历史**：`clue trace` · `clue receipt` · `clue undo` · `clue log`
-- **维护**：`clue setup` · `clue index` · `clue doctor --adapters` · `clue pack` · `clue unpack <file>` · `clue mcp` · `clue dream` · `clue export`
+- **维护**：`clue setup` · `clue install` · `clue uninstall` · `clue digest` · `clue index` · `clue doctor --adapters` · `clue pack` · `clue unpack <file>` · `clue mcp [--profile compact]` · `clue dream` · `clue export`
 
 完整参数见 `clue --help`。
 
