@@ -2,8 +2,19 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { inspectHarnessAdapters, type InstallTarget } from "../adapters/status.ts";
-import { installHarnessAdapter, type InstallResult } from "../adapters/install.ts";
+import {
+	inspectHarnessAdapters,
+	isStatusSatisfiedForMode,
+	type HarnessAdapterStatus,
+	type InstallTarget,
+} from "../adapters/status.ts";
+import {
+	installCustomMcpAdapter,
+	installHarnessAdapter,
+	type InstallResult,
+} from "../adapters/install.ts";
+import { INTEGRATION_MODE_DESCRIPTIONS, type IntegrationMode } from "../adapters/registry.ts";
+import { inspectAdapterState, type CustomMcpRecord } from "../adapters/state.ts";
 import { indexRecallSessions, type IndexSummary } from "../recall/store.ts";
 import { getCluePaths, loadClueConfig, type ClueConfig, type CluePaths } from "./config.ts";
 import { ensureClueStorage } from "./storage.ts";
@@ -27,6 +38,14 @@ export interface SetupAdapterResult {
 	notes: string[];
 }
 
+export interface SetupCustomMcpResult {
+	configPath: string;
+	status: SetupStatus;
+	detail: string;
+	changes: string[];
+	notes: string[];
+}
+
 export interface SetupReport {
 	ok: boolean;
 	home: string;
@@ -35,6 +54,7 @@ export interface SetupReport {
 	preflight: SetupPreflight;
 	storage: { status: SetupStatus; detail: string };
 	adapters: SetupAdapterResult[];
+	customMcp?: SetupCustomMcpResult;
 	index: { status: SetupStatus; detail: string; summary?: IndexSummary };
 	verification: { status: SetupStatus; detail: string };
 }
@@ -42,11 +62,40 @@ export interface SetupReport {
 export interface SetupOptions {
 	home?: string;
 	homeDir?: string;
+	platform?: string;
 	bin?: string;
 	dryRun?: boolean;
 	strict?: boolean;
 	targets?: InstallTarget[];
 	skip?: InstallTarget[];
+	mode?: IntegrationMode;
+	modes?: Partial<Record<InstallTarget, IntegrationMode>>;
+	mcpConfig?: string;
+}
+
+export type DiscoveredAdapterOption = HarnessAdapterStatus;
+
+export interface SetupGenericOption {
+	id: "custom-mcp" | "cli";
+	label: string;
+	summary: string;
+	usage: string;
+}
+
+export interface SetupDiscoveryReport {
+	ok: boolean;
+	home: string;
+	preflight: SetupPreflight;
+	adapters: DiscoveredAdapterOption[];
+	customMcp: CustomMcpRecord[];
+	cliSkillEnabled: boolean;
+	genericOptions: SetupGenericOption[];
+}
+
+export interface SetupDiscoveryOptions {
+	home?: string;
+	homeDir?: string;
+	platform?: string;
 }
 
 function validateBriefs(paths: CluePaths): string | null {
@@ -126,6 +175,84 @@ export function preflightSetup(config: ClueConfig, paths: CluePaths, homeDir = h
 	return { ok: errors.length === 0, errors, warnings, needsStorage };
 }
 
+function buildGenericSetupOptions(): SetupGenericOption[] {
+	return [
+		{
+			id: "custom-mcp",
+			label: "自定义 MCP 配置文件",
+			summary: "把 clue 写入任意 JSON/JSONC MCP 配置文件的指定根键。",
+			usage: "clue setup --yes --mcp-config <path>",
+		},
+		{
+			id: "cli",
+			label: "纯 CLI + 通用技能",
+			summary: "只安装通用 Skill，不改动宿主配置文件。",
+			usage: "clue setup --yes --modes <harness>:cli",
+		},
+	];
+}
+
+export function discoverSetup(options: SetupDiscoveryOptions = {}): SetupDiscoveryReport {
+	const homeDir = options.homeDir ?? homedir();
+	const platform = options.platform ?? process.platform;
+	const config = loadClueConfig(options.home);
+	const paths = getCluePaths(config.home);
+	let preflight: SetupPreflight;
+	try {
+		preflight = preflightSetup(config, paths, homeDir);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		preflight = { ok: false, errors: [`记忆库预检失败：${detail}`], warnings: [], needsStorage: false };
+	}
+	const adapters = inspectHarnessAdapters(homeDir, platform)
+		.filter(adapter => adapter.detected)
+		.map(adapter => ({ ...adapter, supportedModes: [...adapter.supportedModes] }));
+	const state = inspectAdapterState(config.home).state;
+	return {
+		ok: preflight.ok,
+		home: config.home,
+		preflight,
+		adapters,
+		customMcp: state.customMcp,
+		cliSkillEnabled: state.cliSkillEnabled === true,
+		genericOptions: buildGenericSetupOptions(),
+	};
+}
+
+export function formatDiscoveryReport(report: SetupDiscoveryReport): string {
+	const lines: string[] = ["🔍 clue setup 探测结果（只读）"];
+	if (!report.preflight.ok) {
+		lines.push(...report.preflight.errors.map(error => `❌ ${error}`));
+	} else if (report.preflight.warnings.length > 0) {
+		lines.push(...report.preflight.warnings.map(warning => `- 注意：${warning}`));
+	}
+	if (report.adapters.length === 0) {
+		lines.push("- 未检测到已安装的 AI 工具。");
+	} else {
+		lines.push("检出的工具：");
+		for (const adapter of report.adapters) {
+			const current = adapter.currentMode ?? "未接入";
+			const recommended = `${adapter.recommendedMode}（${INTEGRATION_MODE_DESCRIPTIONS[adapter.recommendedMode].label}）`;
+			lines.push(
+				`- ${adapter.harness}: 当前 ${current} · 推荐 ${recommended} · 可选 ${adapter.supportedModes.join(" / ")}`,
+			);
+		}
+	}
+	if (report.customMcp.length > 0) {
+		lines.push(`自定义 MCP：已登记 ${report.customMcp.length} 个（${report.customMcp.map(record => record.path).join(", ")}）`);
+	} else {
+		lines.push("自定义 MCP：未登记");
+	}
+	lines.push(`纯 CLI 通用技能：${report.cliSkillEnabled ? "已启用" : "未启用"}`);
+	lines.push(`通用接入：${report.genericOptions.map(option => `${option.label}（${option.usage}）`).join("；")}`);
+	if (report.preflight.ok) {
+		lines.push("下一步：在终端运行 `clue setup` 交互选择接入方式，或运行 `clue setup --yes` 按推荐一键开箱配置。");
+	} else {
+		lines.push("请先修复以上预检问题，再运行 `clue setup`。");
+	}
+	return lines.join("\n");
+}
+
 function verifyStorage(paths: CluePaths): { status: SetupStatus; detail: string } {
 	const errors: string[] = [];
 	const head = getHeadSha(paths.home);
@@ -140,8 +267,18 @@ function verifyStorage(paths: CluePaths): { status: SetupStatus; detail: string 
 	return { status: "verified", detail: `${inspected.rows.length} 条记忆，Git 基线 ${head.slice(0, 7)}` };
 }
 
+function selectedModeFor(adapter: HarnessAdapterStatus, options: SetupOptions): IntegrationMode {
+	if (options.modes) {
+		for (const [key, value] of Object.entries(options.modes)) {
+			if (key.toLowerCase() === adapter.harness && value) return value;
+		}
+	}
+	return options.mode ?? adapter.recommendedMode;
+}
+
 export function runSetup(options: SetupOptions = {}): SetupReport {
 	const homeDir = options.homeDir ?? homedir();
+	const platform = options.platform ?? process.platform;
 	const config = loadClueConfig(options.home);
 	const paths = getCluePaths(config.home);
 	let preflight: SetupPreflight;
@@ -169,38 +306,90 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 		return report;
 	}
 
-	const targetFilter = options.targets ? new Set(options.targets) : null;
+	const targetFilter = options.targets
+		? new Set(options.targets)
+		: options.modes
+			? new Set(Object.keys(options.modes).map(key => key.toLowerCase() as InstallTarget))
+			: null;
 	const skipFilter = new Set(options.skip ?? []);
-	const detected = inspectHarnessAdapters(homeDir).filter(
+	const detected = inspectHarnessAdapters(homeDir, platform).filter(
 		adapter =>
 			adapter.detected &&
 			(!targetFilter || targetFilter.has(adapter.harness)) &&
 			!skipFilter.has(adapter.harness),
 	);
+	const customRequested = options.mcpConfig !== undefined;
+	const customMode = options.mode === "mcp-compact" ? "mcp-compact" : "mcp";
+
 	if (options.dryRun) {
 		for (const adapter of detected) {
+			const mode = selectedModeFor(adapter, options);
 			try {
-				const applied = installHarnessAdapter({ target: adapter.harness, clueBin: options.bin, homeDir, clueHome: config.home, dryRun: true });
-				const manual = applied.manualRequired === true && !adapter.wired;
+				const applied = installHarnessAdapter({
+					target: adapter.harness,
+					clueBin: options.bin,
+					homeDir,
+					clueHome: config.home,
+					dryRun: true,
+					mode,
+					platform,
+				});
+				const manual = applied.manualRequired === true && !(mode === "native" && adapter.wired);
 				const duplicateWarning = (applied.duplicateExtensions?.length ?? 0) > 0;
 				const staleGuard = adapter.warnings.includes("stale-guard-hook");
 				const status = !applied.ok || duplicateWarning || staleGuard ? "failed" : manual && options.strict ? "manual" : "planned";
 				const detail = !applied.ok
-					? "安装预检失败"
+					? applied.notes.join("；") || "安装预检失败"
 					: duplicateWarning
 						? "检测到其他 clue 扩展，可能重复注入"
 						: staleGuard
 							? "存在已废弃的 guard Hook"
 							: manual && options.strict
 								? "需要手动配置 Hermes Hook"
-								: "预检通过，计划写入";
+								: `预检通过，计划按 ${mode} 模式写入`;
 				report.adapters.push({ harness: adapter.harness, status, detail, changes: applied.changes, notes: applied.notes });
 			} catch (error) {
-				report.adapters.push({ harness: adapter.harness, status: "failed", detail: error instanceof Error ? error.message : String(error), changes: [], notes: [] });
+				report.adapters.push({
+					harness: adapter.harness,
+					status: "failed",
+					detail: error instanceof Error ? error.message : String(error),
+					changes: [],
+					notes: [],
+				});
+			}
+		}
+		if (customRequested) {
+			try {
+				const custom = installCustomMcpAdapter({
+					configPath: options.mcpConfig ?? "",
+					mode: customMode,
+					clueBin: options.bin,
+					homeDir,
+					clueHome: config.home,
+					dryRun: true,
+					platform,
+				});
+				report.customMcp = {
+					configPath: custom.configPath,
+					status: custom.ok ? "planned" : "failed",
+					detail: custom.ok ? "预检通过，计划写入自定义 MCP 配置" : custom.notes.join("；") || "自定义 MCP 预检失败",
+					changes: custom.changes,
+					notes: custom.notes,
+				};
+			} catch (error) {
+				report.customMcp = {
+					configPath: options.mcpConfig ?? "",
+					status: "failed",
+					detail: error instanceof Error ? error.message : String(error),
+					changes: [],
+					notes: [],
+				};
 			}
 		}
 		report.verification = { status: "planned", detail: "dry-run 未执行写入或索引" };
-		report.ok = report.adapters.every(adapter => adapter.status === "planned") && (detected.length > 0 || !report.strict);
+		const customOk = report.customMcp === undefined || report.customMcp.status !== "failed";
+		const hasTarget = detected.length > 0 || report.customMcp !== undefined;
+		report.ok = customOk && report.adapters.every(adapter => adapter.status === "planned") && (hasTarget || !options.strict);
 		return report;
 	}
 
@@ -222,28 +411,76 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 
 	const failedAdapters: SetupAdapterResult[] = [];
 	const appliedByHarness = new Map<InstallTarget, InstallResult>();
+	const selectedModes = new Map<InstallTarget, IntegrationMode>();
 	for (const adapter of detected) {
+		const mode = selectedModeFor(adapter, options);
+		selectedModes.set(adapter.harness, mode);
 		try {
-			const applied = installHarnessAdapter({ target: adapter.harness, clueBin: options.bin, homeDir, clueHome: config.home });
+			const applied = installHarnessAdapter({
+				target: adapter.harness,
+				clueBin: options.bin,
+				homeDir,
+				clueHome: config.home,
+				mode,
+				platform,
+			});
 			appliedByHarness.set(adapter.harness, applied);
-			const manual = applied.manualRequired === true;
 			const result: SetupAdapterResult = {
 				harness: adapter.harness,
-				status: !applied.ok ? "failed" : manual ? "manual" : "applied",
-				detail: applied.ok ? "已写入配置" : "安装失败",
+				status: !applied.ok ? "failed" : applied.manualRequired ? "manual" : "applied",
+				detail: !applied.ok
+					? applied.notes.join("；") || "安装失败"
+					: applied.manualRequired
+						? applied.notes[0] ?? "需要手动完成配置"
+						: `已按 ${mode} 模式写入配置`,
 				changes: applied.changes,
 				notes: applied.notes,
 			};
 			report.adapters.push(result);
 			if (!applied.ok) failedAdapters.push(result);
 		} catch (error) {
-			const result: SetupAdapterResult = { harness: adapter.harness, status: "failed", detail: error instanceof Error ? error.message : String(error), changes: [], notes: [] };
+			const result: SetupAdapterResult = {
+				harness: adapter.harness,
+				status: "failed",
+				detail: error instanceof Error ? error.message : String(error),
+				changes: [],
+				notes: [],
+			};
 			report.adapters.push(result);
 			failedAdapters.push(result);
 		}
 	}
 
-	const statuses = inspectHarnessAdapters(homeDir);
+	if (customRequested) {
+		try {
+			const custom = installCustomMcpAdapter({
+				configPath: options.mcpConfig ?? "",
+				mode: customMode,
+				clueBin: options.bin,
+				homeDir,
+				clueHome: config.home,
+				dryRun: false,
+				platform,
+			});
+			report.customMcp = {
+				configPath: custom.configPath,
+				status: custom.ok ? "verified" : "failed",
+				detail: custom.ok ? `已写入自定义 MCP 配置（${customMode}）` : custom.notes.join("；") || "自定义 MCP 安装失败",
+				changes: custom.changes,
+				notes: custom.notes,
+			};
+		} catch (error) {
+			report.customMcp = {
+				configPath: options.mcpConfig ?? "",
+				status: "failed",
+				detail: error instanceof Error ? error.message : String(error),
+				changes: [],
+				notes: [],
+			};
+		}
+	}
+
+	const statuses = inspectHarnessAdapters(homeDir, platform);
 	for (const result of report.adapters) {
 		const status = statuses.find(item => item.harness === result.harness);
 		if (!status) {
@@ -253,23 +490,27 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 			continue;
 		}
 		if (result.status === "failed") continue;
-		if (result.harness === "hermes" && status.hookWired !== true) {
+		const mode = selectedModes.get(result.harness) ?? status.recommendedMode;
+		const applied = appliedByHarness.get(result.harness);
+		if (
+			result.harness === "hermes" &&
+			applied?.manualRequired === true &&
+			(mode !== "native" || status.hookWired !== true)
+		) {
 			result.status = "manual";
-			result.detail = "技能已安装；请按提示手动添加 Hermes Hook";
+			result.detail =
+				mode === "cli"
+					? "检测到 Hermes 手工 Hook；请手动清理 ~/.hermes/config.yaml 后再验收纯 CLI 模式"
+					: "技能已安装；请按提示手动添加 Hermes Hook";
 			continue;
 		}
-		const applied = appliedByHarness.get(result.harness);
 		const extensionDuplicate =
 			(result.harness === "omp" || result.harness === "pi") &&
 			existsSync(join(homeDir, `.${result.harness}`, "agent", "extensions", "clue-memory.ts")) &&
 			existsSync(join(homeDir, `.${result.harness}`, "agent", "extensions", "clue-memory.js"));
 		const duplicateWarning = (applied?.duplicateExtensions?.length ?? 0) > 0;
 		const staleGuard = status.warnings.includes("stale-guard-hook");
-		const isMcpOnly = status.tier === "mcp-only";
-		const wiredAndWiredPrereqs = isMcpOnly
-			? status.wired
-			: status.wired && status.skillWired === true && status.mcpWired !== false;
-		if (!wiredAndWiredPrereqs || extensionDuplicate || duplicateWarning || staleGuard) {
+		if (!isStatusSatisfiedForMode(status, mode) || extensionDuplicate || duplicateWarning || staleGuard) {
 			result.status = "failed";
 			result.detail = extensionDuplicate
 				? "同时存在 .ts 和 .js 扩展，可能重复注入"
@@ -277,7 +518,7 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 					? "检测到其他 clue 扩展，可能重复注入"
 					: staleGuard
 						? "存在已废弃的 guard Hook，请重新安装"
-						: status.detail;
+						: `安装后未满足 ${mode} 模式（${status.detail}）`;
 			failedAdapters.push(result);
 		} else {
 			result.status = "verified";
@@ -310,8 +551,16 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 	}
 	const manual = report.adapters.some(adapter => adapter.status === "manual");
 	const warning = report.index.status === "warning";
+	const customFailed = report.customMcp?.status === "failed";
 	const stageFailed = [report.storage.status, report.verification.status].includes("failed");
-	report.ok = !stageFailed && report.index.status !== "failed" && failedAdapters.length === 0 && (detected.length > 0 || !report.strict) && (!report.strict || (!manual && !warning));
+	const hasTarget = detected.length > 0 || report.customMcp !== undefined;
+	report.ok =
+		!stageFailed &&
+		report.index.status !== "failed" &&
+		failedAdapters.length === 0 &&
+		!customFailed &&
+		(hasTarget || !report.strict) &&
+		(!report.strict || (!manual && !warning));
 	return report;
 }
 
@@ -323,10 +572,16 @@ export function formatSetupReport(report: SetupReport): string {
 	];
 	if (report.preflight.errors.length > 0) lines.push(...report.preflight.errors.map(error => `- ${error}`));
 	if (report.preflight.warnings.length > 0) lines.push(...report.preflight.warnings.map(warning => `- 注意：${warning}`));
-	if (report.adapters.length === 0) lines.push("- 未检测到已安装的 AI 工具；请安装工具后重新运行 clue setup。");
+	if (report.adapters.length === 0 && !report.customMcp) {
+		lines.push("- 未检测到已安装的 AI 工具；请安装工具后重新运行 clue setup。");
+	}
 	for (const adapter of report.adapters) {
 		lines.push(`- ${adapter.harness}: ${adapter.detail}`);
 		for (const note of adapter.notes) lines.push(`  ${note.replaceAll("\n", "\n  ")}`);
+	}
+	if (report.customMcp) {
+		lines.push(`- 自定义 MCP（${report.customMcp.configPath}）: ${report.customMcp.detail}`);
+		for (const note of report.customMcp.notes) lines.push(`  ${note.replaceAll("\n", "\n  ")}`);
 	}
 	lines.push(`索引：${report.index.detail}`);
 	lines.push(`验证：${report.verification.detail}`);

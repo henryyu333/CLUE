@@ -61,7 +61,7 @@ exit 2
 	return { root, home, release, server, marker: join(root, "setup.log") };
 }
 
-async function runInstaller(fixture: InstallerFixture, setupExit = 0): Promise<InstallerResult> {
+async function runInstaller(fixture: InstallerFixture, setupExit = 0, autoSetup = false): Promise<InstallerResult> {
 	const child = Bun.spawn(["sh", INSTALLER], {
 		env: {
 			...process.env,
@@ -71,6 +71,7 @@ async function runInstaller(fixture: InstallerFixture, setupExit = 0): Promise<I
 			CLUE_RELEASE_BASE_URL: `http://127.0.0.1:${fixture.server.port}`,
 			CLUE_TEST_MARKER: fixture.marker,
 			CLUE_TEST_SETUP_EXIT: String(setupExit),
+			CLUE_AUTO_SETUP: autoSetup ? "1" : "0",
 		},
 		stdout: "pipe",
 		stderr: "pipe",
@@ -84,7 +85,7 @@ async function runInstaller(fixture: InstallerFixture, setupExit = 0): Promise<I
 }
 
 describe.skipIf(process.platform === "win32")("one-command POSIX installer", () => {
-	test("installs, runs setup, persists PATH once, and is idempotent", async () => {
+	test("installs, runs read-only discovery by default, persists PATH once, and is idempotent", async () => {
 		const fixture = makeFixture();
 		try {
 			const first = await runInstaller(fixture);
@@ -94,12 +95,31 @@ describe.skipIf(process.platform === "win32")("one-command POSIX installer", () 
 			expect(existsSync(target)).toBe(true);
 			expect(readlinkSync(link)).toBe(target);
 			expect(readFileSync(join(fixture.home, ".bashrc"), "utf8").match(/export PATH=/g)).toHaveLength(1);
-			expect(readFileSync(fixture.marker, "utf8").trim().split("\n").every(line => line.startsWith("setup --bin "))).toBe(true);
+			const firstLines = readFileSync(fixture.marker, "utf8").trim().split("\n");
+			expect(firstLines).toEqual(["setup --discover"]);
+			expect(firstLines.join("\n")).not.toContain("--yes");
+			expect(first.stdout).toContain("交互式选择接入方式");
+			expect(first.stdout).toContain("clue setup --yes");
 
 			const second = await runInstaller(fixture);
 			expect(second.status).toBe(0);
 			expect(readFileSync(join(fixture.home, ".bashrc"), "utf8").match(/export PATH=/g)).toHaveLength(1);
-			expect(readFileSync(fixture.marker, "utf8").trim().split("\n")).toHaveLength(2);
+			expect(readFileSync(fixture.marker, "utf8").trim().split("\n")).toEqual(["setup --discover", "setup --discover"]);
+		} finally {
+			fixture.server.stop(true);
+			rmSync(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	test("CLUE_AUTO_SETUP=1 runs one-click setup with --yes", async () => {
+		const fixture = makeFixture();
+		try {
+			const result = await runInstaller(fixture, 0, true);
+			expect(result.status).toBe(0);
+			const lines = readFileSync(fixture.marker, "utf8").trim().split("\n");
+			expect(lines).toHaveLength(1);
+			expect(lines[0]).toMatch(/^setup --bin .+ --yes$/);
+			expect(result.stdout).not.toContain("clue setup --yes` 按推荐");
 		} finally {
 			fixture.server.stop(true);
 			rmSync(fixture.root, { recursive: true, force: true });
@@ -120,31 +140,34 @@ describe.skipIf(process.platform === "win32")("one-command POSIX installer", () 
 		}
 	});
 
-	test("setup failure keeps a working activation and reports incomplete onboarding", async () => {
+	test("discovery failure keeps a working activation and reports incomplete onboarding", async () => {
 		const fixture = makeFixture();
 		try {
 			const result = await runInstaller(fixture, 1);
 			expect(result.status).toBe(1);
 			expect(result.stderr).toContain("setup is incomplete");
 			expect(existsSync(join(fixture.home, ".local", "bin", "clue"))).toBe(true);
-			expect(existsSync(fixture.marker)).toBe(true);
+			expect(readFileSync(fixture.marker, "utf8").trim()).toBe("setup --discover");
 		} finally {
 			fixture.server.stop(true);
 			rmSync(fixture.root, { recursive: true, force: true });
 		}
 	});
 
-	test("setup failure preserves the previous managed activation", async () => {
+	test("auto setup failure preserves the previous managed activation", async () => {
 		const fixture = makeFixture();
 		try {
-			const first = await runInstaller(fixture);
+			const first = await runInstaller(fixture, 0, true);
 			expect(first.status).toBe(0);
 			const link = join(fixture.home, ".local", "bin", "clue");
 			const oldTarget = readlinkSync(link);
-			const failed = await runInstaller(fixture, 1);
+			const failed = await runInstaller(fixture, 1, true);
 			expect(failed.status).toBe(1);
 			expect(failed.stderr).toContain("setup is incomplete");
 			expect(readlinkSync(link)).toBe(oldTarget);
+			const lines = readFileSync(fixture.marker, "utf8").trim().split("\n");
+			expect(lines).toHaveLength(2);
+			expect(lines.every(line => /^setup --bin .+ --yes$/.test(line))).toBe(true);
 		} finally {
 			fixture.server.stop(true);
 			rmSync(fixture.root, { recursive: true, force: true });

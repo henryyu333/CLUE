@@ -121,8 +121,16 @@ fi
 export PATH="$BIN_DIR:$PATH"
 
 printf 'Installed clue %s\n' "$version"
-if "$target/clue" setup --bin "$link"; then
-	exit 0
+if [ "${CLUE_AUTO_SETUP:-0}" = "1" ]; then
+	if "$target/clue" setup --bin "$link" --yes; then
+		exit 0
+	else
+		fail "clue setup is incomplete; clue remains installed and active. Fix the reported issue, then run: $link setup"
+	fi
 else
-	fail "clue setup is incomplete; clue remains installed and active. Fix the reported issue, then run: $link setup"
+	if ! "$target/clue" setup --discover; then
+		fail "clue setup is incomplete; clue remains installed and active. Fix the reported issue, then run: $link setup"
+	fi
+	printf '%s\n' '`clue` 已安装完成！在终端运行 `clue setup` 交互式选择接入方式，或运行 `clue setup --yes` 按推荐一键开箱配置。'
+	exit 0
 fi

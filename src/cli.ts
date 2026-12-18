@@ -86,7 +86,13 @@ import {
 	type IntegrationMode,
 } from "./adapters/install.ts";
 import { readAdapterState } from "./adapters/state.ts";
-import { runSetup, formatSetupReport } from "./core/setup.ts";
+import {
+	discoverSetup,
+	formatDiscoveryReport,
+	formatSetupReport,
+	runSetup,
+	type SetupOptions,
+} from "./core/setup.ts";
 import packageJson from "../package.json" with { type: "json" };
 import { runMcpStdioServer } from "./mcp/server.ts";
 
@@ -204,6 +210,60 @@ async function readStdinText(timeoutMs = 5000, explicit = false): Promise<string
 	return await promise;
 }
 
+function createTtyPrompter(): { ask(question: string): Promise<string>; close(): void } {
+	const stdin = process.stdin;
+	let buffer = "";
+	const lines: string[] = [];
+	const waiters: Array<(line: string) => void> = [];
+	let closed = false;
+	const pushLine = (line: string): void => {
+		const waiter = waiters.shift();
+		if (waiter) waiter(line);
+		else lines.push(line);
+	};
+	const flushLines = (): void => {
+		let match = buffer.match(/\r?\n|\r/);
+		while (match) {
+			const index = match.index ?? 0;
+			const line = buffer.slice(0, index);
+			buffer = buffer.slice(index + match[0].length);
+			pushLine(line);
+			match = buffer.match(/\r?\n|\r/);
+		}
+	};
+	const onData = (chunk: string | Uint8Array): void => {
+		buffer += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+		flushLines();
+	};
+	const onEnd = (): void => {
+		closed = true;
+		if (buffer.length > 0) {
+			pushLine(buffer);
+			buffer = "";
+		}
+		while (waiters.length > 0) waiters.shift()!("");
+	};
+	stdin.on("data", onData);
+	stdin.on("end", onEnd);
+	stdin.resume();
+	return {
+		ask(question: string): Promise<string> {
+			process.stdout.write(question);
+			if (lines.length > 0) return Promise.resolve(lines.shift()!);
+			if (closed) return Promise.resolve("");
+			const { promise, resolve } = Promise.withResolvers<string>();
+			waiters.push(resolve);
+			return promise;
+		},
+		close(): void {
+			stdin.removeListener("data", onData);
+			stdin.removeListener("end", onEnd);
+			stdin.pause();
+			if (typeof stdin.unref === "function") stdin.unref();
+		},
+	};
+}
+
 function getFlagStr(flags: Record<string, string | boolean>, key: string): string | undefined {
 	const v = flags[key];
 	return typeof v === "string" ? v : undefined;
@@ -303,7 +363,7 @@ Write (direct commit to Git; conflict-free logical undo):
 Server & Wiring:
   clue mcp [--home <dir>] [--cwd <dir>] [--profile full|compact]
   clue wrap | clue migrate | clue restore | clue accept "<reason>" | clue lock | clue unlock
-  clue setup [--dry-run] [--json] [--strict] [--targets a,b] [--skip c,d]
+  clue setup [--dry-run] [--json] [--strict] [--targets a,b] [--skip c,d] [--mode native|mcp|mcp-compact|cli] [--modes harness:mode,...] [--mcp-config <path>] [--discover] [--yes]
   clue digest [--out <path>] [--json]
   clue doctor [--adapters] [--json]
   clue install <${ADAPTER_TARGETS.join("|")}|--all> [--mode native|mcp|mcp-compact|cli] [--bin <path>] [--dry-run]
@@ -480,15 +540,174 @@ async function main(): Promise<void> {
 			}
 			return parts as InstallTarget[];
 		};
-		const report = runSetup({
-			home: getFlagStr(flags, "home"),
-			bin: getFlagStr(flags, "bin"),
-			dryRun: getFlagBool(flags, "dry-run"),
-			strict: getFlagBool(flags, "strict"),
-			targets: parseTargetList("targets"),
-			skip: parseTargetList("skip"),
-		});
-		if (getFlagBool(flags, "json")) console.log(JSON.stringify(report, null, 2));
+		const home = getFlagStr(flags, "home");
+		const bin = getFlagStr(flags, "bin");
+		const dryRun = getFlagBool(flags, "dry-run");
+		const json = getFlagBool(flags, "json");
+		const strict = getFlagBool(flags, "strict");
+		const yes = getFlagBool(flags, "yes");
+		const discover = getFlagBool(flags, "discover");
+		const targets = parseTargetList("targets");
+		const skip = [...(parseTargetList("skip") ?? [])];
+		const modeRaw = getFlagStr(flags, "mode")?.trim().toLowerCase();
+		if (modeRaw && !isIntegrationMode(modeRaw)) {
+			fail("--mode 必须是 native|mcp|mcp-compact|cli");
+		}
+		const mode = modeRaw && isIntegrationMode(modeRaw) ? modeRaw : undefined;
+		const modesRaw = getFlagStr(flags, "modes");
+		let modes: Partial<Record<InstallTarget, IntegrationMode>> | undefined;
+		if (modesRaw !== undefined) {
+			const parsed: Partial<Record<InstallTarget, IntegrationMode>> = {};
+			const tokens = modesRaw
+				.split(",")
+				.map(token => token.trim())
+				.filter(Boolean);
+			if (tokens.length === 0) fail("--modes 不能为空，格式例如 claude:mcp,cursor:mcp-compact");
+			for (const token of tokens) {
+				const sep = token.indexOf(":");
+				if (sep <= 0 || sep === token.length - 1) {
+					fail("--modes 格式应为 harness:mode，例如 claude:mcp,cursor:mcp-compact");
+				}
+				const harness = token.slice(0, sep).trim().toLowerCase();
+				const modeToken = token.slice(sep + 1).trim().toLowerCase();
+				if (!(ADAPTER_TARGETS as readonly string[]).includes(harness)) {
+					fail(`--modes 中的工具不存在：${harness}`);
+				}
+				if (modeToken === "skip") {
+					if (!skip.includes(harness as InstallTarget)) skip.push(harness as InstallTarget);
+					continue;
+				}
+				if (!isIntegrationMode(modeToken)) {
+					fail(`--modes 中的模式无效：${modeToken}（可选 native|mcp|mcp-compact|cli|skip）`);
+				}
+				parsed[harness as InstallTarget] = modeToken;
+			}
+			modes = parsed;
+		}
+		const mcpConfig = getFlagStr(flags, "mcp-config");
+		const explicitWrite = yes || targets !== undefined || mode !== undefined || modes !== undefined || mcpConfig !== undefined;
+		const tty = process.stdin.isTTY === true && process.stdout.isTTY === true;
+		const interactive =
+			tty &&
+			!yes &&
+			!discover &&
+			!dryRun &&
+			!json &&
+			!strict &&
+			targets === undefined &&
+			mode === undefined &&
+			modes === undefined &&
+			mcpConfig === undefined;
+		const setupBase = { home, bin, strict };
+
+		if (interactive) {
+			const discovery = discoverSetup({ home });
+			if (!discovery.preflight.ok) {
+				for (const error of discovery.preflight.errors) console.error(`❌ ${error}`);
+				process.exit(1);
+			}
+			const prompter = createTtyPrompter();
+			try {
+				console.log(formatDiscoveryReport(discovery));
+				console.log("");
+				console.log("[1 / 回车] 一键按推荐安装（直接配置以上全部工具）");
+				console.log("[2] 逐个选择接入方式或跳过（native / mcp / mcp-compact / cli / skip）");
+				console.log("[3] 添加自定义 MCP 配置文件路径");
+				console.log("[4] 取消（不修改任何文件）");
+				let choice = "";
+				for (let attempt = 0; attempt < 10; attempt++) {
+					choice = (await prompter.ask("请选择 [1/2/3/4]（回车默认 1）: ")).trim();
+					if (choice === "" || choice === "1" || choice === "2" || choice === "3" || choice === "4") break;
+					console.log("请输入 1、2、3 或 4（直接回车按推荐安装）。");
+				}
+				if (choice === "" || choice === "1") {
+					const report = runSetup({ ...setupBase, skip });
+					console.log(formatSetupReport(report));
+					if (!report.ok) process.exit(1);
+					return;
+				}
+				if (choice === "4") {
+					console.log("已取消，未修改任何文件。");
+					return;
+				}
+				if (choice === "3") {
+					const configPath = (await prompter.ask("请输入自定义 MCP 配置文件路径（留空取消）: ")).trim();
+					if (!configPath) {
+						console.log("已取消，未修改任何文件。");
+						return;
+					}
+					const report = runSetup({ ...setupBase, skip, mcpConfig: configPath });
+					console.log(formatSetupReport(report));
+					if (!report.ok) process.exit(1);
+					return;
+				}
+				if (choice !== "2") {
+					console.log("选择无效，已取消，未修改任何文件。");
+					return;
+				}
+				const selectedModes: Partial<Record<InstallTarget, IntegrationMode>> = {};
+				const selectedSkips = [...skip];
+				for (const adapter of discovery.adapters) {
+					let selected: IntegrationMode | "skip" | null = null;
+					for (let attempt = 0; attempt < 10; attempt++) {
+						const raw = (
+							await prompter.ask(
+								`${adapter.harness} 接入方式 [${adapter.supportedModes.join("/")}]（回车默认 ${adapter.recommendedMode}，输入 skip 跳过）: `,
+							)
+						)
+							.trim()
+							.toLowerCase();
+						const value = raw === "" ? adapter.recommendedMode : raw;
+						if (value === "skip") {
+							selected = "skip";
+							break;
+						}
+						if (isIntegrationMode(value)) {
+							selected = value;
+							break;
+						}
+						console.log("输入无效，请输入 native、mcp、mcp-compact、cli 或 skip。");
+					}
+					if (selected === "skip") selectedSkips.push(adapter.harness);
+					else selectedModes[adapter.harness] = selected ?? adapter.recommendedMode;
+				}
+				const report = runSetup({ ...setupBase, skip: selectedSkips, modes: selectedModes });
+				console.log(formatSetupReport(report));
+				if (!report.ok) process.exit(1);
+				return;
+			} finally {
+				prompter.close();
+			}
+		}
+
+		if (discover) {
+			const discovery = discoverSetup({ home });
+			if (json) console.log(JSON.stringify(discovery, null, 2));
+			else console.log(formatDiscoveryReport(discovery));
+			return;
+		}
+		if (!dryRun && !explicitWrite) {
+			const discovery = discoverSetup({ home });
+			if (json) {
+				console.log(JSON.stringify({ ...discovery, actionRequired: true, discovery }, null, 2));
+			} else {
+				console.log(formatDiscoveryReport(discovery));
+			}
+			return;
+		}
+		const options: SetupOptions = {
+			home,
+			bin,
+			dryRun,
+			strict,
+			targets,
+			skip,
+			...(mode ? { mode } : {}),
+			...(modes ? { modes } : {}),
+			...(mcpConfig !== undefined ? { mcpConfig } : {}),
+		};
+		const report = runSetup(options);
+		if (json) console.log(JSON.stringify(report, null, 2));
 		else console.log(formatSetupReport(report));
 		if (!report.ok) process.exit(1);
 		return;

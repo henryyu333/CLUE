@@ -17,7 +17,6 @@ function Fetch([string]$Url, [string]$Destination) {
 }
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail "Git is required: https://git-scm.com" }
-if (-not (Get-Command tar.exe -ErrorAction SilentlyContinue)) { Fail "Windows tar.exe is required" }
 
 $Arch = $env:PROCESSOR_ARCHITECTURE
 if ($env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { $Arch = "ARM64" }
@@ -110,9 +109,18 @@ try {
     }
 
     Write-Output "Installed clue $Version"
-    & $Installed setup --bin $Link
-    if ($LASTEXITCODE -ne 0) {
-        Fail "clue setup is incomplete; clue remains installed and active. Fix the reported issue, then run: $Link setup"
+    if ($env:CLUE_AUTO_SETUP -eq "1") {
+        & $Installed setup --bin $Link --yes
+        if ($LASTEXITCODE -ne 0) {
+            Fail "clue setup is incomplete; clue remains installed and active. Fix the reported issue, then run: $Link setup"
+        }
+    }
+    else {
+        & $Installed setup --discover
+        if ($LASTEXITCODE -ne 0) {
+            Fail "clue setup is incomplete; clue remains installed and active. Fix the reported issue, then run: $Link setup"
+        }
+        Write-Output '`clue` 已安装完成！在终端运行 `clue setup` 交互式选择接入方式，或运行 `clue setup --yes` 按推荐一键开箱配置。'
     }
 }
 finally {
