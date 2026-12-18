@@ -65,3 +65,31 @@ export const ClueMemoryPlugin = async ctx => {
     },
   };
 };
+
+// OpenCode 2 registers hooks during setup. Keep notices out of the stored user message.
+export default {
+  id: "clue-memory",
+  async setup(ctx) {
+    const hooks = await ClueMemoryPlugin({ directory: ctx.location.directory });
+    const pending = new Map();
+    await ctx.session.hook("prompt", async event => {
+      pending.delete(event.sessionID);
+      const parts = [{ type: "text", text: event.prompt?.text }];
+      await hooks["chat.message"](event, { parts });
+      if (parts[1]?.synthetic) pending.set(event.sessionID, parts[1].text);
+    });
+    await ctx.session.hook("context", async event => {
+      if (!event.system.some(part => part.text?.includes("<clue-memory "))) {
+        const out = { system: [] };
+        await hooks["experimental.chat.system.transform"](event, out);
+        for (const text of out.system) event.system.push({ type: "text", text });
+      }
+      const notice = pending.get(event.sessionID);
+      if (notice) {
+        event.system.push({ type: "text", text: notice });
+        pending.delete(event.sessionID);
+      }
+    });
+    await ctx.session.hook("compaction", event => hooks["experimental.session.compacting"](event, event));
+  },
+};

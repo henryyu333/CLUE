@@ -430,10 +430,19 @@ describe("cross-platform adapter wiring and standalone binary behavior", () => {
 					process.execPath,
 					[
 						"-e",
-						`const { ClueMemoryPlugin } = await import(${JSON.stringify(pluginUrl)});
+						`const { ClueMemoryPlugin, default: plugin } = await import(${JSON.stringify(pluginUrl)});
 						 const hooks = await ClueMemoryPlugin({ directory: ${JSON.stringify(home)} });
 						 const out = { system: [] };
 						 await hooks["experimental.chat.system.transform"]({ sessionID: "s1" }, out);
+						 const handlers = {};
+						 await plugin.setup({ location: { directory: ${JSON.stringify(home)} }, session: { hook(name, fn) { handlers[name] = fn; } } });
+						 const input = { sessionID: "s2", prompt: { text: "整理一下记忆" } };
+						 await handlers.prompt(input);
+						 const event = { sessionID: "s2", system: [] };
+						 await handlers.context(event);
+						 await handlers.context(event);
+						 if (event.system.length !== 2 || !event.system[0].text.includes("<clue-memory ") || !event.system[1].text.includes("记忆体检与整理")) throw Error("OpenCode 2 injection mismatch");
+						 if (input.prompt.text !== "整理一下记忆") throw Error("original user text changed");
 						 console.log(JSON.stringify(out));`,
 					],
 					{ cwd: sandbox, env, encoding: "utf8", timeout: 10000 },

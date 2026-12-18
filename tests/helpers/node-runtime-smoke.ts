@@ -86,7 +86,7 @@ if (!remembered.content[0]!.text.includes("已记住")) throw new Error("memory_
 const traceResult = await tools.get("memory_trace")!.execute("test", { json: true }, undefined, undefined, ctx);
 const trace = JSON.parse(traceResult.content[0]!.text);
 const injection = turn.systemPrompt.slice(turn.systemPrompt.indexOf("<clue-memory"));
-if (trace.boot?.chars !== [...injection].length || !trace.restored || !trace.matchedIds.includes(1) || trace.expandedIds.length) {
+if (trace.boot?.chars !== [...injection].length || !trace.restored || !trace.matchedIds.includes(write.memory.id) || trace.expandedIds.length) {
 	throw new Error("native trace did not preserve the original injection or distinguish search results");
 }
 events.get("agent_end")?.({}, ctx);
