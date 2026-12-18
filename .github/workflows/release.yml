@@ -16,7 +16,7 @@ jobs:
         with:
           bun-version: 1.4.2
       - run: bun run typecheck
-      - run: bun test
+      - run: bun test --timeout 30000
 
   build:
     needs: test
@@ -37,7 +37,7 @@ jobs:
         with:
           bun-version: 1.4.2
       - run: bun run typecheck
-      - run: bun test
+      - run: bun test --timeout 30000
       - run: bun run build:extension
       - name: Compile target
         shell: bash

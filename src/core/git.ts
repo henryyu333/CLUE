@@ -58,6 +58,20 @@ export function ensureMemoryGit(memDir: string): void {
 	execFileSync("git", ["-C", memDir, "config", "core.quotepath", "false"], { stdio: "ignore" });
 }
 
+function indexMightTrackConfig(memDir: string): boolean {
+	try {
+		const indexPath = join(memDir, ".git", "index");
+		if (!existsSync(indexPath)) return false;
+		const buf = readFileSync(indexPath);
+		// Index v2/v3 store uncompressed full paths; fall back on v4+ or split/unknown formats.
+		const versionOk = buf.length >= 12 && buf[0] === 0x44 && buf[1] === 0x49 && buf[2] === 0x52 && buf[3] === 0x43 && buf[4] === 0 && buf[5] === 0 && buf[6] === 0 && (buf[7] ?? 9) <= 3;
+		if (!versionOk) return true;
+		return buf.indexOf("clue.config.json") !== -1;
+	} catch {
+		return true;
+	}
+}
+
 /**
  * Commit tracked truth changes in the memory dir and report errors explicitly so callers
  * can roll back disk state instead of leaving an uncommitted dirty file that self-locks writes.
@@ -71,14 +85,22 @@ export function commitMemoryGitStrict(
 ): GitCommitResult {
 	try {
 		ensureMemoryGit(memDir);
-		if (!files?.length) {
-			execFileSync("git", ["-C", memDir, "rm", "--cached", "--quiet", "--ignore-unmatch", "--", "clue.config.json"], { stdio: ["ignore", "ignore", "pipe"] });
-			execFileSync("git", ["-C", memDir, "add", "-u", "--", "."], { stdio: ["ignore", "ignore", "pipe"] });
-			execFileSync("git", ["-C", memDir, "add", "--force", "--", ".gitignore", "memories.jsonl", "briefs.json"], { stdio: ["ignore", "ignore", "pipe"] });
-		} else {
-			execFileSync("git", ["-C", memDir, "add", "-A", "--", ...files], { stdio: ["ignore", "ignore", "pipe"] });
+		const untrackedConfig = indexMightTrackConfig(memDir);
+		if (untrackedConfig) {
+			execFileSync("git", ["-C", memDir, "rm", "--cached", "--quiet", "--ignore-unmatch", "--", "clue.config.json"], {
+				stdio: ["ignore", "ignore", "pipe"],
+			});
 		}
-		if (!git(memDir, ["status", "--porcelain", ...(files?.length ? ["--", ...files] : [])])) return { ok: true, sha: null };
+		if (!files?.length) {
+			execFileSync("git", ["-C", memDir, "add", "-u", "--", "."], { stdio: ["ignore", "ignore", "pipe"] });
+			execFileSync("git", ["-C", memDir, "add", "--force", "--", ".gitignore", "memories.jsonl", "briefs.json"], {
+				stdio: ["ignore", "ignore", "pipe"],
+			});
+		} else {
+			execFileSync("git", ["-C", memDir, "add", "-A", "--force", "--", ...files], {
+				stdio: ["ignore", "ignore", "pipe"],
+			});
+		}
 		const trailerLines = Object.entries(trailers)
 			.filter(([, v]) => v !== undefined && String(v).trim() !== "")
 			.map(([k, v]) => `${k}: ${String(v).replace(/\r?\n/g, " ").trim()}`);
@@ -87,10 +109,16 @@ export function commitMemoryGitStrict(
 			...(body.length > 0 ? ["", ...body] : []),
 			...(trailerLines.length > 0 ? ["", ...trailerLines] : []),
 		].join("\n");
-		execFileSync("git", ["-C", memDir, "commit", "-q", "-F", "-"], {
-			input: message,
-			stdio: ["pipe", "ignore", "pipe"],
-		});
+		try {
+			execFileSync("git", ["-C", memDir, "commit", "-q", "-F", "-"], {
+				input: message,
+				stdio: ["pipe", "ignore", "pipe"],
+			});
+		} catch (commitErr: unknown) {
+			const statusArgs = ["status", "--porcelain", ...(files?.length && !untrackedConfig ? ["--", ...files] : [])];
+			if (!git(memDir, statusArgs)) return { ok: true, sha: null };
+			throw commitErr;
+		}
 		return { ok: true, sha: git(memDir, ["rev-parse", "--short", "HEAD"]) };
 	} catch (err: unknown) {
 		const msg = err instanceof Error ? err.message : String(err);
@@ -123,6 +151,16 @@ export function resetMemoryGitIndex(memDir: string, files?: readonly string[]): 
 
 export function hasMemoryHead(memDir: string): boolean {
 	try {
+		const headPath = join(memDir, ".git", "HEAD");
+		if (existsSync(headPath)) {
+			const head = readFileSync(headPath, "utf8").trim();
+			if (head.startsWith("ref: ")) {
+				const refPath = join(memDir, ".git", head.slice(5).trim());
+				if (existsSync(refPath) && /^[0-9a-f]{40,64}$/i.test(readFileSync(refPath, "utf8").trim())) {
+					return true;
+				}
+			}
+		}
 		git(memDir, ["rev-parse", "--verify", "HEAD"]);
 		return true;
 	} catch {

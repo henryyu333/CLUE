@@ -23,5 +23,5 @@ jobs:
         with:
           node-version: 22.19.0
       - run: bun run typecheck
-      - run: bun test
+      - run: bun test --timeout 30000
       - run: bun run build

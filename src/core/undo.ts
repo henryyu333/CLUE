@@ -169,6 +169,7 @@ function tryLogicalUndo(
 					...(targetBriefScopes.length > 0 ? { "Clue-Briefs": targetBriefScopes.join(",") } : {}),
 					"Clue-Scope": "global",
 				},
+				["memories.jsonl", "briefs.json"],
 			);
 			if (!res.ok) {
 				if (touchedMems > 0) atomicWriteFileSync(memPath, prevMemRaw, { readOnly });
@@ -303,6 +304,7 @@ function tryLogicalUndo(
 				...(isBatch ? { "Clue-Ids": targetIds.join(",") } : { "Clue-Id": targetIds[0] }),
 				"Clue-Scope": targetCommit.scope,
 			},
+			["memories.jsonl"],
 		);
 		if (!res.ok) {
 			atomicWriteFileSync(memPath, currentRaw, { readOnly });
@@ -344,6 +346,7 @@ function tryLogicalUndo(
 				"Clue-Reverts": targetCommit.sha,
 				"Clue-Scope": targetCommit.scope,
 			},
+			["briefs.json"],
 		);
 		if (!res.ok) {
 			atomicWriteFileSync(briefsPath, currentRaw, { readOnly });

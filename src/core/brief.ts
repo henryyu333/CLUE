@@ -120,13 +120,19 @@ export function updateProjectBrief(
 			if (!prev) return { ok: false, brief: null, message: `项目 [${proj}] 本就没有现状卡。` };
 			delete store[proj];
 			writeBriefStore(paths, store, config.readOnlyGuard);
-			const res = commitMemoryGitStrict(paths.home, `memory: 清空 [${proj}] 项目现状卡`, [], {
-				"Clue-Action": "brief",
-				"Clue-Scope": proj,
-				"Clue-Title": `清空 ${proj} 现状卡`,
-				"Clue-Harness": ctx.invoker.harness,
-				"Clue-Session": ctx.invoker.session,
-			});
+			const res = commitMemoryGitStrict(
+				paths.home,
+				`memory: 清空 [${proj}] 项目现状卡`,
+				[],
+				{
+					"Clue-Action": "brief",
+					"Clue-Scope": proj,
+					"Clue-Title": `清空 ${proj} 现状卡`,
+					"Clue-Harness": ctx.invoker.harness,
+					"Clue-Session": ctx.invoker.session,
+				},
+				[".gitignore", "briefs.json"],
+			);
 			if (!res.ok) {
 				atomicWriteFileSync(paths.briefsPath, prevRaw, { readOnly: config.readOnlyGuard });
 				resetMemoryGitIndex(paths.home, ["briefs.json"]);
@@ -178,14 +184,20 @@ export function updateProjectBrief(
 		store[proj] = next;
 		writeBriefStore(paths, store, config.readOnlyGuard);
 		const summary = next.checkpoint || next.goal;
-		const res = commitMemoryGitStrict(paths.home, `memory: 刷新 [${proj}] 项目现状`, diffs, {
-			"Clue-Action": "brief",
-			"Clue-Scope": proj,
-			"Clue-Title": `${proj} 现状更新`,
-			"Clue-Detail": summary.slice(0, 96),
-			"Clue-Harness": ctx.invoker.harness,
-			"Clue-Session": ctx.invoker.session,
-		});
+		const res = commitMemoryGitStrict(
+			paths.home,
+			`memory: 刷新 [${proj}] 项目现状`,
+			diffs,
+			{
+				"Clue-Action": "brief",
+				"Clue-Scope": proj,
+				"Clue-Title": `${proj} 现状更新`,
+				"Clue-Detail": summary.slice(0, 96),
+				"Clue-Harness": ctx.invoker.harness,
+				"Clue-Session": ctx.invoker.session,
+			},
+			[".gitignore", "briefs.json"],
+		);
 		if (!res.ok) {
 			atomicWriteFileSync(paths.briefsPath, prevRaw, { readOnly: config.readOnlyGuard });
 			resetMemoryGitIndex(paths.home, ["briefs.json"]);

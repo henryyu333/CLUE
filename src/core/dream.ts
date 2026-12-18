@@ -1,3 +1,5 @@
+import { observedSessions } from "../recall/evidence.ts";
+import { findRecurringProblems, formatRecurringProblems, type RecurringProblem } from "../recall/recurrence.ts";
 import { getRecentUnreviewedSessions, type RecentSessionAnchor } from "../recall/store.ts";
 import { formatProjectBrief, readBriefStore } from "./brief.ts";
 import type { ClueConfig, CluePaths, InvokerInfo } from "./config.ts";
@@ -31,13 +33,37 @@ export interface DreamPlanAction {
 	reason: string;
 }
 
-export interface DreamPlan {
+interface TidyPlan {
 	schemaVersion: 2;
 	health: MemoryHealthReport;
 	actions: DreamPlanAction[];
 	/** Advisory evidence for manual review only; excluded from `actions`. */
 	reviewSignals: ReviewSignal[];
 	unreviewedSessions: RecentSessionAnchor[];
+}
+
+export interface DreamPlan extends TidyPlan {
+	recurringProblems: RecurringProblem[];
+	evidenceWarnings: string[];
+}
+
+/** Only an explicit review examines tool evidence. Applying actions never replays that history. */
+export function buildDreamPlan(
+	config: ClueConfig,
+	paths: CluePaths,
+	opts: HealthEvaluateOptions & { allProjects?: boolean } = {},
+): DreamPlan {
+	const active = listActiveMemories(paths);
+	const plan = buildTidyPlan(config, paths, opts, active);
+	const evidenceWarnings: string[] = [];
+	const sessions = observedSessions(paths.recallDbPath, {
+		project: opts.projectKey ?? null, allProjects: opts.allProjects,
+	}, evidenceWarnings);
+	return { ...plan, recurringProblems: findRecurringProblems(sessions, active), evidenceWarnings };
+}
+
+export function formatDreamJson({ health, ...plan }: DreamPlan): string {
+	return JSON.stringify({ ...health, ...plan }, null, 2);
 }
 
 /**
@@ -48,11 +74,10 @@ export interface DreamPlan {
  * - Stale cold items (kind-aware ACT-R activation) -> archive
  * Plus recent unreviewed sessions for on-demand evidence cross-checking.
  */
-export function buildDreamPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluateOptions = {}): DreamPlan {
+function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluateOptions, active: MemoryWithStats[]): TidyPlan {
 	const health = evaluateMemoryHealth(config, paths, opts);
 	const m = health.metrics;
 	const meta = readClueMeta(paths);
-	const active = listActiveMemories(paths);
 	const byId = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
 	const actions: DreamPlanAction[] = [];
 	const claimedIds = new Set<number>();
@@ -156,7 +181,7 @@ export function executeDreamPlan(
 	if (opts.operations && opts.operations.length > 0) {
 		ops = [...opts.operations];
 	} else {
-		const plan = buildDreamPlan(config, paths, { cwd: opts.cwd, projectKey: opts.projectKey });
+		const plan = buildTidyPlan(config, paths, { cwd: opts.cwd, projectKey: opts.projectKey }, listActiveMemories(paths));
 		const wanted = opts.indices && opts.indices.length > 0 ? new Set(opts.indices) : null;
 		const selected = wanted ? plan.actions.filter(a => wanted.has(a.index)) : plan.actions;
 		ops = selected.map((a): MemoryBatchOperation => {
@@ -195,9 +220,9 @@ function shortExcerpt(text: string, maxLen: number): string {
 export function buildDreamPacket(
 	config: ClueConfig,
 	paths: CluePaths,
-	opts: { full?: boolean; cwd?: string; projectKey?: string | null } = {},
+	opts: { full?: boolean; cwd?: string; projectKey?: string | null; allProjects?: boolean } = {},
 ): string {
-	const plan = buildDreamPlan(config, paths, { cwd: opts.cwd, projectKey: opts.projectKey });
+	const plan = buildDreamPlan(config, paths, opts);
 	const health = plan.health;
 	const m = health.metrics;
 	const briefs = readBriefStore(paths.briefsPath);
@@ -238,7 +263,7 @@ export function buildDreamPacket(
 			}
 		}
 	} else {
-		out.push("", "--- 可执行整理方案 ---", "（当前无自动整理建议，库状态干净。）");
+		out.push("", "--- 可执行整理方案 ---", "（当前无可执行的整理建议。）");
 	}
 
 	if (globalPart.pinnedOverflow > 0) {
@@ -267,6 +292,9 @@ export function buildDreamPacket(
 			...m.brokenLinks.slice(0, 15).map(b => `- #${b.id}「${b.title}」[${b.kind}] ${b.target} — ${b.detail}`),
 		);
 	}
+
+	if (plan.recurringProblems.length) out.push("", formatRecurringProblems(plan.recurringProblems));
+	if (plan.evidenceWarnings.length) out.push("", ...plan.evidenceWarnings);
 
 	if (m.reviewSignals.length > 0) {
 		out.push(

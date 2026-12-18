@@ -23,6 +23,7 @@ import {
 	formatAgyPreInvocation,
 	formatAgySessionStart,
 	formatClaudeHookOutput,
+	formatDreamJson,
 	formatMemoryList,
 	formatProjectBrief,
 	formatSessionTrace,
@@ -69,6 +70,7 @@ import {
 	type MemoryKind,
 } from "./core/index.ts";
 import {
+	errorHistoryReport,
 	getRecallSources,
 	identifyPrompt,
 	indexRecallSessions,
@@ -299,9 +301,10 @@ Read:
   clue trace [--session <id>] [--json]
   clue brief [--project <key>] [--json]
   clue recall "<query>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--all]
+  clue recall --error "<error text>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--json]
   clue show <id-prefix> [--around <seq>] [--window 4] [--full]
   clue index [--harness <name>] [--rebuild] | clue sources
-  clue dream [--full] [--mark-done] [--json] | clue export [--project <key>] | clue log [--limit n]
+  clue dream [--full] [--all-projects] [--mark-done] [--json] | clue export [--project <key>] | clue log [--limit n]
   clue pack [--out <file.cluepack.gz>] [--include-all-recall] [--no-config] [--json]
   clue unpack <file.cluepack.gz> [--dry-run] [--import-config] [--json]
 
@@ -1265,6 +1268,8 @@ async function main(): Promise<void> {
 
 		case "recall": {
 			const harnessFlag = getFlagStr(flags, "harness")?.toLowerCase() as RecallHarness | undefined;
+			const errorQuery = getFlagStr(flags, "error")?.trim();
+			if (hasFlag(flags, "error") && (!errorQuery || positionals.length > 1)) fail('用法：clue recall --error "<报错原文>"');
 			if (!getFlagBool(flags, "no-refresh")) {
 				indexRecallSessions(paths.recallDbPath, {
 					harness: harnessFlag,
@@ -1279,6 +1284,14 @@ async function main(): Promise<void> {
 			const limRaw = Number.parseInt(getFlagStr(flags, "limit") ?? "8", 10);
 			const roleFlag = getFlagStr(flags, "role")?.toLowerCase();
 			const allProjects = getFlagBool(flags, "all-projects");
+			if (errorQuery) {
+				console.log(errorHistoryReport(paths.recallDbPath, errorQuery, {
+					project: projectKey, harness: harnessFlag, allProjects, includeNoise: getFlagBool(flags, "all"),
+					since: getFlagStr(flags, "since"), until: getFlagStr(flags, "until"),
+					limit: hasFlag(flags, "limit") && Number.isFinite(limRaw) ? limRaw : undefined,
+				}, json));
+				return;
+			}
 			const hits = recallSessions(paths.recallDbPath, {
 				query,
 				currentPrompt: currentHookPrompt(paths.home, invoker.harness, invoker.session),
@@ -1341,7 +1354,10 @@ async function main(): Promise<void> {
 		}
 
 		case "dream": {
-			const workspace = { projectKey, cwd: projectKey === identity.projectKey ? cwd : undefined };
+			const workspace = {
+				projectKey, cwd: projectKey === identity.projectKey ? cwd : undefined,
+				allProjects: getFlagBool(flags, "all-projects"),
+			};
 			if (getFlagBool(flags, "apply")) {
 				const explicitStdin = getFlagBool(flags, "stdin");
 				const stdinObj = explicitStdin ? parseJsonOrNull(await readStdinText(5000, true)) : null;
@@ -1376,19 +1392,7 @@ async function main(): Promise<void> {
 				return;
 			}
 			if (json) {
-				const plan = buildDreamPlan(config, paths, workspace);
-				console.log(
-					JSON.stringify(
-						{
-							...plan.health,
-							schemaVersion: plan.schemaVersion,
-							actions: plan.actions,
-							unreviewedSessions: plan.unreviewedSessions,
-						},
-						null,
-						2,
-					),
-				);
+				console.log(formatDreamJson(buildDreamPlan(config, paths, workspace)));
 				return;
 			}
 			console.log(buildDreamPacket(config, paths, { full: getFlagBool(flags, "full"), ...workspace }));

@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { currentHookPrompt } from "../core/hook-state.ts";
 import {
 	bootRecord,
+	formatDreamJson,
 	formatCoreLine,
 	getHeadSha,
 	recordSessionBoot,
@@ -45,6 +46,7 @@ import {
 	type MemoryKind,
 } from "../core/index.ts";
 import {
+	errorHistoryReport,
 	indexRecallSessions,
 	isSessionSourceStale,
 	recallSessions,
@@ -191,6 +193,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 				type: "object",
 				properties: {
 					query: { type: "string", description: "Search query in past conversations (fast indexed search for both CJK and English)" },
+					errorHistory: { type: "boolean", description: "Only on explicit request: look up recorded commands and reruns following this error instead of chat text." },
 					harness: {
 						type: "string",
 						description:
@@ -360,6 +363,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 				type: "object",
 				properties: {
 					cwd: { type: "string", description: "Project directory for version and file change evidence" },
+					allProjects: { type: "boolean", description: "Include recurring errors from other projects only when explicitly requested" },
 					action: { type: "string", enum: ["plan", "apply", "mark_done"], description: 'Default: "plan"' },
 					indices: { type: "array", items: { type: "number" }, description: "1-based action numbers from the plan to apply (omit to apply all)" },
 					operations: {
@@ -588,6 +592,12 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				customSources: config.recall.customSources,
 			});
 			const limit = Math.max(1, Math.min(30, Math.floor(asNum(args.limit) ?? 8)));
+			if (asBool(args.errorHistory)) {
+				return toolText(errorHistoryReport(paths.recallDbPath, query, {
+					project: projectKey, harness, allProjects, since: asStr(args.since), until: asStr(args.until),
+					includeNoise: asBool(args.includeNoise), limit,
+				}, false));
+			}
 			const hits = recallSessions(paths.recallDbPath, {
 				query,
 				currentPrompt: currentHookPrompt(paths.home, ctx.harness, ctx.session),
@@ -768,23 +778,14 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_dream": {
-			const workspace = { projectKey, cwd: projectKey === identity.projectKey ? cwd : undefined };
+			const workspace = {
+				projectKey, cwd: projectKey === identity.projectKey ? cwd : undefined,
+				allProjects: asBool(args.allProjects),
+			};
 			const action = asStr(args.action)?.toLowerCase() ?? "plan";
 			if (action === "plan") {
 				if (asBool(args.json)) {
-					const plan = buildDreamPlan(config, paths, workspace);
-					return toolText(
-						JSON.stringify(
-							{
-								...plan.health,
-								schemaVersion: plan.schemaVersion,
-								actions: plan.actions,
-								unreviewedSessions: plan.unreviewedSessions,
-							},
-							null,
-							2,
-						),
-					);
+					return toolText(formatDreamJson(buildDreamPlan(config, paths, workspace)));
 				}
 				return toolText(buildDreamPacket(config, paths, { full: asBool(args.full), ...workspace }));
 			}

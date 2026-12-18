@@ -83,6 +83,10 @@ Use a direct request such as “Remember…” or “clue dream” for a memory 
 
 Run `clue dream` in a project to review memories that may be out of date: version numbers that no longer match the project's `package.json` (version mismatch), referenced project files changed by later Git commits (implementation changed), and entries that may turn an assistant's one-off steps into standing rules (procedure to review), distinguishing procedures the user explicitly asked for from steps the assistant adopted on its own, with recall evidence. `clue status` and the memory brief show how many of each were found. These findings list reasons and evidence for review only; Clue never rewrites or archives memories based on them, and they are not part of `clue dream --apply`. Only files inside the current project are read, path traversal and symlink escapes are rejected, and recognized secrets are redacted.
 
+`clue dream` also lists recurring errors not covered by a saved pitfall. Run `clue index` to refresh session references. Use `clue recall --error "error text"` (or `memory_recall` with `errorHistory: true`) to inspect later commands, reruns and recurrences. A successful command alone does not prove a fix.
+
+Tool evidence comes from available local OMP, Pi, Claude Code, Codex, Antigravity, OpenCode and Hermes logs. Clue reads it on demand, redacts recognized secrets and does not store a separate command history. Missing evidence stays unknown. This lookup covers the current project and global sessions; use `--all-projects` to explicitly include other projects.
+
 Useful commands:
 
 ```bash

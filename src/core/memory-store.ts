@@ -325,7 +325,7 @@ export function writeAndCommitMemories(
 ): { ok: true; sha: string | null } | { ok: false; message: string } {
 	const prevRaw = existsSync(paths.memoriesPath) ? readFileSync(paths.memoriesPath, "utf8") : "";
 	writeMemories(paths, nextRows, readOnly);
-	const committed = commitMemoryGitStrict(paths.home, subject, body, trailers);
+	const committed = commitMemoryGitStrict(paths.home, subject, body, trailers, [".gitignore", "memories.jsonl"]);
 	if (!committed.ok) {
 		// Transactional rollback: restore both disk file AND git staging index so writes never self-lock.
 		atomicWriteFileSync(paths.memoriesPath, prevRaw, { readOnly });

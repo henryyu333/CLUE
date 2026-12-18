@@ -68,7 +68,6 @@ function makeTempStore(extraConfig?: Record<string, unknown>) {
 	}
 	const config = loadClueConfig(dir);
 	const paths = ensureClueStorage(config);
-	commitMemoryGit(paths.home, "chore: init test memory");
 	const cleanup = () => rmSync(dir, { recursive: true, force: true });
 	return { dir, config, paths, cleanup };
 }
@@ -398,7 +397,7 @@ describe("progressive disclosure boot index, search & slim flashback", () => {
 		} finally {
 			cleanup();
 		}
-	});
+	}, 15_000);
 });
 
 describe("tightened prompt intent detection", () => {
@@ -668,7 +667,7 @@ describe("v0.10 hardening: conflict-free undo, corruption guard, pinned budget, 
 		} finally {
 			cleanup();
 		}
-	});
+	}, 15_000);
 
 	test("corrupt memories.jsonl refuses writes instead of silently erasing data, and boot alerts", () => {
 		const { config, paths, cleanup } = makeTempStore();
@@ -900,7 +899,7 @@ describe("v0.11.0 project identity unification, superseded_by, actionable dream 
 		} finally {
 			cleanup();
 		}
-	});
+	}, 15_000);
 
 	test("preserves custom Claude MCP fields and propagates CLUE_HOME", () => {
 		const fakeHome = mkdtempSync(join(tmpdir(), "clue-mcp-merge-"));

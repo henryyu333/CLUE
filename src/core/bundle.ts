@@ -424,6 +424,7 @@ export function unpackMemoryBundle(
 					"Clue-Harness": ctx.invoker.harness,
 					"Clue-Session": ctx.invoker.session,
 				},
+				[".gitignore", "memories.jsonl", "briefs.json"],
 			);
 			if (!res.ok) {
 				atomicWriteFileSync(paths.memoriesPath, prevMemRaw, { readOnly: config.readOnlyGuard });

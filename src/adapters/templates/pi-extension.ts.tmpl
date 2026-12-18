@@ -12,6 +12,7 @@ import {
 	ensureClueStorage,
 	evaluateMemoryHealth,
 	executeDreamPlan,
+	formatDreamJson,
 	formatMemoryList,
 	formatProjectBrief,
 	formatSessionTrace,
@@ -43,7 +44,7 @@ import {
 	type MemoryBatchOperation,
 	type MemoryKind,
 } from __CLUE_CORE__;
-import { identifyPrompt, indexRecallSessions, recallSessions, showSessionWindow, type RecallHarness } from __CLUE_RECALL__;
+import { errorHistoryReport, identifyPrompt, indexRecallSessions, recallSessions, showSessionWindow, type RecallHarness } from __CLUE_RECALL__;
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -387,6 +388,7 @@ export default function clueMemory(pi: HostApi) {
 		approval: "read",
 		parameters: z.object({
 			query: z.string(),
+			errorHistory: z.boolean().optional(),
 			harness: z.enum(["omp", "claude", "codex", "agy", "pi", "opencode", "hermes"]).optional(),
 			project: z.string().optional(),
 			allProjects: z.boolean().optional(),
@@ -396,7 +398,7 @@ export default function clueMemory(pi: HostApi) {
 		}),
 		async execute(
 			_id: string,
-			params: { query: string; harness?: RecallHarness; project?: string; allProjects?: boolean; includeNoise?: boolean; since?: string; limit?: number },
+			params: { query: string; errorHistory?: boolean; harness?: RecallHarness; project?: string; allProjects?: boolean; includeNoise?: boolean; since?: string; limit?: number },
 			_s: unknown,
 			_u: unknown,
 			ctx: HostContext,
@@ -412,6 +414,13 @@ export default function clueMemory(pi: HostApi) {
 				projectAliases: config.projectAliases,
 				customSources: config.recall.customSources,
 			});
+			if (params.errorHistory === true) {
+				const text = errorHistoryReport(paths.recallDbPath, params.query, {
+					project: projectKey, harness: params.harness, since: params.since, allProjects: params.allProjects === true,
+					includeNoise: params.includeNoise === true, limit: params.limit ?? 8,
+				}, false);
+				return { content: [{ type: "text", text }] };
+			}
 			const hits = recallSessions(paths.recallDbPath, {
 				query: params.query,
 				currentPrompt: currentPrompt?.sessionId === `${HARNESS}:${sessionId(ctx)}` ? currentPrompt : undefined,
@@ -683,6 +692,7 @@ export default function clueMemory(pi: HostApi) {
 		approval: "allow",
 		parameters: z.object({
 			action: z.enum(["plan", "apply", "mark_done"]).optional(),
+			allProjects: z.boolean().optional(),
 			indices: z.array(z.number()).optional(),
 			operations: z
 				.array(
@@ -704,6 +714,7 @@ export default function clueMemory(pi: HostApi) {
 			_id: string,
 			params: {
 				action?: "plan" | "apply" | "mark_done";
+				allProjects?: boolean;
 				indices?: number[];
 				operations?: MemoryBatchOperation[];
 				markDone?: boolean;
@@ -717,24 +728,12 @@ export default function clueMemory(pi: HostApi) {
 		) {
 			const action = params.action ?? "plan";
 			if (action === "plan") {
-				if (params.json) {
-					const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
-					const plan = buildDreamPlan(config, paths, { cwd: ctx.cwd, projectKey: proj });
-					return {
-						content: [
-							{
-								type: "text",
-								text: JSON.stringify(
-									{ ...plan.health, schemaVersion: plan.schemaVersion, actions: plan.actions, unreviewedSessions: plan.unreviewedSessions },
-									null,
-									2,
-								),
-							},
-						],
-					};
-				}
-				const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
-				return { content: [{ type: "text", text: buildDreamPacket(config, paths, { full: params.full === true, cwd: ctx.cwd, projectKey: proj }) }] };
+				const projectKey = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
+				const workspace = { cwd: ctx.cwd, projectKey, allProjects: params.allProjects === true };
+				const text = params.json
+					? formatDreamJson(buildDreamPlan(config, paths, workspace))
+					: buildDreamPacket(config, paths, { ...workspace, full: params.full === true });
+				return { content: [{ type: "text", text }] };
 			}
 			if (action === "mark_done") {
 				const meta = markDreamDone(paths, params.summary);

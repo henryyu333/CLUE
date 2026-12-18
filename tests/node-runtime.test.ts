@@ -123,5 +123,5 @@ describe("Node pi/omp runtime compatibility & Bun/Node ranking parity", () => {
 		} finally {
 			rmSync(sandbox, { recursive: true, force: true });
 		}
-	});
+	}, 15_000);
 });

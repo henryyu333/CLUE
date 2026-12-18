@@ -71,7 +71,7 @@ export interface ShowOptions {
 const SNIPPET_CAP = 360;
 const SHOW_MSG_CAP = 2000;
 
-function parseRelativeDate(raw?: string): string | null {
+export function parseRelativeDate(raw?: string): string | null {
 	if (!raw?.trim()) return null;
 	const trimmed = raw.trim();
 	const m = trimmed.match(/^(\d+)\s*(h|d|w|m)$/i);

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { commitMemoryGit, ensureClueStorage, loadClueConfig, readBriefStore, readMemories, rememberMemory } from "../src/core/index.ts";
+import { ensureClueStorage, loadClueConfig, readBriefStore, readMemories, rememberMemory } from "../src/core/index.ts";
 import { handleMcpRequest, type McpRuntimeContext } from "../src/mcp/server.ts";
 import { recallSessions } from "../src/recall/index.ts";
 
@@ -11,7 +11,6 @@ function makeTempEnv() {
 	const dir = mkdtempSync(join(tmpdir(), "clue-mcp-"));
 	const config = loadClueConfig(dir);
 	const paths = ensureClueStorage(config);
-	commitMemoryGit(paths.home, "chore: init mcp test");
 	const ctx: McpRuntimeContext = {
 		version: "0.9.0",
 		explicitHome: dir,
