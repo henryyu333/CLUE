@@ -1,16 +1,28 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { hasYamlUncommentedPattern, isRecord, parseJsonc, readTomlTableSection, stripYamlComments } from "./patchers.ts";
+import {
+	hasYamlUncommentedPattern,
+	isRecord,
+	parseJsonc,
+	parseTomlStringArray,
+	readTomlTableSection,
+	stripYamlComments,
+} from "./patchers.ts";
 import {
 	ADAPTER_TARGETS,
 	genericSkillPath,
 	getAdapterSpec,
+	getRecommendedIntegrationMode,
+	getSupportedIntegrationModes,
+	INTEGRATION_MODE_DESCRIPTIONS,
+	isIntegrationMode,
 	type AdapterTier,
 	type InstallTarget,
+	type IntegrationMode,
 } from "./registry.ts";
 
-export { ADAPTER_TARGETS, type AdapterTier, type InstallTarget } from "./registry.ts";
+export { ADAPTER_TARGETS, INTEGRATION_MODE_DESCRIPTIONS, isIntegrationMode, type AdapterTier, type InstallTarget, type IntegrationMode } from "./registry.ts";
 
 export interface HarnessAdapterStatus {
 	harness: InstallTarget;
@@ -19,14 +31,19 @@ export interface HarnessAdapterStatus {
 	hookWired: boolean | null;
 	skillWired: boolean | null;
 	mcpWired: boolean | null;
+	mcpProfile: "full" | "compact" | null;
 	nativeMemoryDisabled: boolean | null;
 	warnings: string[];
 	wired: boolean;
+	currentMode: IntegrationMode | null;
+	supportedModes: readonly IntegrationMode[];
+	recommendedMode: IntegrationMode;
+	recommendationReason: string;
 	detail: string;
 }
 
-const CLUE_HOOK_PATTERN = /\bclue(?:\.(?:exe|cmd))?\\?["']?\s+hook\b|[/\\]cli\.ts\\?["']?\s+hook\b/i;
-const CLUE_GUARD_PATTERN = /\bclue(?:\.(?:exe|cmd))?\\?["']?\s+hook\s+guard\b|[/\\]cli\.ts\\?["']?\s+hook\s+guard\b/i;
+export const CLUE_HOOK_PATTERN = /\bclue(?:\.(?:exe|cmd))?\\?["']?\s+hook\b|[/\\]cli\.ts\\?["']?\s+hook\b/i;
+export const CLUE_GUARD_PATTERN = /\bclue(?:\.(?:exe|cmd))?\\?["']?\s+hook\s+guard\b|[/\\]cli\.ts\\?["']?\s+hook\s+guard\b/i;
 
 export function isClueHook(command: string): boolean {
 	return CLUE_HOOK_PATTERN.test(command);
@@ -54,27 +71,49 @@ function fileHasClueGuardHook(path: string): boolean {
 	return raw !== null && isClueGuardHook(raw);
 }
 
-function jsonHasClueServer(path: string, rootPath: readonly string[]): boolean {
+function jsonClueValue(path: string, rootPath: readonly string[]): { wired: boolean; value: unknown } {
 	const raw = readText(path);
-	if (raw === null) return false;
+	if (raw === null) return { wired: false, value: undefined };
 	try {
 		let cur: unknown = parseJsonc(raw);
 		for (const seg of rootPath) {
-			if (!isRecord(cur)) return false;
+			if (!isRecord(cur)) return { wired: false, value: undefined };
 			cur = cur[seg];
 		}
-		return isRecord(cur) && Object.prototype.hasOwnProperty.call(cur, "clue");
+		if (!isRecord(cur) || !Object.prototype.hasOwnProperty.call(cur, "clue")) {
+			return { wired: false, value: undefined };
+		}
+		return { wired: true, value: cur.clue };
 	} catch {
-		return false;
+		return { wired: false, value: undefined };
 	}
 }
 
-function gooseHasClueExtension(path: string): boolean {
-	const raw = readText(path);
-	if (raw === null) return false;
+function jsonHasClueServer(path: string, rootPath: readonly string[]): boolean {
+	return jsonClueValue(path, rootPath).wired;
+}
+
+function mcpProfileFromArgs(args: unknown): "full" | "compact" {
+	if (!Array.isArray(args)) return "full";
+	const tokens = args.map(value => String(value ?? "").trim());
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i]!.toLowerCase();
+		if (token === "--profile=compact") return "compact";
+		if (token === "--profile" && tokens[i + 1]?.toLowerCase() === "compact") return "compact";
+	}
+	return "full";
+}
+
+function jsonMcpProfile(path: string, rootPath: readonly string[]): "full" | "compact" | null {
+	const found = jsonClueValue(path, rootPath);
+	if (!found.wired) return null;
+	return mcpProfileFromArgs(isRecord(found.value) ? found.value.args : undefined);
+}
+
+function findGooseClueBlock(raw: string): { clueIndent: number; lines: string[] } | null {
 	const lines = stripYamlComments(raw).split(/\r?\n/);
-	const extIdx = lines.findIndex(l => /^extensions:\s*(?:\{\s*\})?\s*$/.test(l.trimEnd()));
-	if (extIdx < 0) return false;
+	const extIdx = lines.findIndex(line => /^extensions:\s*(?:\{\s*\})?\s*$/.test(line.trimEnd()));
+	if (extIdx < 0) return null;
 	let childIndent = -1;
 	for (let i = extIdx + 1; i < lines.length; i++) {
 		const line = lines[i]!;
@@ -83,9 +122,69 @@ function gooseHasClueExtension(path: string): boolean {
 		if (!/^\s/.test(line)) break;
 		const indent = line.match(/^(\s*)/)?.[1]?.length ?? 0;
 		if (childIndent < 0) childIndent = indent;
-		if (indent === childIndent && /^clue:\s*$/.test(trimmed)) return true;
+		if (indent === childIndent && /^clue:\s*$/.test(trimmed)) {
+			const body: string[] = [];
+			for (let j = i + 1; j < lines.length; j++) {
+				const next = lines[j]!;
+				const nextTrimmed = next.trim();
+				if (!nextTrimmed) {
+					body.push(next);
+					continue;
+				}
+				const nextIndent = next.match(/^(\s*)/)?.[1]?.length ?? 0;
+				if (nextIndent <= childIndent) break;
+				body.push(next);
+			}
+			return { clueIndent: childIndent, lines: body };
+		}
 	}
-	return false;
+	return null;
+}
+
+function gooseHasClueExtension(raw: string): boolean {
+	return findGooseClueBlock(raw) !== null;
+}
+
+function parseYamlScalarArray(raw: string): unknown {
+	const trimmed = raw.trim();
+	if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
+	try {
+		return JSON.parse(trimmed) as unknown;
+	} catch {
+		const values: string[] = [];
+		const re = /"((?:\\.|[^"])*)"|'([^']*)'/g;
+		let match: RegExpExecArray | null = re.exec(trimmed);
+		while (match) {
+			if (match[1] !== undefined) {
+				try {
+					values.push(JSON.parse(`"${match[1]}"`) as string);
+				} catch {
+					values.push(match[1]);
+				}
+			} else if (match[2] !== undefined) {
+				values.push(match[2]);
+			}
+			match = re.exec(trimmed);
+		}
+		return values;
+	}
+}
+
+function gooseMcpProfile(raw: string): "full" | "compact" | null {
+	const block = findGooseClueBlock(raw);
+	if (!block) return null;
+	let args: unknown = undefined;
+	for (const line of block.lines) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		const indent = line.match(/^(\s*)/)?.[1]?.length ?? 0;
+		if (indent <= block.clueIndent) continue;
+		const match = line.match(/^\s*args:\s*(.*)$/);
+		if (!match) continue;
+		args = parseYamlScalarArray(match[1]!);
+		break;
+	}
+	return mcpProfileFromArgs(args);
 }
 
 function jsonBooleanSetting(path: string, key: string): boolean | null {
@@ -113,8 +212,46 @@ function findExtensionFile(homeDir: string, target: "omp" | "pi"): string {
 	return ["ts", "js"].map(ext => join(dir, `clue-memory.${ext}`)).find(existsSync) ?? "";
 }
 
+function inferCurrentMode(
+	hookWired: boolean | null,
+	mcpWired: boolean | null,
+	mcpProfile: "full" | "compact" | null,
+	skillWired: boolean | null,
+): IntegrationMode | null {
+	if (hookWired === true) return "native";
+	if (mcpWired === true) return mcpProfile === "compact" ? "mcp-compact" : "mcp";
+	if (skillWired === true) return "cli";
+	return null;
+}
+
+export function isStatusSatisfiedForMode(status: HarnessAdapterStatus, mode: IntegrationMode): boolean {
+	if (mode === "native") {
+		return status.tier === "mcp-only"
+			? status.mcpWired === true && status.skillWired === true
+			: status.hookWired === true && status.skillWired === true && status.mcpWired !== false;
+	}
+	if (mode === "mcp") {
+		return (
+			status.mcpWired === true &&
+			status.mcpProfile === "full" &&
+			status.skillWired === true &&
+			status.hookWired !== true
+		);
+	}
+	if (mode === "mcp-compact") {
+		return (
+			status.mcpWired === true &&
+			status.mcpProfile === "compact" &&
+			status.skillWired === true &&
+			status.hookWired !== true
+		);
+	}
+	return status.skillWired === true && status.hookWired !== true && status.mcpWired !== true;
+}
+
 export function inspectHarnessAdapters(homeDir = homedir(), platform = process.platform): HarnessAdapterStatus[] {
 	const genericSkill = genericSkillPath(homeDir);
+	const genericSkillExists = existsSync(genericSkill);
 	const agyPluginDir = join(homeDir, ".gemini", "config", "plugins", "clue");
 	const claudeSettings = join(homeDir, ".claude", "settings.json");
 	const codexHooks = join(homeDir, ".codex", "hooks.json");
@@ -132,11 +269,13 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 			hookWired: boolean | null;
 			skillWired: boolean | null;
 			mcpWired: boolean | null;
+			mcpProfile: "full" | "compact" | null;
 			nativeMemoryDisabled: boolean | null;
 			staleGuard: boolean;
 		},
 	): HarnessAdapterStatus {
 		const spec = getAdapterSpec(target);
+		const recommended = getRecommendedIntegrationMode(spec);
 		const warnings: string[] = [];
 		if (fields.staleGuard) warnings.push("stale-guard-hook");
 		if (fields.nativeMemoryDisabled === false) warnings.push("native-memory-on");
@@ -165,9 +304,14 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 			hookWired: fields.hookWired,
 			skillWired: fields.skillWired,
 			mcpWired: fields.mcpWired,
+			mcpProfile: fields.mcpProfile,
 			nativeMemoryDisabled: fields.nativeMemoryDisabled,
 			warnings,
 			wired,
+			currentMode: inferCurrentMode(fields.hookWired, fields.mcpWired, fields.mcpProfile, fields.skillWired),
+			supportedModes: [...getSupportedIntegrationModes(spec)],
+			recommendedMode: recommended.mode,
+			recommendationReason: recommended.reason,
 			detail,
 		};
 	}
@@ -178,15 +322,24 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 		const hostSkills = spec.hostSkillPaths(homeDir, platform);
 		if (spec.tier === "mcp-only") {
 			const mcpConfig = spec.mcpConfigPath?.(homeDir, platform) ?? "";
+			const rootPath = spec.mcpRootPath ?? ["mcpServers"];
 			let mcpWired: boolean;
-			if (spec.mcpKind === "yaml") mcpWired = gooseHasClueExtension(mcpConfig);
-			else mcpWired = jsonHasClueServer(mcpConfig, spec.mcpRootPath ?? ["mcpServers"]);
-			const skillWired = existsSync(genericSkill) || hostSkills.some(existsSync);
+			let mcpProfile: "full" | "compact" | null = null;
+			if (spec.mcpKind === "yaml") {
+				const rawMcp = readText(mcpConfig);
+				mcpWired = rawMcp !== null && gooseHasClueExtension(rawMcp);
+				mcpProfile = mcpWired ? gooseMcpProfile(rawMcp ?? "") : null;
+			} else {
+				mcpWired = jsonHasClueServer(mcpConfig, rootPath);
+				mcpProfile = mcpWired ? jsonMcpProfile(mcpConfig, rootPath) : null;
+			}
+			const skillWired = genericSkillExists || hostSkills.some(existsSync);
 			return buildStatus(target, {
 				detected,
 				hookWired: null,
 				skillWired,
 				mcpWired,
+				mcpProfile,
 				nativeMemoryDisabled: null,
 				staleGuard: false,
 			});
@@ -201,8 +354,9 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 			return buildStatus(target, {
 				detected,
 				hookWired: wiredExt,
-				skillWired: wiredExt,
+				skillWired: wiredExt || genericSkillExists,
 				mcpWired: null,
+				mcpProfile: null,
 				nativeMemoryDisabled: null,
 				staleGuard: false,
 			});
@@ -210,32 +364,46 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 		if (target === "agy") {
 			const hooks = join(agyPluginDir, "hooks.json");
 			const mcp = join(agyPluginDir, "mcp_config.json");
+			const mcpWired = jsonHasClueServer(mcp, ["mcpServers"]);
 			return buildStatus(target, {
 				detected,
 				hookWired: fileHasClueHook(hooks),
-				skillWired: existsSync(join(agyPluginDir, "skills", "clue", "SKILL.md")),
-				mcpWired: jsonHasClueServer(mcp, ["mcpServers"]),
+				skillWired: existsSync(join(agyPluginDir, "skills", "clue", "SKILL.md")) || genericSkillExists,
+				mcpWired,
+				mcpProfile: mcpWired ? jsonMcpProfile(mcp, ["mcpServers"]) : null,
 				nativeMemoryDisabled: null,
 				staleGuard: fileHasClueGuardHook(hooks),
 			});
 		}
 		if (target === "claude") {
+			const mcp = join(homeDir, ".claude.json");
+			const mcpWired = jsonHasClueServer(mcp, ["mcpServers"]);
 			return buildStatus(target, {
 				detected,
 				hookWired: fileHasClueHook(claudeSettings),
-				skillWired: existsSync(join(homeDir, ".claude", "skills", "clue", "SKILL.md")),
-				mcpWired: jsonHasClueServer(join(homeDir, ".claude.json"), ["mcpServers"]),
+				skillWired: existsSync(join(homeDir, ".claude", "skills", "clue", "SKILL.md")) || genericSkillExists,
+				mcpWired,
+				mcpProfile: mcpWired ? jsonMcpProfile(mcp, ["mcpServers"]) : null,
 				nativeMemoryDisabled: claudeNativeOff,
 				staleGuard: fileHasClueGuardHook(claudeSettings),
 			});
 		}
 		if (target === "codex") {
-			const tomlRaw = readText(join(homeDir, ".codex", "config.toml")) ?? "";
+			const tomlPath = join(homeDir, ".codex", "config.toml");
+			const tomlRaw = readText(tomlPath) ?? "";
+			const section = readTomlTableSection(tomlRaw, "mcp_servers.clue");
+			const mcpWired = section !== null;
+			let mcpProfile: "full" | "compact" | null = null;
+			if (mcpWired) {
+				const args = section?.args ? parseTomlStringArray(section.args) : null;
+				mcpProfile = mcpProfileFromArgs(args ?? undefined);
+			}
 			return buildStatus(target, {
 				detected,
 				hookWired: fileHasClueHook(codexHooks),
-				skillWired: existsSync(join(homeDir, ".codex", "skills", "clue", "SKILL.md")),
-				mcpWired: readTomlTableSection(tomlRaw, "mcp_servers.clue") !== null,
+				skillWired: existsSync(join(homeDir, ".codex", "skills", "clue", "SKILL.md")) || genericSkillExists,
+				mcpWired,
+				mcpProfile,
 				nativeMemoryDisabled: null,
 				staleGuard: fileHasClueGuardHook(codexHooks),
 			});
@@ -245,8 +413,9 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 		return buildStatus(target, {
 			detected,
 			hookWired: hermesRaw !== null && hasYamlUncommentedPattern(hermesRaw, CLUE_HOOK_PATTERN),
-			skillWired: existsSync(join(homeDir, ".hermes", "skills", "clue", "SKILL.md")),
+			skillWired: existsSync(join(homeDir, ".hermes", "skills", "clue", "SKILL.md")) || genericSkillExists,
 			mcpWired: null,
+			mcpProfile: null,
 			nativeMemoryDisabled: hermesNativeOff,
 			staleGuard: hermesRaw !== null && hasYamlUncommentedPattern(hermesRaw, CLUE_GUARD_PATTERN),
 		});

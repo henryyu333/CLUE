@@ -8,23 +8,52 @@ import {
 	deleteGooseYamlMcp,
 	deleteJsoncObjectKey,
 	deleteTomlTableSections,
+	hasYamlUncommentedPattern,
 	isRecord,
 	parseJsonc,
 	patchCodexTomlMcp,
 	patchGooseYamlMcp,
 	patchJsoncObjectKey,
 } from "./patchers.ts";
-import { adapterExtensionDir, genericSkillPath, getAdapterSpec, usesGenericSkill } from "./registry.ts";
-import { ADAPTER_TARGETS, inspectHarnessAdapters, isClueGuardHook, isClueHook, type InstallTarget } from "./status.ts";
-export {
+import {
+	adapterExtensionDir,
+	genericSkillPath,
+	getAdapterSpec,
+	getRecommendedIntegrationMode,
+	getSupportedIntegrationModes,
+	usesGenericSkill,
+	type IntegrationMode,
+} from "./registry.ts";
+import {
 	ADAPTER_TARGETS,
+	CLUE_HOOK_PATTERN,
 	inspectHarnessAdapters,
 	isClueGuardHook,
 	isClueHook,
+	type InstallTarget,
+} from "./status.ts";
+import {
+	adapterStatePath,
+	inspectAdapterState,
+	readAdapterState,
+	writeAdapterState,
+	type AdapterStateFile,
+	type CustomMcpRecord,
+} from "./state.ts";
+export {
+	ADAPTER_TARGETS,
+	inspectHarnessAdapters,
+	INTEGRATION_MODE_DESCRIPTIONS,
+	isClueGuardHook,
+	isClueHook,
+	isIntegrationMode,
+	isStatusSatisfiedForMode,
 	type AdapterTier,
 	type HarnessAdapterStatus,
 	type InstallTarget,
+	type IntegrationMode,
 } from "./status.ts";
+export { adapterStatePath, readAdapterState, writeAdapterState, type AdapterStateFile, type CustomMcpRecord } from "./state.ts";
 import SKILL_MD from "./SKILL.md" with { type: "text" };
 import OPENCODE_PLUGIN_TMPL from "./templates/opencode-plugin.js.tmpl" with { type: "text" };
 import PI_EXTENSION_TMPL from "./templates/pi-extension.ts.tmpl" with { type: "text" };
@@ -35,6 +64,8 @@ export interface InstallOptions {
 	homeDir?: string;
 	clueHome?: string;
 	dryRun?: boolean;
+	/** Integration mode; defaults to the host's recommended mode. */
+	mode?: IntegrationMode;
 	/** Optional overrides used by tests to verify cross-platform and compiled-binary wiring. */
 	platform?: string;
 	compiled?: boolean;
@@ -46,6 +77,7 @@ export interface InstallOptions {
 export interface InstallResult {
 	ok: boolean;
 	target: InstallTarget;
+	mode?: IntegrationMode;
 	changes: string[];
 	notes: string[];
 	manualRequired?: boolean;
@@ -55,8 +87,11 @@ export interface InstallResult {
 export interface UninstallOptions {
 	target: InstallTarget;
 	homeDir?: string;
+	clueHome?: string;
 	dryRun?: boolean;
 	platform?: string;
+	/** Used by `uninstall --all` so shared-skill cleanup happens once after every adapter is removed. */
+	skipSharedSkillCleanup?: boolean;
 }
 
 export interface UninstallResult {
@@ -64,6 +99,72 @@ export interface UninstallResult {
 	target: InstallTarget;
 	changes: string[];
 	notes: string[];
+}
+
+export interface CustomMcpInstallOptions {
+	configPath: string;
+	rootKey?: string;
+	mode?: "mcp" | "mcp-compact";
+	includeType?: boolean;
+	clueBin?: string;
+	homeDir?: string;
+	clueHome?: string;
+	dryRun?: boolean;
+	platform?: string;
+	compiled?: boolean;
+	execPath?: string;
+}
+
+export interface CustomMcpUninstallOptions {
+	configPath: string;
+	rootKey?: string;
+	homeDir?: string;
+	clueHome?: string;
+	dryRun?: boolean;
+	platform?: string;
+	skipSharedSkillCleanup?: boolean;
+}
+
+export interface CustomMcpResult {
+	ok: boolean;
+	configPath: string;
+	rootKey?: string;
+	mode?: "mcp" | "mcp-compact";
+	changes: string[];
+	notes: string[];
+}
+
+export interface CliSkillOptions {
+	homeDir?: string;
+	clueHome?: string;
+	dryRun?: boolean;
+	platform?: string;
+	skipSharedSkillCleanup?: boolean;
+}
+
+export interface CliSkillResult {
+	ok: boolean;
+	changes: string[];
+	notes: string[];
+}
+
+export interface SharedSkillCleanupOptions {
+	homeDir?: string;
+	clueHome?: string;
+	platform?: string;
+	dryRun?: boolean;
+	excludeTarget?: InstallTarget;
+	excludeAllAdapters?: boolean;
+	state?: AdapterStateFile;
+	stateReliable?: boolean;
+}
+
+export interface SharedSkillCleanupResult {
+	ok: boolean;
+	changes: string[];
+	notes: string[];
+	removed: boolean;
+	kept: boolean;
 }
 
 const MODULE_PATH = typeof import.meta.path === "string" ? import.meta.path : fileURLToPath(import.meta.url);
@@ -295,28 +396,67 @@ function mergeJsonHooks(
 	return changes;
 }
 
-function mcpEnv(target: InstallTarget, clueHome: string, existingEnv: Record<string, unknown>): Record<string, unknown> {
-	const spec = getAdapterSpec(target);
+function resolveAdapterClueHome(homeDir?: string, explicitClueHome?: string): string {
+	if (explicitClueHome?.trim()) return resolve(explicitClueHome.trim());
+	const envHome = process.env.CLUE_HOME?.trim();
+	if (envHome) return resolve(envHome);
+	if (homeDir) return join(homeDir, ".clue");
+	return resolveClueHome();
+}
+
+function resolveUserConfigPath(raw: string, homeDir: string): string {
+	const trimmed = raw.trim();
+	const expanded = trimmed === "~" ? homeDir : trimmed.startsWith("~/") ? join(homeDir, trimmed.slice(2)) : trimmed;
+	return resolve(expanded);
+}
+
+function writeManagedFile(path: string, content: string, dryRun: boolean, changes: string[]): boolean {
+	const prev = existsSync(path) ? readFileSync(path, "utf8") : null;
+	if (prev === content) return false;
+	if (prev !== null) {
+		const bak = backupFile(path, dryRun);
+		if (bak) changes.push(`backup ${bak}`);
+	}
+	if (!dryRun) {
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, content, "utf8");
+	}
+	changes.push(`${prev === null ? "write" : "update"} ${path}`);
+	return true;
+}
+
+function removeFileWithBackup(path: string, dryRun: boolean, changes: string[], notes: string[]): boolean {
+	if (!existsSync(path)) return false;
+	if (lstatSync(path).isSymbolicLink()) {
+		notes.push(`skip symlink: ${path}`);
+		return false;
+	}
+	const bak = backupFile(path, dryRun);
+	if (bak) changes.push(`backup ${bak}`);
+	if (!dryRun) rmSync(path, { force: true });
+	changes.push(`remove ${path}`);
+	return true;
+}
+
+function mcpEnvBase(target: InstallTarget, clueHome: string, bootChannel: "hook" | "mcp"): Record<string, unknown> {
 	return {
-		...existingEnv,
 		CLUE_HARNESS: target,
-		CLUE_BOOT_CHANNEL: spec.tier === "hook" ? "hook" : "mcp",
+		CLUE_BOOT_CHANNEL: bootChannel,
 		CLUE_HOME: clueHome,
 	};
 }
 
 function mergeJsoncMcpServer(opts: {
-	target: InstallTarget;
 	path: string;
+	rootPath: readonly string[];
+	includeType: boolean;
+	format?: "standard" | "zed" | "vscode";
 	command: string;
 	args: string[];
-	clueHome: string;
+	envBase: Record<string, unknown>;
 	dryRun: boolean;
 }): string[] {
-	const { target, path, command, args, clueHome, dryRun } = opts;
-	const spec = getAdapterSpec(target);
-	const rootPath = spec.mcpRootPath ?? ["mcpServers"];
-	const includeType = spec.mcpIncludeType === true;
+	const { path, rootPath, includeType, format, command, args, envBase, dryRun } = opts;
 	const changes: string[] = [];
 
 	const raw = existsSync(path) ? readFileSync(path, "utf8") : null;
@@ -331,10 +471,10 @@ function mergeJsoncMcpServer(opts: {
 		if (isRecord(cur) && isRecord(cur.clue)) existing = cur.clue;
 	}
 	const existingEnv = existing && isRecord(existing.env) ? existing.env : {};
-	const env = mcpEnv(target, clueHome, existingEnv);
+	const env = { ...existingEnv, ...envBase };
 
 	let desired: Record<string, unknown>;
-	if (spec.mcpFormat === "zed") {
+	if (format === "zed") {
 		desired = { ...(existing ?? {}), source: "custom", command, args, env };
 	} else if (includeType) {
 		desired = { ...(existing ?? {}), type: "stdio", command, args, env };
@@ -344,7 +484,7 @@ function mergeJsoncMcpServer(opts: {
 
 	if (existing) {
 		const sameType = !includeType || existing.type === desired.type;
-		const sameFormat = spec.mcpFormat !== "zed" || existing.source === "custom";
+		const sameFormat = format !== "zed" || existing.source === "custom";
 		const sameCommand = existing.command === command;
 		const sameArgs =
 			Array.isArray(existing.args) &&
@@ -366,10 +506,17 @@ function mergeJsoncMcpServer(opts: {
 	return changes;
 }
 
-function mergeCodexTomlMcp(path: string, command: string, args: string[], dryRun: boolean, clueHome: string): string[] {
+function mergeCodexTomlMcp(
+	path: string,
+	command: string,
+	args: string[],
+	dryRun: boolean,
+	clueHome: string,
+	bootChannel: "hook" | "mcp" = "hook",
+): string[] {
 	const changes: string[] = [];
 	const current = existsSync(path) ? readFileSync(path, "utf8") : "";
-	const env = { CLUE_HARNESS: "codex", CLUE_BOOT_CHANNEL: "hook", CLUE_HOME: clueHome };
+	const env = { CLUE_HARNESS: "codex", CLUE_BOOT_CHANNEL: bootChannel, CLUE_HOME: clueHome };
 	const res = patchCodexTomlMcp(current, { command, args, env });
 	if (!res.changed) return changes;
 	const bak = backupFile(path, dryRun);
@@ -410,6 +557,21 @@ function installSkillFiles(target: InstallTarget, homeDir: string, platform: str
 	for (const dest of dests) changes.push(installSkillFile(dest, homeDir, dryRun));
 }
 
+function installCliSkillFiles(
+	target: InstallTarget | null,
+	homeDir: string,
+	platform: string,
+	dryRun: boolean,
+	changes: string[],
+): void {
+	const dests = new Set<string>();
+	if (target) {
+		for (const dest of getAdapterSpec(target).hostSkillPaths(homeDir, platform)) dests.add(dest);
+	}
+	dests.add(genericSkillPath(homeDir));
+	for (const dest of dests) changes.push(installSkillFile(dest, homeDir, dryRun));
+}
+
 function compiledExtension(target: "pi" | "omp"): string {
 	const path = join(import.meta.dir, "clue-extension.txt");
 	const asset = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
@@ -426,9 +588,10 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 	const inv = resolveClueInvocation({ clueBin: opts.clueBin, home, platform, compiled, execPath, srcDir: SRC_DIR });
 	const command = inv.command;
 	const prefixArgs = inv.prefixArgs;
-	const clueHome = opts.clueHome ?? resolveClueHome();
+	const clueHome = resolveAdapterClueHome(opts.homeDir, opts.clueHome);
 	const hookCommand = buildHookCommandPrefix(inv, opts.target, platform);
 	const mcpArgs = [...prefixArgs, "mcp"];
+	const compactArgs = [...prefixArgs, "mcp", "--profile", "compact"];
 	const dryRun = opts.dryRun === true;
 	const changes: string[] = [];
 	const notes: string[] = [];
@@ -437,6 +600,137 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 	let duplicateExtensions: string[] | undefined;
 	let manualRequired = false;
 
+	const supportedModes = getSupportedIntegrationModes(spec);
+	const requestedMode = opts.mode ?? getRecommendedIntegrationMode(spec).mode;
+	if (!supportedModes.includes(requestedMode)) {
+		notes.push(`${target} 不支持 ${requestedMode} 模式；支持的模式：${supportedModes.join(", ")}`);
+		return { ok: false, target, mode: requestedMode, changes, notes };
+	}
+	// MCP-only hosts have no hook/extension layer; native is their full MCP mode.
+	const mode: IntegrationMode = requestedMode === "native" && spec.tier === "mcp-only" ? "mcp" : requestedMode;
+
+	if (mode === "cli") {
+		if (target === "agy") {
+			const pluginDir = join(home, ".gemini", "config", "plugins", "clue");
+			removeFileWithBackup(join(pluginDir, "hooks.json"), dryRun, changes, notes);
+			removeJsoncClueKey(join(pluginDir, "mcp_config.json"), ["mcpServers"], dryRun, changes);
+		} else if (target === "claude") {
+			removeClueHooksFromFile(join(home, ".claude", "settings.json"), dryRun, changes);
+			removeJsoncClueKey(join(home, ".claude.json"), ["mcpServers"], dryRun, changes);
+		} else if (target === "codex") {
+			removeClueHooksFromFile(join(home, ".codex", "hooks.json"), dryRun, changes);
+			removeTomlClueSections(join(home, ".codex", "config.toml"), dryRun, changes);
+		} else if (target === "hermes") {
+			const hermesCfg = join(home, ".hermes", "config.yaml");
+			const raw = existsSync(hermesCfg) ? readFileSync(hermesCfg, "utf8") : "";
+			if (raw && hasYamlUncommentedPattern(raw, CLUE_HOOK_PATTERN)) {
+				manualRequired = true;
+				notes.push(
+					"检测到 ~/.hermes/config.yaml 中仍有手工 clue Hook；请手动移除 hooks.pre_llm_call 中调用 `clue hook` 的条目（纯 CLI 模式不会改写 Hermes 配置）。",
+				);
+			}
+		} else if (spec.tier === "mcp-only") {
+			if (target === "goose") {
+				removeGooseYamlClue(spec.mcpConfigPath?.(home, platform) ?? join(home, ".config", "goose", "config.yaml"), dryRun, changes);
+			} else {
+				removeJsoncClueKey(
+					spec.mcpConfigPath?.(home, platform) ?? "",
+					spec.mcpRootPath ?? ["mcpServers"],
+					dryRun,
+					changes,
+				);
+			}
+		} else if (spec.tier === "extension") {
+			removeGeneratedExtensionFiles(target as "omp" | "pi" | "opencode", home, dryRun, changes, notes);
+		}
+		installCliSkillFiles(target, home, platform, dryRun, changes);
+		return {
+			ok: true,
+			target,
+			mode,
+			changes,
+			notes,
+			...(manualRequired ? { manualRequired: true } : {}),
+		};
+	}
+
+	if (mode === "mcp" || mode === "mcp-compact") {
+		if (spec.mcpKind === "none" || !spec.mcpConfigPath) {
+			notes.push(
+				`${target} 不支持 ${mode} 模式（没有可写的 MCP 配置文件）；支持的模式：${supportedModes.join(", ")}`,
+			);
+			return { ok: false, target, mode, changes, notes };
+		}
+		const selectedArgs = mode === "mcp-compact" ? compactArgs : mcpArgs;
+		if (target === "agy") {
+			const pluginDir = join(home, ".gemini", "config", "plugins", "clue");
+			removeFileWithBackup(join(pluginDir, "hooks.json"), dryRun, changes, notes);
+			writeManagedFile(join(pluginDir, "plugin.json"), `${JSON.stringify({ name: "clue" }, null, 2)}\n`, dryRun, changes);
+			const mcpContent = {
+				mcpServers: {
+					clue: {
+						command,
+						args: selectedArgs,
+						env: mcpEnvBase(target, clueHome, "mcp"),
+					},
+				},
+			};
+			writeManagedFile(join(pluginDir, "mcp_config.json"), `${JSON.stringify(mcpContent, null, 2)}\n`, dryRun, changes);
+		} else if (target === "claude") {
+			removeClueHooksFromFile(join(home, ".claude", "settings.json"), dryRun, changes);
+			changes.push(
+				...mergeJsoncMcpServer({
+					path: spec.mcpConfigPath?.(home, platform) ?? join(home, ".claude.json"),
+					rootPath: spec.mcpRootPath ?? ["mcpServers"],
+					includeType: spec.mcpIncludeType === true,
+					format: spec.mcpFormat,
+					command,
+					args: selectedArgs,
+					envBase: mcpEnvBase(target, clueHome, "mcp"),
+					dryRun,
+				}),
+			);
+		} else if (target === "codex") {
+			removeClueHooksFromFile(join(home, ".codex", "hooks.json"), dryRun, changes);
+			changes.push(
+				...mergeCodexTomlMcp(
+					spec.mcpConfigPath?.(home, platform) ?? join(home, ".codex", "config.toml"),
+					command,
+					selectedArgs,
+					dryRun,
+					clueHome,
+					"mcp",
+				),
+			);
+		} else if (target === "goose") {
+			changes.push(
+				...mergeGooseYamlMcp(
+					spec.mcpConfigPath?.(home, platform) ?? join(home, ".config", "goose", "config.yaml"),
+					command,
+					selectedArgs,
+					dryRun,
+					clueHome,
+				),
+			);
+		} else {
+			changes.push(
+				...mergeJsoncMcpServer({
+					path: spec.mcpConfigPath?.(home, platform) ?? "",
+					rootPath: spec.mcpRootPath ?? ["mcpServers"],
+					includeType: spec.mcpIncludeType === true,
+					format: spec.mcpFormat,
+					command,
+					args: selectedArgs,
+					envBase: mcpEnvBase(target, clueHome, "mcp"),
+					dryRun,
+				}),
+			);
+		}
+		installSkillFiles(target, home, platform, dryRun, changes);
+		return { ok: true, target, mode, changes, notes };
+	}
+
+	// mode === "native" for hook/extension hosts
 	if (target === "agy") {
 		const pluginDir = join(home, ".gemini", "config", "plugins", "clue");
 		const hooksContent = {
@@ -450,17 +744,13 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 				clue: {
 					command,
 					args: mcpArgs,
-					env: { CLUE_HARNESS: "agy", CLUE_BOOT_CHANNEL: "hook", CLUE_HOME: clueHome },
+					env: mcpEnvBase(target, clueHome, "hook"),
 				},
 			},
 		};
-		if (!dryRun) {
-			mkdirSync(pluginDir, { recursive: true });
-			writeFileSync(join(pluginDir, "plugin.json"), `${JSON.stringify({ name: "clue" }, null, 2)}\n`, "utf8");
-			writeFileSync(join(pluginDir, "hooks.json"), `${JSON.stringify(hooksContent, null, 2)}\n`, "utf8");
-			writeFileSync(join(pluginDir, "mcp_config.json"), `${JSON.stringify(mcpContent, null, 2)}\n`, "utf8");
-		}
-		changes.push(`write ${pluginDir}/plugin.json + hooks.json + mcp_config.json`);
+		writeManagedFile(join(pluginDir, "plugin.json"), `${JSON.stringify({ name: "clue" }, null, 2)}\n`, dryRun, changes);
+		writeManagedFile(join(pluginDir, "hooks.json"), `${JSON.stringify(hooksContent, null, 2)}\n`, dryRun, changes);
+		writeManagedFile(join(pluginDir, "mcp_config.json"), `${JSON.stringify(mcpContent, null, 2)}\n`, dryRun, changes);
 		installSkillFiles(target, home, platform, dryRun, changes);
 		notes.push("Verify with `agy plugin list`.");
 	} else if (target === "claude") {
@@ -477,11 +767,13 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 				},
 			),
 			...mergeJsoncMcpServer({
-				target,
 				path: spec.mcpConfigPath?.(home, platform) ?? join(home, ".claude.json"),
+				rootPath: spec.mcpRootPath ?? ["mcpServers"],
+				includeType: spec.mcpIncludeType === true,
+				format: spec.mcpFormat,
 				command,
 				args: mcpArgs,
-				clueHome,
+				envBase: mcpEnvBase(target, clueHome, "hook"),
 				dryRun,
 			}),
 		);
@@ -499,6 +791,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 				mcpArgs,
 				dryRun,
 				clueHome,
+				"hook",
 			),
 		);
 		installSkillFiles(target, home, platform, dryRun, changes);
@@ -509,30 +802,6 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 			"Add to ~/.hermes/config.yaml (and remove any old `clue hook guard` pre_tool_call entry):",
 			`memory:\n  memory_enabled: false\n  user_profile_enabled: false\nhooks:\n  pre_llm_call:\n    - command: ${JSON.stringify(withClueHome(`${hookCommand} hook prompt --harness hermes --with-boot`, clueHome, target, platform))}\n      timeout: 5`,
 		);
-	} else if (spec.tier === "mcp-only") {
-		if (target === "goose") {
-			changes.push(
-				...mergeGooseYamlMcp(
-					spec.mcpConfigPath?.(home, platform) ?? join(home, ".config", "goose", "config.yaml"),
-					command,
-					mcpArgs,
-					dryRun,
-					clueHome,
-				),
-			);
-		} else {
-			changes.push(
-				...mergeJsoncMcpServer({
-					target,
-					path: spec.mcpConfigPath?.(home, platform) ?? "",
-					command,
-					args: mcpArgs,
-					clueHome,
-					dryRun,
-				}),
-			);
-		}
-		installSkillFiles(target, home, platform, dryRun, changes);
 	} else {
 		const extensionTarget = target === "omp" || target === "pi";
 		const extTarget = target as "omp" | "pi" | "opencode";
@@ -612,6 +881,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 	return {
 		ok: true,
 		target,
+		mode,
 		changes,
 		notes,
 		...(manualRequired ? { manualRequired: true } : {}),
@@ -734,12 +1004,260 @@ function removeSkillFile(path: string, homeDir: string, dryRun: boolean, changes
 	return true;
 }
 
+function customMcpConfigHasClue(path: string, rootKey: string): boolean {
+	if (!path || !existsSync(path)) return false;
+	let raw: string;
+	try {
+		raw = readFileSync(path, "utf8");
+	} catch {
+		return true;
+	}
+	if (!raw.trim()) return false;
+	try {
+		const parsed = parseJsonc(raw);
+		let cur: unknown = parsed;
+		for (const seg of [rootKey.trim() || "mcpServers"]) {
+			if (!isRecord(cur)) return false;
+			cur = cur[seg];
+		}
+		return isRecord(cur) && Object.prototype.hasOwnProperty.call(cur, "clue");
+	} catch {
+		return true;
+	}
+}
+
+function activeCustomMcpPath(state: AdapterStateFile, excludePathNorm?: string): string | null {
+	for (const rec of state.customMcp) {
+		if (excludePathNorm && normalizePathForCompare(rec.path) === excludePathNorm) continue;
+		if (customMcpConfigHasClue(rec.path, rec.rootKey || "mcpServers")) return rec.path;
+	}
+	return null;
+}
+
+function sharedSkillUsageReason(opts: {
+	homeDir: string;
+	platform: string;
+	clueHome: string;
+	excludeTarget?: InstallTarget;
+	excludeAllAdapters?: boolean;
+	state?: AdapterStateFile;
+	stateReliable?: boolean;
+}): string | null {
+	let state: AdapterStateFile;
+	let reliable: boolean;
+	if (opts.state !== undefined) {
+		state = opts.state;
+		reliable = opts.stateReliable ?? true;
+	} else {
+		const inspected = inspectAdapterState(opts.clueHome);
+		state = inspected.state;
+		reliable = inspected.reliable;
+	}
+	if (!reliable) return ".adapters.json 无法解析，无法确认没有其他接入";
+	if (state.cliSkillEnabled === true) return "standalone CLI integration enabled";
+	const customPath = activeCustomMcpPath(state);
+	if (customPath) return `custom MCP still uses it: ${customPath}`;
+	if (opts.excludeAllAdapters) return null;
+	for (const status of inspectHarnessAdapters(opts.homeDir, opts.platform)) {
+		if (status.harness === opts.excludeTarget) continue;
+		if (status.hookWired === true || status.mcpWired === true) return `another harness still wired: ${status.harness}`;
+		if (status.currentMode === "cli" && status.skillWired === true) {
+			const hostSkillExists = getAdapterSpec(status.harness)
+				.hostSkillPaths(opts.homeDir, opts.platform)
+				.some(path => existsSync(path) && findSymlinkAncestor(path, opts.homeDir) === null);
+			if (hostSkillExists) return `another harness still wired: ${status.harness} (cli)`;
+		}
+	}
+	return null;
+}
+
+export function cleanupSharedSkillIfUnused(opts: SharedSkillCleanupOptions = {}): SharedSkillCleanupResult {
+	const homeDir = opts.homeDir ?? homedir();
+	const platform = opts.platform ?? process.platform;
+	const clueHome = resolveAdapterClueHome(opts.homeDir, opts.clueHome);
+	const dryRun = opts.dryRun === true;
+	const generic = genericSkillPath(homeDir);
+	const changes: string[] = [];
+	const notes: string[] = [];
+	if (!existsSync(generic)) return { ok: true, changes, notes, removed: false, kept: false };
+	const reason = sharedSkillUsageReason({
+		homeDir,
+		platform,
+		clueHome,
+		excludeTarget: opts.excludeTarget,
+		excludeAllAdapters: opts.excludeAllAdapters,
+		state: opts.state,
+		stateReliable: opts.stateReliable,
+	});
+	if (reason) {
+		notes.push(`keep shared skill (${reason}): ${generic}`);
+		return { ok: true, changes, notes, removed: false, kept: true };
+	}
+	removeSkillFile(generic, homeDir, dryRun, changes, notes);
+	return { ok: true, changes, notes, removed: changes.some(change => change.startsWith("remove skill")), kept: false };
+}
+
+export function installCustomMcpAdapter(opts: CustomMcpInstallOptions): CustomMcpResult {
+	const home = opts.homeDir ?? homedir();
+	const platform = opts.platform ?? process.platform;
+	const dryRun = opts.dryRun === true;
+	const clueHome = resolveAdapterClueHome(opts.homeDir, opts.clueHome);
+	const changes: string[] = [];
+	const notes: string[] = [];
+	const rawConfigPath = opts.configPath?.trim() ?? "";
+	if (!rawConfigPath) {
+		notes.push("--mcp-config 路径不能为空。");
+		return { ok: false, configPath: "", changes, notes };
+	}
+	const configPath = resolveUserConfigPath(rawConfigPath, home);
+	const rootKey = opts.rootKey?.trim() || "mcpServers";
+	const mode = opts.mode ?? "mcp";
+	if (mode !== "mcp" && mode !== "mcp-compact") {
+		notes.push(`自定义 MCP 只支持 mcp 或 mcp-compact 模式（收到 ${String(mode)}）。`);
+		return { ok: false, configPath, rootKey, changes, notes };
+	}
+	const compiled = opts.compiled ?? isCompiledBinary();
+	const execPath = opts.execPath ?? process.execPath;
+	const inv = resolveClueInvocation({ clueBin: opts.clueBin, home, platform, compiled, execPath, srcDir: SRC_DIR });
+	const args = [...inv.prefixArgs, "mcp", ...(mode === "mcp-compact" ? ["--profile", "compact"] : [])];
+	try {
+		changes.push(
+			...mergeJsoncMcpServer({
+				path: configPath,
+				rootPath: [rootKey],
+				includeType: opts.includeType === true,
+				command: inv.command,
+				args,
+				envBase: { CLUE_BOOT_CHANNEL: "mcp", CLUE_HOME: clueHome },
+				dryRun,
+			}),
+		);
+	} catch (error) {
+		notes.push(error instanceof Error ? error.message : String(error));
+		return { ok: false, configPath, rootKey, mode, changes, notes };
+	}
+	changes.push(installSkillFile(genericSkillPath(home), home, dryRun));
+	const inspected = inspectAdapterState(clueHome);
+	const existing = inspected.state.customMcp.find(
+		rec => normalizePathForCompare(rec.path) === normalizePathForCompare(configPath),
+	);
+	const includeType = opts.includeType === true;
+	const sameRecord =
+		existing !== undefined &&
+		existing.rootKey === rootKey &&
+		existing.mode === mode &&
+		Boolean(existing.includeType) === includeType;
+	const record: CustomMcpRecord = {
+		path: configPath,
+		rootKey,
+		mode,
+		...(includeType ? { includeType: true } : {}),
+		installedAt: sameRecord && existing ? existing.installedAt : new Date().toISOString(),
+	};
+	if (!sameRecord) {
+		const customMcp = inspected.state.customMcp
+			.filter(rec => normalizePathForCompare(rec.path) !== normalizePathForCompare(configPath))
+			.concat(record);
+		if (!dryRun) writeAdapterState(clueHome, { ...inspected.state, customMcp });
+		changes.push(`${existing ? "update" : "register"} custom MCP -> ${adapterStatePath(clueHome)}`);
+	}
+	return { ok: true, configPath, rootKey, mode, changes, notes };
+}
+
+export function uninstallCustomMcpAdapter(opts: CustomMcpUninstallOptions): CustomMcpResult {
+	const home = opts.homeDir ?? homedir();
+	const platform = opts.platform ?? process.platform;
+	const dryRun = opts.dryRun === true;
+	const clueHome = resolveAdapterClueHome(opts.homeDir, opts.clueHome);
+	const changes: string[] = [];
+	const notes: string[] = [];
+	const rawConfigPath = opts.configPath?.trim() ?? "";
+	if (!rawConfigPath) {
+		notes.push("--mcp-config 路径不能为空。");
+		return { ok: false, configPath: "", changes, notes };
+	}
+	const configPath = resolveUserConfigPath(rawConfigPath, home);
+	const inspected = inspectAdapterState(clueHome);
+	const existing = inspected.state.customMcp.find(
+		rec => normalizePathForCompare(rec.path) === normalizePathForCompare(configPath),
+	);
+	const rootKey = opts.rootKey?.trim() || existing?.rootKey || "mcpServers";
+	removeJsoncClueKey(configPath, [rootKey], dryRun, changes);
+	const customMcp = inspected.state.customMcp.filter(
+		rec => normalizePathForCompare(rec.path) !== normalizePathForCompare(configPath),
+	);
+	if (customMcp.length !== inspected.state.customMcp.length) {
+		const nextState: AdapterStateFile = { ...inspected.state, customMcp };
+		if (!dryRun) writeAdapterState(clueHome, nextState);
+		changes.push(`unregister custom MCP -> ${adapterStatePath(clueHome)}`);
+	}
+	const stateAfter: AdapterStateFile = { ...inspected.state, customMcp };
+	if (!opts.skipSharedSkillCleanup && changes.length > 0) {
+		const cleanup = cleanupSharedSkillIfUnused({
+			homeDir: home,
+			platform,
+			clueHome,
+			dryRun,
+			state: stateAfter,
+			stateReliable: true,
+		});
+		changes.push(...cleanup.changes);
+		notes.push(...cleanup.notes);
+	}
+	return { ok: true, configPath, rootKey, mode: existing?.mode, changes, notes };
+}
+
+export function installCliSkillOnly(opts: CliSkillOptions = {}): CliSkillResult {
+	const home = opts.homeDir ?? homedir();
+	const dryRun = opts.dryRun === true;
+	const clueHome = resolveAdapterClueHome(opts.homeDir, opts.clueHome);
+	const changes: string[] = [];
+	const notes: string[] = [];
+	changes.push(installSkillFile(genericSkillPath(home), home, dryRun));
+	const inspected = inspectAdapterState(clueHome);
+	if (inspected.state.cliSkillEnabled !== true) {
+		if (!dryRun) writeAdapterState(clueHome, { ...inspected.state, cliSkillEnabled: true });
+		changes.push(`enable standalone CLI skill -> ${adapterStatePath(clueHome)}`);
+	}
+	return { ok: true, changes, notes };
+}
+
+export function uninstallCliSkillOnly(opts: CliSkillOptions = {}): CliSkillResult {
+	const home = opts.homeDir ?? homedir();
+	const platform = opts.platform ?? process.platform;
+	const dryRun = opts.dryRun === true;
+	const clueHome = resolveAdapterClueHome(opts.homeDir, opts.clueHome);
+	const changes: string[] = [];
+	const notes: string[] = [];
+	const inspected = inspectAdapterState(clueHome);
+	let state: AdapterStateFile = inspected.state;
+	if (state.cliSkillEnabled !== false) {
+		state = { ...state, cliSkillEnabled: false };
+		if (!dryRun) writeAdapterState(clueHome, state);
+		changes.push(`disable standalone CLI skill -> ${adapterStatePath(clueHome)}`);
+	}
+	if (!opts.skipSharedSkillCleanup) {
+		const cleanup = cleanupSharedSkillIfUnused({
+			homeDir: home,
+			platform,
+			clueHome,
+			dryRun,
+			state,
+			stateReliable: true,
+		});
+		changes.push(...cleanup.changes);
+		notes.push(...cleanup.notes);
+	}
+	return { ok: true, changes, notes };
+}
+
 export function uninstallHarnessAdapter(opts: UninstallOptions): UninstallResult {
 	const home = opts.homeDir ?? homedir();
 	const platform = opts.platform ?? process.platform;
 	const dryRun = opts.dryRun === true;
 	const target = opts.target;
 	const spec = getAdapterSpec(target);
+	const clueHome = resolveAdapterClueHome(opts.homeDir, opts.clueHome);
 	const changes: string[] = [];
 	const notes: string[] = [];
 
@@ -781,13 +1299,16 @@ export function uninstallHarnessAdapter(opts: UninstallOptions): UninstallResult
 			}
 		}
 
-		if (usesGenericSkill(target)) {
-			const generic = genericSkillPath(home);
-			if (existsSync(generic)) {
-				const otherWired = inspectHarnessAdapters(home, platform).some(status => status.harness !== target && status.wired);
-				if (otherWired) notes.push(`keep shared skill (another harness still wired): ${generic}`);
-				else removeSkillFile(generic, home, dryRun, changes, notes);
-			}
+		if (!opts.skipSharedSkillCleanup && changes.length > 0) {
+			const cleanup = cleanupSharedSkillIfUnused({
+				homeDir: home,
+				platform,
+				clueHome,
+				dryRun,
+				excludeTarget: target,
+			});
+			changes.push(...cleanup.changes);
+			notes.push(...cleanup.notes);
 		}
 	} catch (error) {
 		notes.push(error instanceof Error ? error.message : String(error));

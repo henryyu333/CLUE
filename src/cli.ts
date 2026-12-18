@@ -44,6 +44,7 @@ import {
 	redactSecrets,
 	rememberMemory,
 	renderReceiptText,
+	resolveClueHome,
 	resolveClueMode,
 	resolveProjectIdentity,
 	resolveProjectKey,
@@ -72,11 +73,19 @@ import {
 } from "./recall/index.ts";
 import {
 	ADAPTER_TARGETS,
+	cleanupSharedSkillIfUnused,
 	inspectHarnessAdapters,
+	installCliSkillOnly,
+	installCustomMcpAdapter,
 	installHarnessAdapter,
+	isIntegrationMode,
+	uninstallCliSkillOnly,
+	uninstallCustomMcpAdapter,
 	uninstallHarnessAdapter,
 	type InstallTarget,
+	type IntegrationMode,
 } from "./adapters/install.ts";
+import { readAdapterState } from "./adapters/state.ts";
 import { runSetup, formatSetupReport } from "./core/setup.ts";
 import packageJson from "../package.json" with { type: "json" };
 import { runMcpStdioServer } from "./mcp/server.ts";
@@ -107,6 +116,10 @@ const PURE_BOOLEAN_FLAGS = new Set([
 	"adapters",
 	"with-boot",
 	"strict-scope",
+	"stdin",
+	"yes",
+	"discover",
+	"type-stdio",
 ]);
 
 function parseArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
@@ -146,13 +159,49 @@ function parseArgs(argv: string[]): { positionals: string[]; flags: Record<strin
 	return { positionals, flags };
 }
 
-async function readStdinText(): Promise<string> {
-	if (process.stdin.isTTY) return "";
-	const chunks: Buffer[] = [];
-	for await (const chunk of process.stdin) {
-		chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+async function readStdinText(timeoutMs = 5000, explicit = false): Promise<string> {
+	const stdin = process.stdin;
+	if (stdin.isTTY) {
+		if (!explicit) return "";
+		throw new Error("已指定 --stdin，但当前标准输入是终端；请通过管道或文件重定向传入内容。");
 	}
-	return Buffer.concat(chunks).toString("utf8").trim();
+	const { promise, resolve: resolvePromise, reject: rejectPromise } = Promise.withResolvers<string>();
+	const chunks: Buffer[] = [];
+	let settled = false;
+	let timer: number | undefined;
+	const cleanup = (stop: boolean): void => {
+		clearTimeout(timer);
+		stdin.removeListener("data", onData);
+		stdin.removeListener("end", onEnd);
+		stdin.removeListener("error", onError);
+		if (stop) {
+			stdin.pause();
+			if (typeof stdin.unref === "function") stdin.unref();
+		}
+	};
+	const settle = (fn: () => void, stop = false): void => {
+		if (settled) return;
+		settled = true;
+		cleanup(stop);
+		fn();
+	};
+	const onData = (chunk: string | Uint8Array): void => {
+		chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk));
+	};
+	const onEnd = (): void => {
+		settle(() => resolvePromise(Buffer.concat(chunks).toString("utf8").trim()));
+	};
+	const onError = (error: Error): void => {
+		settle(() => rejectPromise(error), true);
+	};
+	timer = setTimeout(() => {
+		settle(() => rejectPromise(new Error(`读取 stdin 超时（${timeoutMs}ms）：未收到完整输入。`)), true);
+	}, timeoutMs);
+	stdin.on("data", onData);
+	stdin.on("end", onEnd);
+	stdin.on("error", onError);
+	stdin.resume();
+	return await promise;
 }
 
 function getFlagStr(flags: Record<string, string | boolean>, key: string): string | undefined {
@@ -257,8 +306,10 @@ Server & Wiring:
   clue setup [--dry-run] [--json] [--strict] [--targets a,b] [--skip c,d]
   clue digest [--out <path>] [--json]
   clue doctor [--adapters] [--json]
-  clue install <${ADAPTER_TARGETS.join("|")}|--all> [--bin <path>] [--dry-run]
-  clue uninstall <${ADAPTER_TARGETS.join("|")}|--all> [--dry-run]
+  clue install <${ADAPTER_TARGETS.join("|")}|--all> [--mode native|mcp|mcp-compact|cli] [--bin <path>] [--dry-run]
+  clue install custom --mcp-config <path> [--root-key <key>] [--mode mcp|mcp-compact] [--type-stdio] [--bin <path>] [--dry-run]
+  clue install cli [--dry-run]
+  clue uninstall <${ADAPTER_TARGETS.join("|")}|custom|cli|--all> [--mcp-config <path>] [--root-key <key>] [--dry-run]
   clue hook <session-start|prompt> --harness <agy|claude|codex|hermes|opencode> [--with-boot]
 
 Environment:
@@ -275,7 +326,13 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 		return;
 	}
 	const harness = (getFlagStr(flags, "harness") ?? "agy").toLowerCase();
-	const raw = await readStdinText();
+	let raw = "";
+	try {
+		raw = await readStdinText(2000);
+	} catch {
+		console.log("{}");
+		return;
+	}
 	let payload: Record<string, unknown> = {};
 	if (raw) {
 		try {
@@ -437,19 +494,69 @@ async function main(): Promise<void> {
 		return;
 	}
 	if (cmd === "install") {
-		const all = getFlagBool(flags, "all") || positionals[1] === "all";
+		const dryRun = getFlagBool(flags, "dry-run");
+		const sub = positionals[1]?.toLowerCase();
+		if (sub === "custom") {
+			const configPath = getFlagStr(flags, "mcp-config");
+			if (!configPath) {
+				fail("Usage: clue install custom --mcp-config <path> [--root-key <key>] [--mode mcp|mcp-compact] [--type-stdio] [--bin <path>] [--dry-run]");
+			}
+			const modeRaw = getFlagStr(flags, "mode")?.toLowerCase();
+			if (modeRaw && modeRaw !== "mcp" && modeRaw !== "mcp-compact") {
+				fail("clue install custom 的 --mode 只支持 mcp 或 mcp-compact。");
+			}
+			const mode = modeRaw === "mcp" || modeRaw === "mcp-compact" ? modeRaw : undefined;
+			const res = installCustomMcpAdapter({
+				configPath,
+				rootKey: getFlagStr(flags, "root-key"),
+				mode,
+				includeType: getFlagBool(flags, "type-stdio"),
+				clueBin: getFlagStr(flags, "bin"),
+				clueHome: getFlagStr(flags, "home"),
+				dryRun,
+			});
+			console.log(`${dryRun ? "[DRY-RUN] " : ""}${res.ok ? "✅" : "⚠️"} custom ${res.configPath}:`);
+			for (const c of res.changes) console.log(`  - ${c}`);
+			for (const n of res.notes) console.log(`  ${n.replaceAll("\n", "\n  ")}`);
+			if (!res.ok) process.exit(1);
+			return;
+		}
+		if (sub === "cli") {
+			const res = installCliSkillOnly({
+				clueHome: getFlagStr(flags, "home"),
+				dryRun,
+			});
+			console.log(`${dryRun ? "[DRY-RUN] " : ""}${res.ok ? "✅" : "⚠️"} cli:`);
+			for (const c of res.changes) console.log(`  - ${c}`);
+			for (const n of res.notes) console.log(`  ${n.replaceAll("\n", "\n  ")}`);
+			if (!res.ok) process.exit(1);
+			return;
+		}
+		const all = getFlagBool(flags, "all") || sub === "all";
+		const modeRaw = getFlagStr(flags, "mode")?.toLowerCase();
+		if (modeRaw && !isIntegrationMode(modeRaw)) {
+			fail("--mode 必须是 native|mcp|mcp-compact|cli");
+		}
+		const mode = modeRaw as IntegrationMode | undefined;
 		const targets: InstallTarget[] = all
 			? inspectHarnessAdapters()
 					.filter(a => a.detected)
 					.map(a => a.harness)
-			: [positionals[1]?.toLowerCase() as InstallTarget];
+			: [sub as InstallTarget];
 		if (targets.some(t => !ADAPTER_TARGETS.includes(t))) {
-			fail(`Usage: clue install <${ADAPTER_TARGETS.join("|")}|--all> [--bin <path>] [--dry-run]`);
+			fail(
+				`Usage: clue install <${ADAPTER_TARGETS.join("|")}|custom|cli|--all> [--mode native|mcp|mcp-compact|cli] [--bin <path>] [--dry-run]`,
+			);
 		}
-		const dryRun = getFlagBool(flags, "dry-run");
 		let failedSingle = false;
 		for (const target of targets) {
-			const res = installHarnessAdapter({ target, clueBin: getFlagStr(flags, "bin"), dryRun });
+			const res = installHarnessAdapter({
+				target,
+				clueBin: getFlagStr(flags, "bin"),
+				clueHome: getFlagStr(flags, "home"),
+				dryRun,
+				mode,
+			});
 			console.log(`${dryRun ? "[DRY-RUN] " : ""}${res.ok ? "✅" : "⚠️"} ${res.target}:`);
 			for (const c of res.changes) console.log(`  - ${c}`);
 			for (const n of res.notes) console.log(`  ${n.replaceAll("\n", "\n  ")}`);
@@ -461,24 +568,93 @@ async function main(): Promise<void> {
 	}
 	if (cmd === "uninstall") {
 		const rawTarget = positionals[1]?.toLowerCase();
-		const all = getFlagBool(flags, "all") || rawTarget === "all";
-		const targets: InstallTarget[] = all ? [...ADAPTER_TARGETS] : [rawTarget as InstallTarget];
-		if (!all && (!rawTarget || !(ADAPTER_TARGETS as readonly string[]).includes(rawTarget))) {
-			fail(`Usage: clue uninstall <${ADAPTER_TARGETS.join("|")}|--all> [--dry-run]`);
-		}
 		const dryRun = getFlagBool(flags, "dry-run");
-		let failed = false;
-		let printed = false;
-		for (const target of targets) {
-			const res = uninstallHarnessAdapter({ target, dryRun });
-			if (all && res.changes.length === 0 && res.notes.length === 0) continue;
-			printed = true;
+		const clueHome = resolveClueHome(getFlagStr(flags, "home"));
+		if (rawTarget === "custom") {
+			const configPath = getFlagStr(flags, "mcp-config");
+			if (!configPath) {
+				fail("Usage: clue uninstall custom --mcp-config <path> [--root-key <key>] [--dry-run]");
+			}
+			const res = uninstallCustomMcpAdapter({
+				configPath,
+				rootKey: getFlagStr(flags, "root-key"),
+				clueHome,
+				dryRun,
+			});
+			console.log(`${dryRun ? "[DRY-RUN] " : ""}${res.ok ? "✅" : "⚠️"} custom ${res.configPath}:`);
+			for (const c of res.changes) console.log(`  - ${c}`);
+			for (const n of res.notes) console.log(`  ${n.replaceAll("\n", "\n  ")}`);
+			if (!res.ok) process.exit(1);
+			return;
+		}
+		if (rawTarget === "cli") {
+			const res = uninstallCliSkillOnly({ clueHome, dryRun });
+			console.log(`${dryRun ? "[DRY-RUN] " : ""}${res.ok ? "✅" : "⚠️"} cli:`);
+			for (const c of res.changes) console.log(`  - ${c}`);
+			for (const n of res.notes) console.log(`  ${n.replaceAll("\n", "\n  ")}`);
+			if (!res.ok) process.exit(1);
+			return;
+		}
+		const all = getFlagBool(flags, "all") || rawTarget === "all";
+		if (!all) {
+			if (!rawTarget || !(ADAPTER_TARGETS as readonly string[]).includes(rawTarget)) {
+				fail(
+					`Usage: clue uninstall <${ADAPTER_TARGETS.join("|")}|custom|cli|--all> [--mcp-config <path>] [--root-key <key>] [--dry-run]`,
+				);
+			}
+			const res = uninstallHarnessAdapter({ target: rawTarget as InstallTarget, dryRun, clueHome });
 			console.log(`${dryRun ? "[DRY-RUN] " : ""}${res.ok ? "✅" : "⚠️"} ${res.target}:`);
 			for (const c of res.changes) console.log(`  - ${c}`);
 			for (const n of res.notes) console.log(`  ${n.replaceAll("\n", "\n  ")}`);
-			if (!res.ok) failed = true;
+			if (!res.ok) process.exit(1);
+			return;
 		}
-		if (all && !printed) console.log("没有发现已接入的 harness。");
+
+		const stateBefore = readAdapterState(clueHome);
+		let failed = false;
+		let printed = false;
+		const printUninstall = (label: string, res: { ok: boolean; changes: string[]; notes: string[] }): void => {
+			printed = true;
+			console.log(`${dryRun ? "[DRY-RUN] " : ""}${res.ok ? "✅" : "⚠️"} ${label}:`);
+			for (const c of res.changes) console.log(`  - ${c}`);
+			for (const n of res.notes) console.log(`  ${n.replaceAll("\n", "\n  ")}`);
+			if (!res.ok) failed = true;
+		};
+		for (const target of ADAPTER_TARGETS) {
+			const res = uninstallHarnessAdapter({ target, dryRun, clueHome, skipSharedSkillCleanup: true });
+			if (res.changes.length === 0 && res.notes.length === 0) continue;
+			printUninstall(res.target, res);
+		}
+		for (const rec of stateBefore.customMcp) {
+			const res = uninstallCustomMcpAdapter({
+				configPath: rec.path,
+				rootKey: rec.rootKey,
+				clueHome,
+				dryRun,
+				skipSharedSkillCleanup: true,
+			});
+			if (res.changes.length === 0 && res.notes.length === 0) continue;
+			printUninstall(`custom ${res.configPath}`, res);
+		}
+		if (stateBefore.cliSkillEnabled === true) {
+			const res = uninstallCliSkillOnly({ clueHome, dryRun, skipSharedSkillCleanup: true });
+			if (res.changes.length > 0 || res.notes.length > 0) printUninstall("cli", res);
+		}
+		const cleanup = cleanupSharedSkillIfUnused(
+			dryRun
+				? {
+						clueHome,
+						dryRun,
+						state: { ...stateBefore, cliSkillEnabled: false, customMcp: [] },
+						stateReliable: true,
+						excludeAllAdapters: true,
+					}
+				: { clueHome, dryRun },
+		);
+		if (cleanup.changes.length > 0 || cleanup.notes.length > 0) {
+			printUninstall("shared-skill", cleanup);
+		}
+		if (!printed) console.log("没有发现已接入的 harness。");
 		if (failed) process.exit(1);
 		return;
 	}
@@ -623,7 +799,12 @@ async function main(): Promise<void> {
 		}
 
 		case "remember": {
-			const bodyObj = parseJsonOrNull(await readStdinText()) ?? {};
+			const explicitStdin = getFlagBool(flags, "stdin");
+			const hasInlineContent = ["kind", "title", "body"].some(key => flags[key] !== undefined);
+			const bodyObj =
+				(explicitStdin || !hasInlineContent
+					? parseJsonOrNull(await readStdinText(5000, explicitStdin))
+					: null) ?? {};
 			const kindRaw = (getFlagStr(flags, "kind") ?? String(bodyObj.kind ?? "")).toLowerCase();
 			if (!isMemoryKind(kindRaw)) {
 				fail("用法：clue remember --kind <preference|decision|pitfall> --title \"...\" --body \"...\"（或通过 stdin 传 JSON）");
@@ -653,7 +834,26 @@ async function main(): Promise<void> {
 		}
 
 		case "update": {
-			const bodyObj = parseJsonOrNull(await readStdinText()) ?? {};
+			const explicitStdin = getFlagBool(flags, "stdin");
+			const editFlags = [
+				"title",
+				"body",
+				"boundary",
+				"paths",
+				"evidence",
+				"kind",
+				"scope",
+				"tags",
+				"aliases",
+				"expires-at",
+				"pinned",
+				"source",
+			];
+			const hasInlineEdit = editFlags.some(key => flags[key] !== undefined);
+			const bodyObj =
+				(explicitStdin || !hasInlineEdit
+					? parseJsonOrNull(await readStdinText(5000, explicitStdin))
+					: null) ?? {};
 			const id = Number.parseInt((positionals[1] ?? String(bodyObj.id ?? "")).replace(/^#/, ""), 10);
 			if (!Number.isInteger(id) || id <= 0) fail("用法：clue update <id> [--title ...] [--body ...] [--kind ...] [--scope ...]");
 			const kindRaw = (getFlagStr(flags, "kind") ?? (typeof bodyObj.kind === "string" ? bodyObj.kind : "")).toLowerCase();
@@ -718,7 +918,8 @@ async function main(): Promise<void> {
 		}
 
 		case "brief": {
-			const stdinObj = parseJsonOrNull(await readStdinText());
+			const explicitStdin = getFlagBool(flags, "stdin");
+			const stdinObj = explicitStdin ? parseJsonOrNull(await readStdinText(5000, true)) : null;
 			const hasWrite =
 				stdinObj !== null || hasFlag(flags, "goal") || hasFlag(flags, "checkpoint") || getFlagBool(flags, "clear");
 			if (!hasWrite) {
@@ -944,7 +1145,8 @@ async function main(): Promise<void> {
 
 		case "dream": {
 			if (getFlagBool(flags, "apply")) {
-				const stdinObj = parseJsonOrNull(await readStdinText());
+				const explicitStdin = getFlagBool(flags, "stdin");
+				const stdinObj = explicitStdin ? parseJsonOrNull(await readStdinText(5000, true)) : null;
 				const onlyRaw = getFlagStr(flags, "only");
 				const indices = onlyRaw
 					? onlyRaw
@@ -960,7 +1162,13 @@ async function main(): Promise<void> {
 					markDone: getFlagBool(flags, "mark-done"),
 					forcePin: getFlagBool(flags, "force-pin"),
 				});
-				if (!res.ok) fail(res.message);
+				if (!res.ok) {
+					if (res.message === "没有需要执行的整理操作。" || res.message.startsWith("没有可执行的实质变更")) {
+						console.log(json ? JSON.stringify(res, null, 2) : res.message);
+						return;
+					}
+					fail(res.message);
+				}
 				console.log(json ? JSON.stringify(res, null, 2) : res.message);
 				return;
 			}

@@ -511,7 +511,7 @@ function splitTomlTopLevel(raw: string): string[] {
 	return parts;
 }
 
-function parseTomlStringArray(raw: string): string[] | null {
+export function parseTomlStringArray(raw: string): string[] | null {
 	const trimmed = raw.trim();
 	if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
 	const inner = trimmed.slice(1, -1);

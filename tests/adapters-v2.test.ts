@@ -14,11 +14,18 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
 	ADAPTER_TARGETS,
+	cleanupSharedSkillIfUnused,
 	inspectHarnessAdapters,
+	installCliSkillOnly,
+	installCustomMcpAdapter,
 	installHarnessAdapter,
+	isStatusSatisfiedForMode,
+	uninstallCliSkillOnly,
+	uninstallCustomMcpAdapter,
 	uninstallHarnessAdapter,
 	type UninstallResult,
 } from "../src/adapters/install.ts";
+import { inspectAdapterState, readAdapterState } from "../src/adapters/state.ts";
 import {
 	deleteGooseYamlMcp,
 	deleteJsoncObjectKey,
@@ -34,7 +41,7 @@ import {
 	stripJsoncComments,
 	stripYamlComments,
 } from "../src/adapters/patchers.ts";
-import { getAdapterSpec, isInstallTarget } from "../src/adapters/registry.ts";
+import { getAdapterSpec, getRecommendedIntegrationMode, INTEGRATION_MODE_DESCRIPTIONS, isInstallTarget } from "../src/adapters/registry.ts";
 import { detectInvoker, GITIGNORE_LINES, isHarnessInternalDir, loadClueConfig } from "../src/core/index.ts";
 
 const CLI = resolve(import.meta.dir, "..", "src", "cli.ts");
@@ -357,8 +364,8 @@ GOOSE_MODEL: gpt-5
 	});
 });
 
-describe("17-host registry, detection collision rules, and status inspection", () => {
-	test("exposes the full 17-target contract and separates AGY from Gemini CLI", () => {
+describe("21-host registry, detection collision rules, and status inspection", () => {
+	test("exposes the full 21-target contract and separates AGY from Gemini CLI", () => {
 		expect([...ADAPTER_TARGETS]).toEqual([
 			"agy",
 			"claude",
@@ -377,12 +384,25 @@ describe("17-host registry, detection collision rules, and status inspection", (
 			"goose",
 			"cline",
 			"roo",
+			"workbuddy",
+			"codebuddy",
+			"kimi",
+			"minimax",
 		]);
+		expect(INTEGRATION_MODE_DESCRIPTIONS.native.label).toBe("原生集成（扩展/Hook + MCP）");
+		expect(INTEGRATION_MODE_DESCRIPTIONS.mcp.summary).toContain("MCP");
+		expect(INTEGRATION_MODE_DESCRIPTIONS["mcp-compact"].label).toContain("8 工具");
+		expect(INTEGRATION_MODE_DESCRIPTIONS.cli.summary).toContain("不改动宿主任何配置文件");
+		expect(getRecommendedIntegrationMode(getAdapterSpec("cursor")).mode).toBe("mcp");
+		expect(getRecommendedIntegrationMode(getAdapterSpec("claude")).mode).toBe("native");
 		expect(isInstallTarget("cursor")).toBe(true);
+		expect(isInstallTarget("workbuddy")).toBe(true);
+		expect(isInstallTarget("minimax")).toBe(true);
 		expect(isInstallTarget("nope")).toBe(false);
 		expect(getAdapterSpec("cursor").tier).toBe("mcp-only");
-		expect(getAdapterSpec("agy").tier).toBe("hook");
-		expect(getAdapterSpec("omp").tier).toBe("extension");
+		expect(getAdapterSpec("workbuddy").tier).toBe("mcp-only");
+		expect(getAdapterSpec("workbuddy").mcpIncludeType).toBe(true);
+		expect(getAdapterSpec("codebuddy").mcpIncludeType).toBe(true);
 
 		const { root, cleanup } = tempDir("clue-v2-detect-");
 		try {
@@ -1194,10 +1214,16 @@ describe("setup filtering, digest, config & invoker additions", () => {
 			mkdirSync(emptyDir);
 			expect(loadClueConfig(emptyDir).recall.customSources).toEqual([]);
 			expect(GITIGNORE_LINES).toContain("CORE.md");
+			expect(GITIGNORE_LINES).toContain(".adapters.json");
 
 			const fakeHome = join(root, "home");
 			expect(isHarnessInternalDir(join(fakeHome, ".cursor"), fakeHome)).toBe(true);
 			expect(isHarnessInternalDir(join(fakeHome, ".qwen"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, ".workbuddy-ai"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, ".codebuddy"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, ".kimi-code"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, ".kimi"), fakeHome)).toBe(true);
+			expect(isHarnessInternalDir(join(fakeHome, ".minimax"), fakeHome)).toBe(true);
 			expect(isHarnessInternalDir(join(fakeHome, ".codeium", "windsurf"), fakeHome)).toBe(true);
 			expect(isHarnessInternalDir(join(fakeHome, ".config", "zed"), fakeHome)).toBe(true);
 			expect(isHarnessInternalDir(join(fakeHome, ".config", "goose"), fakeHome)).toBe(true);
@@ -1233,6 +1259,10 @@ describe("setup filtering, digest, config & invoker additions", () => {
 				"CLINE_TASK_ID",
 				"ROO_CODE",
 				"VSCODE_PID",
+				"WORKBUDDY_SESSION_ID",
+				"CODEBUDDY_SESSION_ID",
+				"KIMI_CODE_HOME",
+				"MINIMAX_DATA_DIR",
 			];
 			withoutEnv(detectionKeys, () => {
 				const cases: Array<[string, string]> = [
@@ -1249,6 +1279,10 @@ describe("setup filtering, digest, config & invoker additions", () => {
 					["CLINE_TASK_ID", "cline"],
 					["ROO_CODE", "roo"],
 					["VSCODE_PID", "vscode"],
+					["WORKBUDDY_SESSION_ID", "workbuddy"],
+					["CODEBUDDY_SESSION_ID", "codebuddy"],
+					["KIMI_CODE_HOME", "kimi"],
+					["MINIMAX_DATA_DIR", "minimax"],
 				];
 				for (const [key, expected] of cases) {
 					process.env[key] = "1";
@@ -1265,6 +1299,468 @@ describe("setup filtering, digest, config & invoker additions", () => {
 				process.env.CLUE_HARNESS = "custom-explicit";
 				expect(detectInvoker().harness).toBe("custom-explicit");
 			});
+		} finally {
+			cleanup();
+		}
+	});
+});
+
+describe("setup-v2 segment 1: modes, state, custom MCP, and new host adapters", () => {
+	test("status reports mcpProfile, modes, recommendations, and satisfaction", () => {
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA", "KIMI_CODE_HOME", "MINIMAX_DATA_DIR"], () => {
+			const { root, cleanup } = tempDir("clue-v2-status-modes-");
+			try {
+				const home = join(root, "home");
+				const memory = join(root, "memory");
+				mkdirSync(home, { recursive: true });
+				const base = { homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: "linux" };
+
+				mkdirSync(join(home, ".claude"), { recursive: true });
+				installHarnessAdapter({ ...base, target: "claude", mode: "native" });
+				let claude = inspectHarnessAdapters(home, "linux").find(s => s.harness === "claude")!;
+				expect(claude.currentMode).toBe("native");
+				expect(claude.mcpProfile).toBe("full");
+				expect([...claude.supportedModes]).toEqual(["native", "mcp", "mcp-compact", "cli"]);
+				expect(claude.recommendedMode).toBe("native");
+				expect(claude.recommendationReason.length).toBeGreaterThan(0);
+				expect(isStatusSatisfiedForMode(claude, "native")).toBe(true);
+				expect(isStatusSatisfiedForMode(claude, "mcp")).toBe(false);
+
+				installHarnessAdapter({ ...base, target: "claude", mode: "mcp-compact" });
+				claude = inspectHarnessAdapters(home, "linux").find(s => s.harness === "claude")!;
+				expect(claude.hookWired).toBe(false);
+				expect(claude.mcpProfile).toBe("compact");
+				expect(claude.currentMode).toBe("mcp-compact");
+				expect(isStatusSatisfiedForMode(claude, "mcp-compact")).toBe(true);
+				expect(isStatusSatisfiedForMode(claude, "mcp")).toBe(false);
+				expect(isStatusSatisfiedForMode(claude, "cli")).toBe(false);
+
+				mkdirSync(join(home, ".codex"), { recursive: true });
+				installHarnessAdapter({ ...base, target: "codex", mode: "mcp-compact" });
+				const codex = inspectHarnessAdapters(home, "linux").find(s => s.harness === "codex")!;
+				expect(codex.mcpProfile).toBe("compact");
+				expect(codex.currentMode).toBe("mcp-compact");
+				expect(isStatusSatisfiedForMode(codex, "mcp-compact")).toBe(true);
+
+				mkdirSync(join(home, ".config", "goose"), { recursive: true });
+				installHarnessAdapter({ ...base, target: "goose", mode: "mcp-compact" });
+				const goose = inspectHarnessAdapters(home, "linux").find(s => s.harness === "goose")!;
+				expect(goose.mcpProfile).toBe("compact");
+				expect(goose.currentMode).toBe("mcp-compact");
+				expect(isStatusSatisfiedForMode(goose, "mcp-compact")).toBe(true);
+
+				mkdirSync(join(home, ".cursor"), { recursive: true });
+				installHarnessAdapter({ ...base, target: "cursor" });
+				const cursor = inspectHarnessAdapters(home, "linux").find(s => s.harness === "cursor")!;
+				expect(cursor.recommendedMode).toBe("mcp");
+				expect(cursor.currentMode).toBe("mcp");
+				expect(cursor.mcpProfile).toBe("full");
+				expect(isStatusSatisfiedForMode(cursor, "native")).toBe(true);
+				expect(isStatusSatisfiedForMode(cursor, "mcp")).toBe(true);
+
+				mkdirSync(join(home, ".omp"), { recursive: true });
+				installHarnessAdapter({ ...base, target: "omp", mode: "cli" });
+				let omp = inspectHarnessAdapters(home, "linux").find(s => s.harness === "omp")!;
+				expect([...omp.supportedModes]).toEqual(["native", "cli"]);
+				expect(omp.hookWired).toBe(false);
+				expect(omp.currentMode).toBe("cli");
+				expect(isStatusSatisfiedForMode(omp, "cli")).toBe(true);
+				const unsupportedOmp = installHarnessAdapter({ ...base, target: "omp", mode: "mcp" });
+				expect(unsupportedOmp.ok).toBe(false);
+				expect(unsupportedOmp.notes.join("\n")).toContain("native");
+				expect(unsupportedOmp.notes.join("\n")).toContain("cli");
+
+				mkdirSync(join(home, ".hermes"), { recursive: true });
+				writeFileSync(
+					join(home, ".hermes", "config.yaml"),
+					'hooks:\n  pre_llm_call:\n    - command: "clue hook prompt --harness hermes"\n',
+				);
+				const hermesManual = installHarnessAdapter({ ...base, target: "hermes", mode: "cli" });
+				expect(hermesManual.ok).toBe(true);
+				expect(hermesManual.manualRequired).toBe(true);
+				expect(hermesManual.notes.join("\n")).toContain("config.yaml");
+				let hermes = inspectHarnessAdapters(home, "linux").find(s => s.harness === "hermes")!;
+				expect(isStatusSatisfiedForMode(hermes, "cli")).toBe(false);
+
+				writeFileSync(join(home, ".hermes", "config.yaml"), "memory_enabled: false\n");
+				installHarnessAdapter({ ...base, target: "hermes", mode: "cli" });
+				hermes = inspectHarnessAdapters(home, "linux").find(s => s.harness === "hermes")!;
+				expect(hermes.currentMode).toBe("cli");
+				expect(isStatusSatisfiedForMode(hermes, "cli")).toBe(true);
+				const unsupportedHermes = installHarnessAdapter({ ...base, target: "hermes", mode: "mcp" });
+				expect(unsupportedHermes.ok).toBe(false);
+				expect(unsupportedHermes.notes.join("\n")).toContain("native");
+				expect(unsupportedHermes.notes.join("\n")).toContain("cli");
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
+	test("detects the four domestic tools with scoped env configuration paths", () => {
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA", "KIMI_CODE_HOME", "MINIMAX_DATA_DIR"], () => {
+			const { root, cleanup } = tempDir("clue-v2-cn-tools-");
+			try {
+				const home = join(root, "home");
+				const memory = join(root, "memory");
+				for (const dir of [".workbuddy-ai", ".codebuddy", ".kimi-code", ".minimax"]) {
+					mkdirSync(join(home, dir), { recursive: true });
+				}
+				let statuses = inspectHarnessAdapters(home, "linux");
+				for (const target of ["workbuddy", "codebuddy", "kimi", "minimax"] as const) {
+					expect(statuses.find(s => s.harness === target)?.detected).toBe(true);
+				}
+				expect(getAdapterSpec("workbuddy").mcpConfigPath?.(home, "linux")).toBe(join(home, ".workbuddy-ai", "mcp.json"));
+				expect(getAdapterSpec("codebuddy").mcpConfigPath?.(home, "linux")).toBe(join(home, ".codebuddy", ".mcp.json"));
+				expect(getAdapterSpec("kimi").mcpConfigPath?.(home, "linux")).toBe(join(home, ".kimi-code", "mcp.json"));
+				expect(getAdapterSpec("minimax").mcpConfigPath?.(home, "linux")).toBe(join(home, ".minimax", "mcp.json"));
+
+				const base = { homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: "linux" };
+				for (const target of ["workbuddy", "codebuddy"] as const) {
+					expect(installHarnessAdapter({ ...base, target }).ok).toBe(true);
+					const cfg = readJsonObject(join(home, target === "workbuddy" ? ".workbuddy-ai" : ".codebuddy", target === "workbuddy" ? "mcp.json" : ".mcp.json"));
+					expect(cfg.mcpServers.clue.type).toBe("stdio");
+					expect(cfg.mcpServers.clue.args).toEqual(["mcp"]);
+					expect(cfg.mcpServers.clue.env.CLUE_HARNESS).toBe(target);
+				}
+				expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(true);
+
+				const legacyCodebuddy = join(home, ".codebuddy", "mcp.json");
+				rmSync(join(home, ".codebuddy", ".mcp.json"), { force: true });
+				writeFileSync(legacyCodebuddy, '{\n  // legacy comment\n  "mcpServers": {}\n}\n');
+				expect(getAdapterSpec("codebuddy").mcpConfigPath?.(home, "linux")).toBe(legacyCodebuddy);
+				installHarnessAdapter({ ...base, target: "codebuddy" });
+				const legacyCfg = readJsonObject(legacyCodebuddy);
+				expect(legacyCfg.mcpServers.clue.type).toBe("stdio");
+				expect(readFileSync(legacyCodebuddy, "utf8")).toContain("// legacy comment");
+
+				const kimiCustom = join(home, "kimi-custom");
+				mkdirSync(kimiCustom, { recursive: true });
+				process.env.KIMI_CODE_HOME = kimiCustom;
+				expect(getAdapterSpec("kimi").mcpConfigPath?.(home, "linux")).toBe(join(kimiCustom, "mcp.json"));
+				process.env.KIMI_CODE_HOME = join(root, "outside-kimi");
+				expect(getAdapterSpec("kimi").mcpConfigPath?.(home, "linux")).toBe(join(home, ".kimi-code", "mcp.json"));
+				rmSync(join(home, ".kimi-code"), { recursive: true, force: true });
+				mkdirSync(join(home, ".kimi"), { recursive: true });
+				expect(getAdapterSpec("kimi").mcpConfigPath?.(home, "linux")).toBe(join(home, ".kimi", "mcp.json"));
+				expect(inspectHarnessAdapters(home, "linux").find(s => s.harness === "kimi")?.detected).toBe(true);
+
+				const minimaxCustom = join(home, "minimax-custom");
+				mkdirSync(minimaxCustom, { recursive: true });
+				process.env.MINIMAX_DATA_DIR = minimaxCustom;
+				expect(getAdapterSpec("minimax").mcpConfigPath?.(home, "linux")).toBe(join(minimaxCustom, "mcp.json"));
+				process.env.MINIMAX_DATA_DIR = join(root, "outside-minimax");
+				expect(getAdapterSpec("minimax").mcpConfigPath?.(home, "linux")).toBe(join(home, ".minimax", "mcp.json"));
+
+				const home2 = join(root, "home2");
+				const envMinimax = join(home2, "custom-data");
+				mkdirSync(envMinimax, { recursive: true });
+				process.env.MINIMAX_DATA_DIR = envMinimax;
+				statuses = inspectHarnessAdapters(home2, "linux");
+				expect(statuses.find(s => s.harness === "minimax")?.detected).toBe(true);
+				expect(getAdapterSpec("minimax").mcpConfigPath?.(home2, "linux")).toBe(join(envMinimax, "mcp.json"));
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
+	test("mode switching converges, previews identically in dry-run, and preserves user config", () => {
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA", "KIMI_CODE_HOME", "MINIMAX_DATA_DIR"], () => {
+			const { root, cleanup } = tempDir("clue-v2-mode-switch-");
+			try {
+				const home = join(root, "home");
+				const memory = join(root, "memory");
+				mkdirSync(join(home, ".claude"), { recursive: true });
+				const settingsPath = join(home, ".claude", "settings.json");
+				const claudeMcpPath = join(home, ".claude.json");
+				writeFileSync(
+					settingsPath,
+					JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo keep-user-hook" }] }] } }),
+				);
+				writeFileSync(
+					claudeMcpPath,
+					'{\n  // keep claude comment\n  "mcpServers": { "other": { "command": "/other" } },\n  "theme": "dark"\n}\n',
+				);
+				const base = { target: "claude" as const, homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: "linux" };
+				expect(installHarnessAdapter({ ...base, mode: "native" }).ok).toBe(true);
+				const beforeDry = readFileSync(settingsPath, "utf8");
+				const dry = installHarnessAdapter({ ...base, mode: "mcp", dryRun: true });
+				expect(dry.ok).toBe(true);
+				expect(dry.changes.some(c => c.includes("remove") && c.includes("clue hook"))).toBe(true);
+				expect(dry.changes.some(c => c.includes("clue MCP"))).toBe(true);
+				expect(readFileSync(settingsPath, "utf8")).toBe(beforeDry);
+
+				const real = installHarnessAdapter({ ...base, mode: "mcp" });
+				expect(real.ok).toBe(true);
+				const normalize = (changes: string[]): string[] =>
+					changes
+						.map(change => (change.startsWith("backup ") ? `${change.split(".clue-bak-")[0]}.clue-bak-*` : change))
+						.sort();
+				expect(normalize(real.changes)).toEqual(normalize(dry.changes));
+				const settings = readJsonObject(settingsPath);
+				expect(settings.hooks.Stop[0].hooks[0].command).toBe("echo keep-user-hook");
+				expect(JSON.stringify(settings)).not.toContain("clue hook");
+				const claudeMcp = readJsonObject(claudeMcpPath);
+				expect(claudeMcp.theme).toBe("dark");
+				expect(claudeMcp.mcpServers.other.command).toBe("/other");
+				expect(claudeMcp.mcpServers.clue.args).toEqual(["mcp"]);
+				expect(claudeMcp.mcpServers.clue.env.CLUE_BOOT_CHANNEL).toBe("mcp");
+				expect(readFileSync(claudeMcpPath, "utf8")).toContain("// keep claude comment");
+				let claude = inspectHarnessAdapters(home, "linux").find(s => s.harness === "claude")!;
+				expect(claude.currentMode).toBe("mcp");
+				expect(claude.mcpProfile).toBe("full");
+				expect(isStatusSatisfiedForMode(claude, "mcp")).toBe(true);
+
+				expect(installHarnessAdapter({ ...base, mode: "mcp-compact" }).ok).toBe(true);
+				const compactMcp = readJsonObject(claudeMcpPath);
+				expect(compactMcp.mcpServers.clue.args).toEqual(["mcp", "--profile", "compact"]);
+				expect(compactMcp.mcpServers.clue.env.CLUE_BOOT_CHANNEL).toBe("mcp");
+				claude = inspectHarnessAdapters(home, "linux").find(s => s.harness === "claude")!;
+				expect(claude.mcpProfile).toBe("compact");
+				expect(claude.currentMode).toBe("mcp-compact");
+				expect(isStatusSatisfiedForMode(claude, "mcp-compact")).toBe(true);
+
+				expect(installHarnessAdapter({ ...base, mode: "cli" }).ok).toBe(true);
+				expect(JSON.stringify(readJsonObject(settingsPath))).not.toContain("clue hook");
+				expect(readJsonObject(claudeMcpPath).mcpServers.clue).toBeUndefined();
+				expect(readJsonObject(claudeMcpPath).mcpServers.other.command).toBe("/other");
+				claude = inspectHarnessAdapters(home, "linux").find(s => s.harness === "claude")!;
+				expect(claude.currentMode).toBe("cli");
+				expect(isStatusSatisfiedForMode(claude, "cli")).toBe(true);
+				expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(true);
+
+				expect(installHarnessAdapter({ ...base, mode: "native" }).ok).toBe(true);
+				claude = inspectHarnessAdapters(home, "linux").find(s => s.harness === "claude")!;
+				expect(claude.currentMode).toBe("native");
+				expect(claude.mcpProfile).toBe("full");
+				expect(isStatusSatisfiedForMode(claude, "native")).toBe(true);
+				expect(readJsonObject(claudeMcpPath).mcpServers.clue.env.CLUE_BOOT_CHANNEL).toBe("hook");
+
+				mkdirSync(join(home, ".gemini"), { recursive: true });
+				const agyBase = { target: "agy" as const, homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: "linux" };
+				installHarnessAdapter({ ...agyBase, mode: "native" });
+				const agyDir = join(home, ".gemini", "config", "plugins", "clue");
+				expect(existsSync(join(agyDir, "hooks.json"))).toBe(true);
+				expect(installHarnessAdapter({ ...agyBase, mode: "mcp" }).ok).toBe(true);
+				expect(existsSync(join(agyDir, "hooks.json"))).toBe(false);
+				expect(existsSync(join(agyDir, "plugin.json"))).toBe(true);
+				expect(existsSync(join(agyDir, "mcp_config.json"))).toBe(true);
+				const agyMcp = readJsonObject(join(agyDir, "mcp_config.json"));
+				expect(agyMcp.mcpServers.clue.env.CLUE_BOOT_CHANNEL).toBe("mcp");
+				let agy = inspectHarnessAdapters(home, "linux").find(s => s.harness === "agy")!;
+				expect(agy.currentMode).toBe("mcp");
+				expect(isStatusSatisfiedForMode(agy, "mcp")).toBe(true);
+				expect(installHarnessAdapter({ ...agyBase, mode: "cli" }).ok).toBe(true);
+				agy = inspectHarnessAdapters(home, "linux").find(s => s.harness === "agy")!;
+				expect(agy.hookWired).toBe(false);
+				expect(agy.mcpWired).toBe(false);
+				expect(agy.currentMode).toBe("cli");
+				expect(isStatusSatisfiedForMode(agy, "cli")).toBe(true);
+
+				mkdirSync(join(home, ".codex"), { recursive: true });
+				const codexBase = { target: "codex" as const, homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: "linux" };
+				writeFileSync(
+					join(home, ".codex", "hooks.json"),
+					JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo codex-keep" }] }] } }),
+				);
+				installHarnessAdapter({ ...codexBase, mode: "native" });
+				expect(installHarnessAdapter({ ...codexBase, mode: "mcp-compact" }).ok).toBe(true);
+				const codexToml = readFileSync(join(home, ".codex", "config.toml"), "utf8");
+				const parsedToml = Bun.TOML.parse(codexToml) as {
+					mcp_servers?: Record<string, { args?: string[]; env?: Record<string, string> }>;
+				};
+				expect(parsedToml.mcp_servers?.clue?.args).toEqual(["mcp", "--profile", "compact"]);
+				expect(parsedToml.mcp_servers?.clue?.env?.CLUE_BOOT_CHANNEL).toBe("mcp");
+				const codexHooks = readJsonObject(join(home, ".codex", "hooks.json"));
+				expect(codexHooks.hooks.Stop[0].hooks[0].command).toBe("echo codex-keep");
+				expect(JSON.stringify(codexHooks)).not.toContain("clue hook");
+				const codexStatus = inspectHarnessAdapters(home, "linux").find(s => s.harness === "codex")!;
+				expect(codexStatus.mcpProfile).toBe("compact");
+				expect(codexStatus.currentMode).toBe("mcp-compact");
+				expect(isStatusSatisfiedForMode(codexStatus, "mcp-compact")).toBe(true);
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
+	test("custom MCP and CLI state drive shared-skill liveness", () => {
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA", "KIMI_CODE_HOME", "MINIMAX_DATA_DIR"], () => {
+			const { root, cleanup } = tempDir("clue-v2-custom-state-");
+			try {
+				const home = join(root, "home");
+				const memory = join(root, "memory");
+				const cfg = join(root, "custom-mcp.json");
+				mkdirSync(home, { recursive: true });
+				writeFileSync(cfg, '{\n  // custom comment\n  "mcpServers": { "other": { "command": "/other" }, "clue": { "custom": "keep" } }\n}\n');
+				const installed = installCustomMcpAdapter({
+					configPath: cfg,
+					mode: "mcp-compact",
+					includeType: true,
+					clueBin: "/opt/bin/clue",
+					homeDir: home,
+					clueHome: memory,
+				});
+				expect(installed.ok).toBe(true);
+				const config = readJsonObject(cfg);
+				expect(readFileSync(cfg, "utf8")).toContain("// custom comment");
+				expect(config.mcpServers.other.command).toBe("/other");
+				expect(config.mcpServers.clue.custom).toBe("keep");
+				expect(config.mcpServers.clue.type).toBe("stdio");
+				expect(config.mcpServers.clue.args).toEqual(["mcp", "--profile", "compact"]);
+				expect(config.mcpServers.clue.env.CLUE_BOOT_CHANNEL).toBe("mcp");
+				expect(config.mcpServers.clue.env.CLUE_HOME).toBe(memory);
+				expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(true);
+				let state = readAdapterState(memory);
+				expect(state.customMcp).toHaveLength(1);
+				expect(state.customMcp[0]!.path).toBe(cfg);
+				expect(state.customMcp[0]!.rootKey).toBe("mcpServers");
+				expect(state.customMcp[0]!.mode).toBe("mcp-compact");
+				expect(state.customMcp[0]!.includeType).toBe(true);
+				expect(state.customMcp[0]!.installedAt.length).toBeGreaterThan(0);
+				expect(inspectAdapterState(memory).reliable).toBe(true);
+
+				const dry = uninstallCustomMcpAdapter({ configPath: cfg, homeDir: home, clueHome: memory, dryRun: true });
+				expect(dry.ok).toBe(true);
+				expect(dry.changes.some(change => change.includes("remove clue MCP"))).toBe(true);
+				expect(readJsonObject(cfg).mcpServers.clue).not.toBeUndefined();
+				expect(readAdapterState(memory).customMcp).toHaveLength(1);
+
+				expect(installCliSkillOnly({ homeDir: home, clueHome: memory }).ok).toBe(true);
+				expect(readAdapterState(memory).cliSkillEnabled).toBe(true);
+				const removedCustom = uninstallCustomMcpAdapter({ configPath: cfg, homeDir: home, clueHome: memory });
+				expect(removedCustom.ok).toBe(true);
+				expect(readJsonObject(cfg).mcpServers.clue).toBeUndefined();
+				expect(readJsonObject(cfg).mcpServers.other.command).toBe("/other");
+				expect(readAdapterState(memory).customMcp).toEqual([]);
+				expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(true);
+				expect(removedCustom.notes.join("\n")).toContain("keep shared skill");
+
+				const removedCli = uninstallCliSkillOnly({ homeDir: home, clueHome: memory });
+				expect(removedCli.ok).toBe(true);
+				expect(readAdapterState(memory).cliSkillEnabled).toBe(false);
+				expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(false);
+
+				const home2 = join(root, "home2");
+				const memory2 = join(root, "memory2");
+				const cfg2 = join(root, "custom-only.json");
+				mkdirSync(home2, { recursive: true });
+				installCustomMcpAdapter({
+					configPath: cfg2,
+					rootKey: "servers",
+					mode: "mcp",
+					clueBin: "/opt/bin/clue",
+					homeDir: home2,
+					clueHome: memory2,
+				});
+				expect(readJsonObject(cfg2).servers.clue.args).toEqual(["mcp"]);
+				const removedOnly = uninstallCustomMcpAdapter({ configPath: cfg2, homeDir: home2, clueHome: memory2 });
+				expect(removedOnly.ok).toBe(true);
+				expect(readJsonObject(cfg2).servers.clue).toBeUndefined();
+				expect(existsSync(join(home2, ".agents", "skills", "clue", "SKILL.md"))).toBe(false);
+
+				const home3 = join(root, "home3");
+				const memory3 = join(root, "memory3");
+				mkdirSync(home3, { recursive: true });
+				installCliSkillOnly({ homeDir: home3, clueHome: memory3 });
+				const noChanges = uninstallHarnessAdapter({ target: "zed", homeDir: home3, clueHome: memory3, platform: "linux" });
+				expect(noChanges.ok).toBe(true);
+				expect(noChanges.changes).toHaveLength(0);
+				expect(noChanges.notes.join("\n")).not.toContain("keep shared skill");
+				expect(existsSync(join(home3, ".agents", "skills", "clue", "SKILL.md"))).toBe(true);
+
+				const skipHome = join(root, "skip-home");
+				const skipMemory = join(root, "skip-memory");
+				mkdirSync(join(skipHome, ".cursor"), { recursive: true });
+				installHarnessAdapter({
+					target: "cursor",
+					homeDir: skipHome,
+					clueHome: skipMemory,
+					clueBin: "/opt/bin/clue",
+					platform: "linux",
+				});
+				const skipped = uninstallHarnessAdapter({
+					target: "cursor",
+					homeDir: skipHome,
+					clueHome: skipMemory,
+					platform: "linux",
+					skipSharedSkillCleanup: true,
+				});
+				expect(skipped.ok).toBe(true);
+				expect(skipped.changes.length).toBeGreaterThan(0);
+				expect(skipped.notes.join("\n")).not.toContain("keep shared skill");
+				const cleanupResult = cleanupSharedSkillIfUnused({
+					homeDir: skipHome,
+					clueHome: skipMemory,
+					platform: "linux",
+				});
+				expect(cleanupResult.ok).toBe(true);
+				expect(cleanupResult.changes.some(change => change.startsWith("remove skill"))).toBe(true);
+				expect(existsSync(join(skipHome, ".agents", "skills", "clue", "SKILL.md"))).toBe(false);
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
+	test("CLI custom/cli installs and uninstall --all clean once without repeated keep messages", () => {
+		const { root, cleanup } = tempDir("clue-v2-cli-state-");
+		try {
+			const home = join(root, "home");
+			const memory = join(root, "memory");
+			const cfg = join(root, "cli-custom.json");
+			mkdirSync(home, { recursive: true });
+			writeFileSync(cfg, '{\n  "servers": { "other": { "command": "/other" } }\n}\n');
+			const extraEnv: Record<string, string | undefined> = {
+				XDG_CONFIG_HOME: join(home, ".config"),
+				XDG_DATA_HOME: join(home, ".local", "share"),
+				APPDATA: join(home, "AppData", "Roaming"),
+				LOCALAPPDATA: join(home, "AppData", "Local"),
+			};
+			const custom = runCli(
+				[
+					"install",
+					"custom",
+					"--mcp-config",
+					cfg,
+					"--root-key",
+					"servers",
+					"--mode",
+					"mcp-compact",
+					"--type-stdio",
+					"--bin",
+					"/opt/bin/clue",
+				],
+				{ home, memory, cwd: root, extraEnv },
+			);
+			expect(custom.status).toBe(0);
+			expect(readJsonObject(cfg).servers.clue.type).toBe("stdio");
+			expect(readJsonObject(cfg).servers.clue.args).toEqual(["mcp", "--profile", "compact"]);
+			expect(readAdapterState(memory).customMcp[0]!.rootKey).toBe("servers");
+
+			const cli = runCli(["install", "cli"], { home, memory, cwd: root, extraEnv });
+			expect(cli.status).toBe(0);
+			expect(readAdapterState(memory).cliSkillEnabled).toBe(true);
+
+			const cursor = runCli(["install", "cursor", "--bin", "/opt/bin/clue"], { home, memory, cwd: root, extraEnv });
+			expect(cursor.status).toBe(0);
+			expect(readJsonObject(join(home, ".cursor", "mcp.json")).mcpServers.clue).not.toBeUndefined();
+
+			const all = runCli(["uninstall", "--all"], { home, memory, cwd: root, extraEnv });
+			expect(all.status).toBe(0);
+			expect(readJsonObject(cfg).servers.clue).toBeUndefined();
+			expect(readJsonObject(cfg).servers.other.command).toBe("/other");
+			expect(readJsonObject(join(home, ".cursor", "mcp.json")).mcpServers.clue).toBeUndefined();
+			const state = readAdapterState(memory);
+			expect(state.customMcp).toEqual([]);
+			expect(state.cliSkillEnabled).toBe(false);
+			expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(false);
+			expect(all.stdout).not.toContain("keep shared skill");
+
+			const empty = runCli(["uninstall", "--all"], { home, memory, cwd: root, extraEnv });
+			expect(empty.status).toBe(0);
+			expect(empty.stdout).not.toContain("keep shared skill");
 		} finally {
 			cleanup();
 		}

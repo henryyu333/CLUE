@@ -1,3 +1,11 @@
+interface PromiseConstructor {
+	withResolvers<T>(): {
+		promise: Promise<T>;
+		resolve: (value: T | PromiseLike<T>) => void;
+		reject: (reason?: unknown) => void;
+	};
+}
+
 declare module "bun:sqlite" {
 	export interface Statement<ReturnType = unknown, ParamsType extends unknown[] = unknown[]> {
 		all(...params: ParamsType): ReturnType[];
@@ -83,8 +91,17 @@ declare const process: {
 	cwd(): string;
 	kill(pid: number, signal?: number | string): boolean;
 	exit(code?: number): never;
-	stdin: AsyncIterable<Uint8Array | string> & { isTTY?: boolean };
-	stdout: { write(chunk: string | Uint8Array): boolean };
+	stdin: AsyncIterable<Uint8Array | string> & {
+		isTTY?: boolean;
+		on(event: "data", listener: (chunk: string | Uint8Array) => void): unknown;
+		on(event: "end", listener: () => void): unknown;
+		on(event: "error", listener: (error: Error) => void): unknown;
+		removeListener<T extends (...args: never[]) => unknown>(event: string, listener: T): unknown;
+		pause(): unknown;
+		resume(): unknown;
+		unref?(): unknown;
+	};
+	stdout: { write(chunk: string | Uint8Array): boolean; isTTY?: boolean };
 };
 
 declare class Buffer extends Uint8Array {
@@ -105,6 +122,23 @@ declare namespace NodeJS {
 }
 
 declare module "node:child_process" {
+	export interface ChildProcess {
+		stdin: {
+			write(chunk: string | Uint8Array): boolean;
+			end(): void;
+			destroy?(): void;
+		} | null;
+		stdout: { on(event: "data", listener: (chunk: string | Uint8Array) => void): unknown } | null;
+		stderr: { on(event: "data", listener: (chunk: string | Uint8Array) => void): unknown } | null;
+		on(event: "close", listener: (code: number | null, signal: string | null) => void): unknown;
+		on(event: "error", listener: (error: Error) => void): unknown;
+		kill(signal?: string): boolean;
+	}
+	export function spawn(
+		file: string,
+		args: readonly string[],
+		options: { encoding?: "utf8"; env?: Record<string, string | undefined>; cwd?: string; stdio?: readonly (string | number)[] | "pipe" | "inherit" | "ignore" },
+	): ChildProcess;
 	export function spawnSync(
 		file: string,
 		args: readonly string[],

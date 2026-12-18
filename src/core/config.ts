@@ -127,6 +127,7 @@ export const GITIGNORE_LINES = [
 	"stats.json",
 	"clue.config.json",
 	"clue.meta.json",
+	".adapters.json",
 	"drafts.jsonl",
 	"drafts.v08.bak.jsonl",
 	"dismissed.json",
@@ -212,6 +213,10 @@ export function detectInvoker(): InvokerInfo {
 	else if (env.CLINE_TASK_ID) harness = "cline";
 	else if (env.ROO_CODE) harness = "roo";
 	else if (env.VSCODE_PID) harness = "vscode";
+	else if (Object.keys(env).some(key => key.startsWith("WORKBUDDY_") && Boolean(env[key]?.trim()))) harness = "workbuddy";
+	else if (Object.keys(env).some(key => key.startsWith("CODEBUDDY_") && Boolean(env[key]?.trim()))) harness = "codebuddy";
+	else if (Object.keys(env).some(key => key.startsWith("KIMI_CODE_") && Boolean(env[key]?.trim()))) harness = "kimi";
+	else if (env.MINIMAX_DATA_DIR?.trim()) harness = "minimax";
 	const session = (
 		env.CLUE_SESSION ??
 		env.ANTIGRAVITY_CONVERSATION_ID ??

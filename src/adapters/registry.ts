@@ -2,6 +2,31 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isSameOrSubPath } from "../core/project.ts";
 
+export type IntegrationMode = "native" | "mcp" | "mcp-compact" | "cli";
+
+export const INTEGRATION_MODE_DESCRIPTIONS: Record<IntegrationMode, { label: string; summary: string }> = {
+	native: {
+		label: "原生集成（扩展/Hook + MCP）",
+		summary: "会话开场自动注入核心记忆与索引，同时挂载工具，体验最完整。",
+	},
+	mcp: {
+		label: "标准 MCP + 通用技能",
+		summary: "写入工具的 MCP 配置并安装通用 Skill，通过 MCP 工具按需读写记忆与召回原话。",
+	},
+	"mcp-compact": {
+		label: "精简 MCP（8 工具）+ 通用技能",
+		summary: "只暴露 8 个高频核心 MCP 工具，减少约一半上下文占用，适合工具数受限的客户端。",
+	},
+	cli: {
+		label: "纯 CLI + 通用技能（零配置改动）",
+		summary: "只安装通用 Skill，不改动宿主任何配置文件；AI 通过终端命令调用 clue。",
+	},
+};
+
+export function isIntegrationMode(value: string): value is IntegrationMode {
+	return value === "native" || value === "mcp" || value === "mcp-compact" || value === "cli";
+}
+
 export const ADAPTER_TARGETS = [
 	"agy",
 	"claude",
@@ -20,6 +45,10 @@ export const ADAPTER_TARGETS = [
 	"goose",
 	"cline",
 	"roo",
+	"workbuddy",
+	"codebuddy",
+	"kimi",
+	"minimax",
 ] as const;
 
 export type InstallTarget = (typeof ADAPTER_TARGETS)[number];
@@ -266,10 +295,97 @@ const SPECS: { readonly [K in InstallTarget]: AdapterSpec } = {
 		hostSkillPaths: () => [],
 		detect: (home, platform) => existsSync(join(vscodeUserDir(home, platform), "globalStorage", "rooveterinaryinc.roo-cline")),
 	},
+	workbuddy: {
+		target: "workbuddy",
+		tier: "mcp-only",
+		mcpKind: "jsonc",
+		mcpFormat: "standard",
+		mcpRootPath: ["mcpServers"],
+		mcpIncludeType: true,
+		mcpConfigPath: home => join(home, ".workbuddy-ai", "mcp.json"),
+		hostSkillPaths: () => [],
+		detect: home => existsSync(join(home, ".workbuddy-ai")),
+	},
+	codebuddy: {
+		target: "codebuddy",
+		tier: "mcp-only",
+		mcpKind: "jsonc",
+		mcpFormat: "standard",
+		mcpRootPath: ["mcpServers"],
+		mcpIncludeType: true,
+		mcpConfigPath: home => {
+			const preferred = join(home, ".codebuddy", ".mcp.json");
+			const legacy = join(home, ".codebuddy", "mcp.json");
+			return existsSync(preferred) || !existsSync(legacy) ? preferred : legacy;
+		},
+		hostSkillPaths: () => [],
+		detect: home => existsSync(join(home, ".codebuddy")),
+	},
+	kimi: {
+		target: "kimi",
+		tier: "mcp-only",
+		mcpKind: "jsonc",
+		mcpFormat: "standard",
+		mcpRootPath: ["mcpServers"],
+		mcpConfigPath: (home, platform) => {
+			const scopedHome = scopedEnvDir("KIMI_CODE_HOME", home, platform);
+			if (scopedHome) return join(scopedHome, "mcp.json");
+			const modernDir = join(home, ".kimi-code");
+			if (existsSync(modernDir) || !existsSync(join(home, ".kimi"))) return join(modernDir, "mcp.json");
+			return join(home, ".kimi", "mcp.json");
+		},
+		hostSkillPaths: () => [],
+		detect: home => existsSync(join(home, ".kimi-code")) || existsSync(join(home, ".kimi")),
+	},
+	minimax: {
+		target: "minimax",
+		tier: "mcp-only",
+		mcpKind: "jsonc",
+		mcpFormat: "standard",
+		mcpRootPath: ["mcpServers"],
+		mcpConfigPath: (home, platform) => {
+			const dataDir = scopedEnvDir("MINIMAX_DATA_DIR", home, platform) ?? join(home, ".minimax");
+			return join(dataDir, "mcp.json");
+		},
+		hostSkillPaths: () => [],
+		detect: (home, platform) => {
+			const dataDir = scopedEnvDir("MINIMAX_DATA_DIR", home, platform) ?? join(home, ".minimax");
+			return existsSync(dataDir);
+		},
+	},
 };
 
 export function getAdapterSpec(target: InstallTarget): AdapterSpec {
 	return SPECS[target];
+}
+
+export function getSupportedIntegrationModes(spec: AdapterSpec): readonly IntegrationMode[] {
+	return spec.mcpKind === "none" ? ["native", "cli"] : ["native", "mcp", "mcp-compact", "cli"];
+}
+
+export function getRecommendedIntegrationMode(spec: AdapterSpec): { mode: IntegrationMode; reason: string } {
+	if (spec.tier === "mcp-only") {
+		return {
+			mode: "mcp",
+			reason: "该工具通过 MCP 接入；写入 MCP 配置并安装通用技能即可按需读写记忆与召回原话。",
+		};
+	}
+	if (spec.tier === "extension") {
+		return {
+			mode: "native",
+			reason: "支持原生扩展，可自动注入核心记忆与工具，无需改动其他配置文件。",
+		};
+	}
+	if (spec.mcpKind === "none") {
+		return {
+			mode: "native",
+			reason: "支持 Hermes 原生 Hook，但需要按提示手动补充 config.yaml；不想改配置时可选择纯 CLI 模式。",
+		};
+	}
+	return {
+		mode: "native",
+		reason: "支持原生 Hook，可自动注入核心记忆，并同时接入 MCP 与技能，体验最完整。",
+	};
 }
 
 export function isInstallTarget(value: string): value is InstallTarget {

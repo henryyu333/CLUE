@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -460,10 +460,180 @@ describe("cross-platform adapter wiring and standalone binary behavior", () => {
 					timeout: 10000,
 				});
 				expect(JSON.parse(hookOut).hookSpecificOutput.hookEventName).toBe("SessionStart");
-			} finally {
-				rmSync(sandbox, { recursive: true, force: true });
+		} finally {
+			rmSync(sandbox, { recursive: true, force: true });
+		}
+	},
+	30000,
+);
+});
+
+function isolatedCliEnv(home: string, memory: string): Record<string, string | undefined> {
+	const env: Record<string, string | undefined> = {
+		...process.env,
+		HOME: home,
+		USERPROFILE: home,
+		CLUE_HOME: memory,
+		XDG_CONFIG_HOME: join(home, ".config"),
+		XDG_DATA_HOME: join(home, ".local", "share"),
+		APPDATA: join(home, "AppData", "Roaming"),
+		LOCALAPPDATA: join(home, "AppData", "Local"),
+	};
+	for (const key of ["CLUE_ROLE", "CLUE_HARNESS", "CLUE_CLEAN", "CLUE_MODE"]) delete env[key];
+	for (const key of Object.keys(env)) {
+		if (
+			key.startsWith("WORKBUDDY_") ||
+			key.startsWith("CODEBUDDY_") ||
+			key.startsWith("KIMI_CODE_") ||
+			key === "MINIMAX_DATA_DIR"
+		) {
+			delete env[key];
+		}
+	}
+	return env;
+}
+
+interface CliRunResult {
+	status: number | null;
+	stdout: string;
+	stderr: string;
+	elapsedMs: number;
+}
+
+function spawnCliWithOpenStdin(
+	args: string[],
+	cwd: string,
+	env: Record<string, string | undefined>,
+	initialInput = "",
+): Promise<CliRunResult> {
+	const started = Date.now();
+	const child = spawn(process.execPath, [join(REPO_ROOT, "src", "cli.ts"), ...args], {
+		cwd,
+		env,
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	let stdout = "";
+	let stderr = "";
+	child.stdout?.on("data", chunk => {
+		stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+	});
+	child.stderr?.on("data", chunk => {
+		stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+	});
+	if (initialInput) child.stdin?.write(initialInput);
+	const killTimer = setTimeout(() => {
+		child.kill("SIGKILL");
+	}, 12000);
+	const { promise, resolve } = Promise.withResolvers<CliRunResult>();
+	const finish = (status: number | null, extra = ""): void => {
+		clearTimeout(killTimer);
+		child.stdin?.destroy?.();
+		resolve({ status, stdout, stderr: `${stderr}${extra}`, elapsedMs: Date.now() - started });
+	};
+	child.on("close", code => finish(code));
+	child.on("error", error => finish(null, error.message));
+	return promise;
+}
+
+function spawnCliWithChunks(
+	args: string[],
+	cwd: string,
+	env: Record<string, string | undefined>,
+	chunks: string[],
+): Promise<CliRunResult> {
+	const started = Date.now();
+	const child = spawn(process.execPath, [join(REPO_ROOT, "src", "cli.ts"), ...args], {
+		cwd,
+		env,
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	let stdout = "";
+	let stderr = "";
+	child.stdout?.on("data", chunk => {
+		stdout += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+	});
+	child.stderr?.on("data", chunk => {
+		stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+	});
+	let idx = 0;
+	const pump = (): void => {
+		if (idx >= chunks.length) {
+			child.stdin?.end();
+			return;
+		}
+		child.stdin?.write(chunks[idx++]!);
+		setTimeout(pump, 15);
+	};
+	pump();
+	const killTimer = setTimeout(() => {
+		child.kill("SIGKILL");
+	}, 12000);
+	const { promise, resolve } = Promise.withResolvers<CliRunResult>();
+	const finish = (status: number | null, extra = ""): void => {
+		clearTimeout(killTimer);
+		child.stdin?.destroy?.();
+		resolve({ status, stdout, stderr: `${stderr}${extra}`, elapsedMs: Date.now() - started });
+	};
+	child.on("close", code => finish(code));
+	child.on("error", error => finish(null, error.message));
+	return promise;
+}
+
+describe("deterministic stdin handling", () => {
+	test("non-reading commands exit promptly with open stdin; explicit stdin times out and hook returns {}", async () => {
+		const sandbox = mkdtempSync(join(tmpdir(), "clue-stdin-open-"));
+		const home = join(sandbox, "home");
+		const memory = join(sandbox, "memory");
+		mkdirSync(home, { recursive: true });
+		const env = isolatedCliEnv(home, memory);
+		try {
+			const seeded = spawnSync(process.execPath, [join(REPO_ROOT, "src", "cli.ts"), "remember"], {
+				cwd: sandbox,
+				env,
+				encoding: "utf8",
+				input: JSON.stringify({ kind: "decision", title: "seed", body: "seed body" }),
+			});
+			expect(seeded.status).toBe(0);
+
+			const openCases: Array<[string, string[]]> = [
+				["remember", ["remember", "--kind", "decision", "--title", "flag title", "--body", "flag body"]],
+				["update", ["update", "1", "--body", "updated without stdin"]],
+				["brief", ["brief"]],
+				["dream-apply", ["dream", "--apply"]],
+			];
+			for (const [label, args] of openCases) {
+				const res = await spawnCliWithOpenStdin(args, sandbox, env);
+				expect(`${label}:${res.status}`).toBe(`${label}:0`);
+				expect(res.elapsedMs).toBeLessThan(2000);
 			}
-		},
-		30000,
-	);
+
+			const chunked = await spawnCliWithChunks(
+				["remember", "--stdin"],
+				sandbox,
+				env,
+				['{"kind":"pitfall","title":"chunked",', '"body":"chunked stdin body"}'],
+			);
+			expect(chunked.status).toBe(0);
+			const listed = JSON.parse(
+				execFileSync(process.execPath, [join(REPO_ROOT, "src", "cli.ts"), "list", "--json"], {
+					cwd: sandbox,
+					env,
+					encoding: "utf8",
+				}),
+			) as { memories: Array<{ title: string }> };
+			expect(listed.memories.some(memoryItem => memoryItem.title === "chunked")).toBe(true);
+
+			const half = await spawnCliWithOpenStdin(["remember", "--stdin"], sandbox, env, '{"kind":"decision","title":"half');
+			expect(half.status).not.toBe(0);
+			expect(half.stderr).toContain("stdin");
+			expect(half.elapsedMs).toBeGreaterThanOrEqual(4500);
+
+			const hook = await spawnCliWithOpenStdin(["hook", "prompt", "--harness", "claude"], sandbox, env, '{"prompt":"half');
+			expect(hook.status).toBe(0);
+			expect(hook.stdout.trim()).toBe("{}");
+			expect(hook.elapsedMs).toBeLessThan(3500);
+		} finally {
+			rmSync(sandbox, { recursive: true, force: true });
+		}
+	}, 30000);
 });
