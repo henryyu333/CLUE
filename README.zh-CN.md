@@ -1,194 +1,159 @@
-# clue
+# CLUE
 
-**本地优先、跨 AI 编程工具通用的个人记忆与历史会话检索引擎。**
+本地优先的个人记忆与跨工具历史会话检索引擎。
 
 [English](./README.md) | 简体中文 · [CI](https://github.com/henryyu333/CLUE/actions/workflows/ci.yml)
 
-`clue` 让你电脑上的 AI 编程工具共享同一份本地、Git 留痕的个人记忆与对话档案。Agent 可以记住偏好、项目拍板和踩坑经验，也能在你追问时找回当时的完整原话。
+`clue` 把电脑上各个 AI 编程工具的个人记忆收归到同一份本地 Git 仓库：偏好、项目拍板、踩坑原因与项目简报由纯文本文件保存并留痕，历史对话建立本地全文索引，追问时可直接回溯原话。
 
-不需要云端服务、后台常驻进程、向量数据库或额外模型调用。安装后的程序只需要 **Git**。
+不需要云账号、后台常驻进程、向量数据库或额外模型调用；独立可执行文件只依赖 **Git**。
 
-## 安装
+## 为什么不用枚举“支持哪些工具”
 
-从 **v0.1.0** 开始，一条命令即可下载、校验、安装并配置 clue。
+`clue` 通过 **MCP + CLI + 通用 Skill（及可选的原生 Hook / 进程内扩展）** 驱动。只要你的 AI 编程工具支持 **MCP** 或 **命令行执行**，就可以接入。
 
-### macOS / Linux
+首次运行 `clue setup` 时（无论在终端手动运行，还是交给 AI 代装），`clue` 会先探测本机已安装的工具，列出推荐的接入方式与备选项，由你确认后再写入配置。
+
+## 开始使用
+
+### 方式一：把仓库丢给你的 AI，让 AI 帮你装
+
+直接把下面这段发给任意支持终端操作的 AI 对话框：
+
+> 帮我安装并配置 `https://github.com/henryyu333/CLUE`。安装完成后先运行 `clue setup --discover`，告诉我本机检测到了哪些工具、每个工具推荐用哪种接入方式（原生扩展/Hook、MCP 还是纯 CLI），等我选定接入方式后再执行写入和验证。
+
+### 方式二：在终端一键安装
+
+#### macOS / Linux
 
 ```bash
 curl -fsSL https://github.com/henryyu333/CLUE/releases/latest/download/install.sh | sh
 ```
 
-### Windows PowerShell
+#### Windows PowerShell
 
 ```powershell
 irm https://github.com/henryyu333/CLUE/releases/latest/download/install.ps1 | iex
 ```
 
-安装脚本支持 macOS、Windows、Linux 的 x64 和 arm64。它会校验 SHA-256、安装到用户目录、保留已有记忆与配置，并自动运行 `clue setup`。
+安装脚本支持 macOS、Windows、Linux（x64 / arm64），会自动校验 SHA-256、安装到用户目录并保留已有记忆与配置。需要安装特定版本时可先设置 `CLUE_VERSION=v0.1.4`。
 
-安装指定版本：
-
-```bash
-export CLUE_VERSION=v0.1.3
-curl -fsSL https://github.com/henryyu333/CLUE/releases/download/v0.1.3/install.sh | sh
-```
-
-```powershell
-$env:CLUE_VERSION = "v0.1.3"
-irm https://github.com/henryyu333/CLUE/releases/download/v0.1.3/install.ps1 | iex
-```
-
-## 使用
-
-安装脚本已经完成 setup 的话，**在 AI 工具里新开一段会话**即可。你可以直接说：
-
-- “记住：代码缩进用 Tab。”
-- “我之前是怎么解决这个问题的？找出原话。”
-- “把当前项目的停点更新为……”
-- “导出一份可迁移的记忆包。”
-
-手动安装后，或以后新增了 AI 工具，运行：
+安装完成后，在终端运行：
 
 ```bash
 clue setup
 ```
 
-常用检查：
+在交互式终端中，`clue setup` 会展示探测到的工具、说明每种接入方式的差异并给出推荐项，由你逐项选择或直接回车采用推荐；用于脚本自动化时可传 `clue setup --yes`、`--dry-run`、`--json`、`--strict`。
+
+## 三种接入方式
+
+`clue setup` 会按工具能力自动推荐最合适的一种，你也可以随时切换：
+
+| 接入方式 | 工作机制 | 适用场景 |
+| :--- | :--- | :--- |
+| **原生集成（`native`）** | 进程内扩展或 Hook + MCP | 支持扩展/Hook 的工具；开场自动注入核心记忆与索引，体验最完整 |
+| **MCP + 通用技能（`mcp` / `mcp-compact`）** | 写入工具的 MCP 配置 + 安装 `~/.agents/skills/clue/SKILL.md` | 任意支持 MCP 的 IDE / CLI；工具数受限的客户端可选 8 工具 `mcp-compact` 档 |
+| **纯 CLI + 通用技能（`cli`）** | 仅安装通用 Skill（可选 `clue digest` 导出只读摘要） | 零侵入改配置，或暂不支持 MCP 但能跑终端命令的任意工具 |
+
+如果本机使用的是较新的或未被自动识别的 MCP 工具，也可以直接指定其配置文件路径写入（保留原文件注释与其他配置）：
 
 ```bash
-clue setup --dry-run            # 只显示计划，不写文件
-clue setup --targets cursor,zed # 仅接入指定工具（或用 --skip 跳过）
-clue setup --strict             # 有手动项或未解决工具时返回失败
-clue setup --json               # 输出机器可读报告
-clue doctor --adapters          # 检查全部 17 端接入状态
-clue uninstall <target|--all>   # 精准卸载 clue，保留原配置注释与用户配置
-clue digest                     # 按需导出全局置顶核心的只读摘要 CORE.md
+clue install custom --mcp-config /path/to/mcp.json
 ```
 
-`setup` 会检测已安装工具、备份被修改的配置、接入 Hooks/MCP/扩展、建立历史会话索引，并逐工具验证。它保留 `CLUE_HOME` 和 `clue.config.json`，重复运行安全。
+如需卸载某个工具的接入（同样保留原注释与其他配置），运行：
 
-## 支持的 AI 工具（17 端）
+```bash
+clue uninstall <target|--all> [--dry-run]
+```
 
-| 工具 | 接入层级 | 接线方式与历史会话召回 |
+## 日常怎么用
+
+接入完成后，在 AI 工具里新开会话即可直接对话：
+
+- “记住：代码缩进用 Tab。”
+- “我之前是怎么解决这个构建报错的？找出原话。”
+- “把当前项目的停点更新为……”
+- “导出一份可迁移的记忆包。”
+
+常用排查与管理命令：
+
+```bash
+clue setup --discover        # 只读探测本机工具与推荐接入方式
+clue doctor --adapters       # 检查记忆库完整性与当前接线状态
+clue digest                  # 按需导出全局置顶核心的只读摘要（CORE.md）
+clue undo                    # 无冲突逻辑撤回上次写入或整包导入
+```
+
+## 数据、隐私与迁移
+
+默认记忆库位于 `~/.clue`（Windows 为 `%USERPROFILE%\.clue`），可通过环境变量 `CLUE_HOME` 指定。
+
+| 文件 | 作用 | 是否进 Git |
 | :--- | :--- | :--- |
-| Antigravity (AGY) | Hook + MCP | Hooks + stdio MCP + 技能；索引终端、ACP 与旧版会话 |
-| Claude Code | Hook + MCP | Hooks + stdio MCP + 技能；索引 `~/.claude/projects/*.jsonl` |
-| Codex | Hook + MCP | Hooks + 保留注释的 TOML MCP + 技能；索引 `.jsonl` 与 `.jsonl.zst` |
-| OMP | 进程内扩展 | 自动注入记忆、内置工具与历史会话召回 |
-| pi | 进程内扩展 | 支持 Node.js `^22.19 \|\| >=23.8` 和 Bun，内置历史会话召回 |
-| OpenCode | 插件 + CLI | 自动插件接线；WAL 感知 SQLite 会话召回 |
-| Hermes | Hook | 自动安装技能，打印 Hook YAML 供手动粘贴；SQLite 会话召回 |
-| Cursor | MCP + 技能 | JSONC MCP（`~/.cursor/mcp.json`）+ 通用技能；召回 `agent-transcripts` 与 `state.vscdb` |
-| Zed | MCP + 技能 | JSONC `context_servers` + 通用技能；召回 Zstd 压缩的 `threads.db` |
-| Goose | MCP + 技能 | 保留注释的 YAML `extensions` + 通用技能；召回 WAL `sessions.db` 与旧版 JSONL |
-| Gemini CLI | MCP + 技能 | JSONC MCP（`~/.gemini/settings.json`）+ 通用技能；召回 `~/.gemini/tmp/*/chats/` |
-| Cline / Roo Code | MCP + 技能 | VS Code/Cursor globalStorage JSONC MCP + 通用技能；召回任务历史 |
-| Windsurf / Qwen / VS Code / Claude Desktop | MCP + 技能 | 保留注释的 JSONC MCP + 通用技能（`~/.agents/skills/clue/SKILL.md`） |
-| 自定义历史源（Aider、SpecStory、导出文件） | 声明式配置 | 在 `clue.config.json` 配置 `recall.customSources[]`（`markdown-turns` / `jsonl`） |
-| 其他 MCP 客户端 | MCP | 运行 `clue mcp`（支持 `--profile compact` 或 `CLUE_MCP_TOOLS=compact` 8 工具精简档） |
+| `memories.jsonl` | 偏好、决定、踩坑、置顶与归档记录 | 是 |
+| `briefs.json` | 各项目的目标与停点（2 行简报） | 是 |
+| `recall.db` | 本地历史会话全文索引（支持分段检索） | 否 |
+| `clue.config.json` | 私有配置（含自定义同义词、工作树后缀、`recall.customSources`） | 否 |
+| `CORE.md` | 运行 `clue digest` 时按需生成的只读摘要 | 否 |
 
-源码与单文件安装都支持 **macOS、Windows 和 Linux**。单文件程序内置完整的 OMP/pi 扩展，目标机器不需要安装 Bun。
+- `clue pack` / `clue unpack` 用于换机迁移，默认只打包记忆及其引用的关键对话原话，不夹带无关杂聊，并支持整包逻辑撤回。
+- 环境变量 `CLUE_ROLE=worker` 强制只读；`CLUE_MODE=clean` 关闭注入用于纯净测试；`CLUE_MODE=core-only` 仅注入全局置顶核心。
 
-### CLI 和 MCP：一个程序，两种接口
+## 平台说明
 
-| 接口 | 谁使用 | 作用 |
-| :--- | :--- | :--- |
-| **CLI** | 用户、安装脚本、自动化 | 安装、setup、诊断、搜索、导出、迁移 |
-| **MCP** | AI 工具 | 提供 `memory_search`、`memory_recall`、`memory_remember` 等工具 |
-| **Hooks / 扩展** | AI 工具运行时 | 在会话开始注入记忆，并响应对话事件 |
+- 支持 **macOS、Windows、Linux**（独立单文件不需要目标机安装 Bun；Node.js 扩展需 Node `^22.19 || >=23.8`）。
+- **WSL**：请在 WSL 发行版内运行 Linux 安装命令；Windows 与 WSL 各自维护独立主目录与默认记忆库，不会互相自动探测。
 
-clue 只安装一次。`setup` 会为检测到的工具配置合适的接口。MCP 本身不会自动配置，也不会自动注入记忆，所以仍需要 `setup` 和宿主 Hooks/扩展。
-
-## 数据与隐私
-
-macOS/Linux 的记忆默认保存在 `~/.clue`，Windows 默认保存在 `%USERPROFILE%\.clue`，可通过 `CLUE_HOME` 修改。
-
-| 文件 | 用途 |
-| :--- | :--- |
-| `memories.jsonl` | 偏好、决定、踩坑、置顶与归档 |
-| `briefs.json` | 项目目标与停点 |
-| `recall.db` | 可重建的会话全文索引 |
-| `clue.config.json` | 私有配置，不进入 Git |
-
-两份真源文件由 Git 跟踪；私有配置和会话索引不会提交。更新 clue 不会移动或改写已有记忆。
-
-`clue pack` / `clue unpack` 只迁移记忆及其引用的关键对话原话。`clue undo` 可撤回记忆写入。
-
-## 从源码安装
+## 从源码安装与常用命令
 
 <details>
-<summary>源码安装需要 Git 和 Bun >= 1.4.2</summary>
+<summary>从源码安装（需要 Git 和 Bun >= 1.4.2）</summary>
 
-### macOS / Linux（bash 或 zsh）
+### macOS / Linux
 
 ```bash
 git clone https://github.com/henryyu333/CLUE.git ~/workspace/clue
 mkdir -p ~/.local/bin
 ln -sf ~/workspace/clue/src/cli.ts ~/.local/bin/clue
 chmod +x ~/workspace/clue/src/cli.ts
-
-case "$SHELL" in
-  */zsh) rc="$HOME/.zshrc" ;;
-  */bash) rc="$HOME/.bashrc" ;;
-  *) rc="$HOME/.profile" ;;
-esac
-line='export PATH="$HOME/.local/bin:$PATH"'
-grep -qxF "$line" "$rc" 2>/dev/null || printf '%s\n' "$line" >> "$rc"
 export PATH="$HOME/.local/bin:$PATH"
-
-cd ~/workspace/clue
-bun src/cli.ts setup --bin "$HOME/.local/bin/clue"
+bun ~/workspace/clue/src/cli.ts setup --bin "$HOME/.local/bin/clue"
 ```
 
-仓库已经存在时，用 `git -C ~/workspace/clue pull --ff-only` 代替重复克隆。Fish 用户用 `fish_add_path ~/.local/bin` 代替整个 `case`/`line`/`export` 代码块。
-
-### Windows（PowerShell）
+### Windows PowerShell
 
 ```powershell
 git clone https://github.com/henryyu333/CLUE.git "$HOME\workspace\clue"
 Set-Location "$HOME\workspace\clue"
 bun link
-
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if (($userPath -split ";") -notcontains "$HOME\.bun\bin") {
-    [Environment]::SetEnvironmentVariable("Path", "$HOME\.bun\bin;$userPath", "User")
-}
-$env:Path = "$HOME\.bun\bin;$env:Path"
-
 bun src/cli.ts setup --bin (Get-Command clue).Source
 ```
 
-### 编译单文件程序
+### 编译独立单文件
 
 ```bash
 bun run build
-# macOS / Linux：dist/clue
-# Windows：      dist/clue.exe
+# macOS / Linux: dist/clue
+# Windows:       dist/clue.exe
 ```
 
-把程序放到 `PATH` 目录，再运行 `clue setup`。移动程序后需要重新运行 setup，因为 Hooks 和 MCP 配置会记录程序的绝对路径。
-
 </details>
-
-## WSL
-
-请在 **WSL 发行版内部**运行 Linux 安装命令。Windows 与 WSL 各有独立的主目录和默认记忆库；两边都使用 Agent 时需要分别安装。WSL 不会自动检测 Windows 侧安装的 AI 工具。
-
-## 常用命令
 
 <details>
 <summary>CLI 速查</summary>
 
-- **读取**：`clue boot` · `clue status` · `clue list` · `clue get <id...>` · `clue search "说法1 | 说法2"` · `clue brief` · `clue recall "<查询>"` · `clue show <id-prefix> --around <序号>`
+- **读取**：`clue boot` · `clue status` · `clue list` · `clue get <id...>` · `clue search "说法1 | 说法2"` · `clue brief` · `clue recall "<查询>"` · `clue show <id-prefix> --around <序号> [--full]`
 - **写入**：`clue remember --kind <preference|decision|pitfall> --title "..." --body "..."` · `clue update <id> ...` · `clue forget <id>` · `clue unarchive <id>` · `clue pin|unpin <id>` · `clue brief --goal "..." --checkpoint "..."`
-- **历史**：`clue trace` · `clue receipt` · `clue undo` · `clue log`
-- **维护**：`clue setup` · `clue install` · `clue uninstall` · `clue digest` · `clue index` · `clue doctor --adapters` · `clue pack` · `clue unpack <file>` · `clue mcp [--profile compact]` · `clue dream` · `clue export`
+- **历史与回执**：`clue trace` · `clue receipt` · `clue undo` · `clue log`
+- **接入与维护**：`clue setup [--discover|--yes|--dry-run]` · `clue install` · `clue uninstall` · `clue digest` · `clue index` · `clue doctor --adapters` · `clue pack` · `clue unpack <file>` · `clue mcp [--profile compact]` · `clue dream`
 
 完整参数见 `clue --help`。
 
 </details>
 
-## 开发
+## 开发与验证
 
 ```bash
 bun run typecheck
