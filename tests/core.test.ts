@@ -391,10 +391,10 @@ describe("progressive disclosure boot index, search & slim flashback", () => {
 			const fbGeneric = buildProactiveFlashback(recallCfg, paths, "compare claude hermes codex memory system", "clue");
 			expect(fbGeneric.notice).toBeNull();
 
-			// Search supports | synonyms and records hits out of git
+			// Synonym matches are visible but do not make a memory more important.
 			const hits = searchMemories(paths, { query: `不存在的词 | ${hiddenItem.tags[0]}`, scope: "clue" });
 			expect(hits.map(h => h.id)).toContain(hiddenItem.id);
-			expect(readHitStats(paths)[`mem:${hiddenItem.id}`]?.count).toBe(1);
+			expect(readHitStats(paths)[`mem:${hiddenItem.id}`]?.count ?? 0).toBe(0);
 		} finally {
 			cleanup();
 		}
@@ -1185,13 +1185,14 @@ describe("v0.13.0 clean mode, two-layer pitfalls, dream model gate, utility rank
 			expect(procedural.message).toContain("踩坑正文建议只留雷区与死原因");
 			expect(procedural.message).toContain("近义触发词");
 
-			// Simulate repeated lookups on oldUseful -> boosts its boot index ranking above never-used newer pitfall
+			// A targeted read raises the item's tier once, not once per retry.
 			getMemoriesByIds(paths, [oldUseful.memory!.id], true, "sess-trace-1");
 			getMemoriesByIds(paths, [oldUseful.memory!.id], true, "sess-trace-1");
 			getMemoriesByIds(paths, [oldUseful.memory!.id], true, "sess-trace-1");
 
 			const part = partitionBootMemories(config, paths, "demo");
 			expect(part.index[0]!.id).toBe(oldUseful.memory!.id);
+			expect(part.index[0]!.hit_count).toBe(1);
 
 			// Synonym search hits via tags even when phrasing differs from title/body
 			const synHits = searchMemories(paths, { query: "构建失败", scope: "demo", session: "sess-trace-1" });
@@ -1200,6 +1201,9 @@ describe("v0.13.0 clean mode, two-layer pitfalls, dream model gate, utility rank
 			// Quiet trace reports memories read in this session
 			const trace = buildSessionTrace(config, paths, { project: "demo", session: "sess-trace-1" });
 			expect(trace.readMemories.map(m => m.id)).toEqual([oldUseful.memory!.id]);
+			expect(trace.boot).toBeNull();
+			expect(trace.expandedIds).toEqual([oldUseful.memory!.id]);
+			expect(trace.matchedIds).toContain(oldUseful.memory!.id);
 			expect(formatSessionTrace(trace)).toContain("旧的高频避坑经验");
 
 			// Dream packet flags entries missing synonym tags

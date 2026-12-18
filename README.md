@@ -79,6 +79,8 @@ Start a new session in your AI tool and talk naturally:
 
 Use a direct request such as “Remember…” or “clue dream” for a memory action prompt. Startup omits brief fields owned by a project workflow. When Clue can identify the current session and question, recall skips that question; `clue show` still includes it.
 
+`clue trace --session <id>` shows the recorded startup mode, character count, visible bodies and titles, search matches and direct reads. Missing snapshots are reported as unknown. A read does not imply adoption. `clue boot --format json` previews the current block and its size without changing a recorded session.
+
 Useful commands:
 
 ```bash

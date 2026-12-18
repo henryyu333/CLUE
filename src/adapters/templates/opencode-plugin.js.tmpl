@@ -25,15 +25,15 @@ export const ClueMemoryPlugin = async ctx => {
 
   const frozenBlock = sessionID => {
     const key = sessionID || "__default__";
-    if (!frozenBySession.has(key)) frozenBySession.set(key, runClue(["boot", "--cwd", cwd, "--format", "text"]));
+    if (!frozenBySession.has(key)) frozenBySession.set(key, runClue(["boot", "--cwd", cwd, "--format", "text", ...(sessionID ? ["--session", sessionID] : [])]));
     return frozenBySession.get(key) || "";
   };
 
   return {
     "experimental.chat.system.transform": async (input, output) => {
+      if (!Array.isArray(output?.system) || output.system.some(s => typeof s === "string" && s.includes("<clue-memory "))) return;
       const block = frozenBlock(input?.sessionID);
-      if (!block || !Array.isArray(output?.system)) return;
-      if (!output.system.some(s => typeof s === "string" && s.includes("<clue-memory "))) output.system.push(block);
+      if (block) output.system.push(block);
     },
 
     "chat.message": async (input, output) => {

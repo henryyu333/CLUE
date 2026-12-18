@@ -1,6 +1,11 @@
 import { fileURLToPath } from "node:url";
 import { currentHookPrompt } from "../core/hook-state.ts";
 import {
+	bootRecord,
+	formatCoreLine,
+	getHeadSha,
+	recordSessionBoot,
+	traceSessionKey,
 	buildDreamPacket,
 	buildDreamPlan,
 	buildReceiptData,
@@ -164,7 +169,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 		{
 			name: "memory_trace",
 			description:
-				"Inspect which core memories were injected at boot and which memories were actively read/searched during this session. Use when the user asks whether an old memory influenced a decision.",
+				"Inspect recorded boot visibility and size, search matches and targeted reads. Missing snapshots are unknown, not inferred from current memory.",
 			annotations: READ_ONLY_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
@@ -449,23 +454,30 @@ function resolveBootChannel(ctx: McpRuntimeContext): "hook" | "mcp" {
 }
 
 function buildInitializeInstructions(ctx: McpRuntimeContext): string {
-	if (resolveClueMode() === "clean") return truncateInstructions(CLEAN_INSTRUCTIONS, 300);
-	if (resolveBootChannel(ctx) === "hook") return truncateInstructions(HOOK_INSTRUCTIONS, 300);
-	let body = MCP_RULES;
+	const mode = resolveClueMode();
+	const session = traceSessionKey(ctx.harness, ctx.session);
+	if (resolveBootChannel(ctx) === "hook") {
+		return truncateInstructions(mode === "clean" ? CLEAN_INSTRUCTIONS : HOOK_INSTRUCTIONS, 300);
+	}
+	if (mode === "clean" && !session) return truncateInstructions(CLEAN_INSTRUCTIONS, 300);
 	try {
 		const { config, paths } = resolveEnv(ctx);
-		const { core } = partitionBootMemories(config, paths, null);
-		if (core.length > 0) {
-			const lines = core.map(m => {
-				const boundary = m.boundary ? ` (when: ${m.boundary})` : "";
-				return `- [#${m.id}] ${m.body}${boundary}`;
-			});
-			body = `${MCP_RULES}\n\nGlobal pinned core:\n${lines.join("\n")}`;
+		const revision = session && mode !== "clean" ? getHeadSha(paths.home) || null : null;
+		const core = mode === "clean" ? [] : partitionBootMemories(config, paths, null).core;
+		const rows = core.map(m => ({ id: m.id, line: redactSecrets(formatCoreLine(m, true)) }));
+		const body = rows.length ? `${MCP_RULES}\n\nGlobal pinned core:\n${rows.map(r => r.line).join("\n")}` : MCP_RULES;
+		const sent = mode === "clean" ? truncateInstructions(CLEAN_INSTRUCTIONS, 300) : truncateInstructions(body, 1500);
+		if (session) {
+			const visible = rows.filter(row => sent.includes(row.line));
+			recordSessionBoot(paths, session, bootRecord(sent, {
+				mode, project: null, channel: "mcp", revision,
+			}, visible, [], visible.length < rows.length));
 		}
+		return sent;
 	} catch {
-		// Keep the minimal usage rules if the memory store cannot be read.
+		// An unavailable store must not prevent protocol initialization.
+		return mode === "clean" ? truncateInstructions(CLEAN_INSTRUCTIONS, 300) : MCP_RULES;
 	}
-	return truncateInstructions(redactSecrets(body), 1500);
 }
 
 function asStr(v: unknown): string | undefined {
@@ -496,13 +508,14 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 	const identity = resolveProjectIdentity(cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 	const projectKey = asStr(args.project)?.toLowerCase() ?? identity.projectKey;
 	const session = asStr(args.session) ?? ctx.session ?? "";
+	const traceSession = traceSessionKey(ctx.harness, session);
 	const invoker = { harness: ctx.harness || "mcp", session };
 
 	switch (name) {
 		case "memory_get": {
 			const rawIds = Array.isArray(args.ids) ? args.ids.map(Number).filter(n => Number.isInteger(n) && n > 0) : [];
 			if (rawIds.length === 0) return toolText("请提供有效的记忆编号数组 ids（例如 [12, 32]）。", true);
-			const rows = getMemoriesByIds(paths, rawIds, true, session || undefined);
+			const rows = getMemoriesByIds(paths, rawIds, true, traceSession);
 			if (rows.length === 0) return toolText(`未找到编号 ${rawIds.map(id => `#${id}`).join(" ")} 对应的记忆。`);
 			return toolText(formatMemoryList(rows));
 		}
@@ -522,14 +535,14 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				limit,
 				includeArchived: asBool(args.includeArchived),
 				recordUsage: Boolean(query),
-				session: session || undefined,
+				session: traceSession,
 				synonyms: config.synonyms,
 			});
 			return toolText(hits.length > 0 ? formatMemoryList(hits) : "未检索到匹配的记忆（可换近义词用 | 分隔重试）。");
 		}
 
 		case "memory_trace": {
-			const trace = buildSessionTrace(config, paths, { project: projectKey, session: session || undefined });
+			const trace = buildSessionTrace(config, paths, { project: projectKey, session: traceSession });
 			return toolText(asBool(args.json) ? JSON.stringify(trace, null, 2) : formatSessionTrace(trace));
 		}
 

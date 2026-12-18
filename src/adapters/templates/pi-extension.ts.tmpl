@@ -23,6 +23,8 @@ import {
 	loadClueConfig,
 	markDreamDone,
 	noteHarnessSeen,
+	recordSessionBoot,
+	traceSessionKey,
 	packMemoryBundle,
 	partitionBootMemories,
 	rememberMemory,
@@ -131,7 +133,8 @@ export default function clueMemory(pi: HostApi) {
 	const paths = ensureClueStorage(config);
 	const worker = isWorkerRole();
 
-	let frozenBlock = "";
+	let frozen: ReturnType<typeof buildBootSnapshot> | undefined;
+	let recorded = false;
 	let compactions = 0;
 	let turnStartSha = "";
 	let currentPrompt: ReturnType<typeof identifyPrompt>;
@@ -146,7 +149,8 @@ export default function clueMemory(pi: HostApi) {
 		if (!isMain(ctx)) return;
 		if (pi.setLabel?.length === 0) pi.setLabel(worker ? "clue (read-only worker)" : "clue");
 		else ctx.ui?.setStatus?.("clue", worker ? "clue (read-only)" : "clue");
-		frozenBlock = buildBootSnapshot(config, paths, ctx.cwd, { modelName: modelNameOf(ctx) }).block;
+		frozen = buildBootSnapshot(config, paths, ctx.cwd, { modelName: modelNameOf(ctx), channel: "native" });
+		recorded = false;
 		compactions = 0;
 		currentPrompt = undefined;
 		viewed.clear();
@@ -173,13 +177,18 @@ export default function clueMemory(pi: HostApi) {
 
 	pi.on("before_agent_start", (event, ctx) => {
 		if (!isMain(ctx) || event.reason === "revive") return;
-		if (resolveClueMode() === "clean") return;
-		if (!frozenBlock) reset(ctx);
+		if (!frozen) reset(ctx);
+		if (!frozen) return;
+		const sid = sessionId(ctx);
+		const systemPrompt = frozen.block ? withClueBlock(event.systemPrompt, frozen.block) : undefined;
+		if (!recorded && sid && (systemPrompt !== undefined || frozen.mode === "clean")) {
+			recordSessionBoot(paths, traceSessionKey(HARNESS, sid), frozen.record);
+			recorded = true;
+		}
+		if (frozen.mode === "clean") return;
 		noteHarnessSeen(paths, HARNESS);
 		turnStartSha = getHeadSha(paths.home);
 		const prompt = typeof event.prompt === "string" ? event.prompt : "";
-		const systemPrompt = frozenBlock ? withClueBlock(event.systemPrompt, frozenBlock) : undefined;
-		const sid = sessionId(ctx);
 		currentPrompt = sid ? identifyPrompt(`${HARNESS}:${sid}`, prompt) : undefined;
 
 		let notice = buildTurnNotice(config, paths, prompt, ctx.cwd, {
@@ -286,7 +295,7 @@ export default function clueMemory(pi: HostApi) {
 		approval: "read",
 		parameters: z.object({ ids: z.array(z.number()) }),
 		async execute(_id: string, params: { ids: number[] }, _s: unknown, _u: unknown, ctx: HostContext) {
-			const rows = getMemoriesByIds(paths, params.ids, true, sessionId(ctx) || undefined);
+			const rows = getMemoriesByIds(paths, params.ids, true, traceSessionKey(HARNESS, sessionId(ctx)));
 			for (const r of rows) viewed.add(`mem:${r.id}`);
 			return { content: [{ type: "text", text: rows.length ? formatMemoryList(rows) : "未找到对应编号的记忆。" }] };
 		},
@@ -320,7 +329,7 @@ export default function clueMemory(pi: HostApi) {
 				pathHint: params.pathHint,
 				limit: params.limit ?? 8,
 				recordUsage: Boolean(params.query.trim()),
-				session: sessionId(ctx) || undefined,
+				session: traceSessionKey(HARNESS, sessionId(ctx)),
 				synonyms: config.synonyms,
 			});
 			for (const r of rows) viewed.add(`mem:${r.id}`);
@@ -332,13 +341,13 @@ export default function clueMemory(pi: HostApi) {
 		name: "memory_trace",
 		label: "Trace session memories (clue)",
 		description:
-			"Inspect boot core memories and memories actively read/searched during this session. Use when the user asks if an old memory biased a response.",
+			"Inspect the recorded boot mode, injection size, visible memories, search matches and targeted reads. Visibility does not imply use.",
 		loadMode: "discoverable",
 		approval: "read",
 		parameters: z.object({ project: z.string().optional(), json: z.boolean().optional() }),
 		async execute(_id: string, params: { project?: string; json?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
 			const proj = params.project?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
-			const trace = buildSessionTrace(config, paths, { project: proj, session: sessionId(ctx) || undefined });
+			const trace = buildSessionTrace(config, paths, { project: proj, session: traceSessionKey(HARNESS, sessionId(ctx)) });
 			return { content: [{ type: "text", text: params.json ? JSON.stringify(trace, null, 2) : formatSessionTrace(trace) }] };
 		},
 	});

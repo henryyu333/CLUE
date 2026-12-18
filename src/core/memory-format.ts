@@ -1,4 +1,5 @@
 import { MEMORY_KIND_LABEL, type Memory, type MemoryKind, type MemoryWithStats } from "./memory-store.ts";
+import type { BootRecord } from "./boot-record.ts";
 
 export function formatMemoryDetail(m: MemoryWithStats): string {
 	const pin = m.pinned ? "📌 " : "";
@@ -58,25 +59,37 @@ export function summarizeMemoryCounts(rows: readonly Memory[]): {
 }
 
 export interface SessionMemoryTrace {
-	schemaVersion: 2;
+	schemaVersion: 3;
 	project: string | null;
 	session: string;
-	coreMemories: MemoryWithStats[];
-	readMemories: MemoryWithStats[];
+	boot: BootRecord | null;
+	restored: boolean;
+	coreMemories: Array<{ id: number; line: string }>;
+	indexMemories: Array<{ id: number; line: string }>;
+	matchedIds: number[];
+	expandedIds: number[];
+	legacyIds: number[];
+	readMemories: Array<{ id: number; title?: string }>;
 }
 
 export function formatSessionTrace(trace: SessionMemoryTrace): string {
 	const lines: string[] = [
 		`=== 本场对话记忆溯源（项目：${trace.project ?? "global"}） ===`,
-		"（供追问核对：若某条旧记忆带偏了判断，可直接说改掉或忘掉它。）",
+		"搜索返回或展开只说明内容可见，不代表采纳。",
 	];
-	if (trace.readMemories.length > 0) {
-		lines.push("", "--- 本场主动翻阅过的记忆 ---", ...trace.readMemories.map(formatMemoryDetail));
-	} else {
-		lines.push("", "--- 本场主动翻阅过的记忆 ---", "（本场对话尚未主动展开或搜索过额外记忆。）");
+	const { boot } = trace;
+	if (!boot) lines.push("开场注入：未知（没有可核对的会话快照）");
+	else {
+		lines.push(`开场：${boot.mode} · ${boot.channel} · ${boot.chars} 字符 · 记忆库 ${boot.revision?.slice(0, 10) ?? "未知"}`);
+		if (boot.truncated) lines.push("开场内容有截断，仅列出完整展示的条目。");
+		if (!trace.restored) lines.push("开场原文未知：无法核对当时版本，未用当前记忆替代。");
+		if (trace.coreMemories.length) lines.push("", "--- 开场正文 ---", ...trace.coreMemories.map(m => m.line));
+		if (trace.indexMemories.length) lines.push("", "--- 开场仅标题 ---", ...trace.indexMemories.map(m => m.line));
 	}
-	if (trace.coreMemories.length > 0) {
-		lines.push("", "--- 开场带入的核心记忆 ---", ...trace.coreMemories.map(formatMemoryDetail));
+	const titles = new Map(trace.readMemories.map(m => [m.id, m.title]));
+	for (const [label, ids] of [["搜索返回", trace.matchedIds], ["定向展开", trace.expandedIds], ["旧记录（类型未知）", trace.legacyIds]] as const) {
+		if (ids.length) lines.push("", `--- ${label} ---`, ...ids.map(id => `- #${id} ${titles.get(id) ?? ""}`.trimEnd()));
 	}
+	if (!trace.readMemories.length) lines.push("没有已记录的查阅。");
 	return lines.join("\n");
 }

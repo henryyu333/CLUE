@@ -6,6 +6,8 @@ import { currentHookPrompt, readHookState, writeHookState } from "./core/hook-st
 import {
 	acceptManualEdits,
 	buildBootSnapshot,
+	bootRecord,
+	getCluePaths,
 	buildDreamPacket,
 	buildDreamPlan,
 	buildProactiveFlashback,
@@ -38,6 +40,8 @@ import {
 	MEMORY_KIND_LABEL,
 	migrateToUnifiedStore,
 	noteHarnessSeen,
+	recordSessionBoot,
+	traceSessionKey,
 	packMemoryBundle,
 	readBriefStore,
 	readMemories,
@@ -287,7 +291,7 @@ function printHelp(): void {
 	console.log(`clue v${VERSION} — local-first, unified personal memory & cross-harness recall
 
 Read:
-  clue boot [--cwd <dir>] [--mode normal|core-only|clean] [--model <name>] [--refresh] [--format text|agy|claude|json]
+  clue boot [--cwd <dir>] [--mode normal|core-only|clean] [--model <name>] [--refresh] [--format text|agy|claude|json] [--session <id>]
   clue status [--json]
   clue list [--kind all|preference|decision|pitfall] [--scope <key>] [--all] [--json]
   clue get <id...> [--json]
@@ -332,7 +336,8 @@ Environment:
 }
 
 async function runHookCommand(sub: string, flags: Record<string, string | boolean>): Promise<void> {
-	if (resolveClueMode() === "clean") {
+	const clean = resolveClueMode() === "clean";
+	if (clean && sub !== "session-start" && !getFlagBool(flags, "with-boot")) {
 		console.log("{}");
 		return;
 	}
@@ -354,6 +359,16 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 	}
 
 	const config = loadClueConfig(getFlagStr(flags, "home"));
+	const convId = String(payload.conversationId ?? payload.session_id ?? payload.sessionId ?? "");
+	const scope = traceSessionKey(harness, convId);
+	if (clean) {
+		if (scope && existsSync(config.home)) {
+			const paths = getCluePaths(config.home);
+			recordSessionBoot(paths, scope, bootRecord("", { mode: "clean", project: null, channel: "hook", revision: null }, [], []));
+		}
+		console.log("{}");
+		return;
+	}
 	const paths = ensureClueStorage(config);
 	noteHarnessSeen(paths, harness);
 	const workspacePaths = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [];
@@ -366,7 +381,8 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 				: getFlagStr(flags, "model");
 
 	if (sub === "session-start") {
-		const snap = buildBootSnapshot(config, paths, cwd, { modelName: rawModel });
+		const snap = buildBootSnapshot(config, paths, cwd, { modelName: rawModel, channel: "hook" });
+		if (scope) recordSessionBoot(paths, scope, snap.record);
 		console.log(
 			JSON.stringify(harness === "agy" ? formatAgySessionStart(snap) : formatClaudeHookOutput("SessionStart", snap.block || null)),
 		);
@@ -374,10 +390,6 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 	}
 
 	if (sub !== "prompt") fail(`Unknown hook subcommand: ${sub}`);
-	if (resolveClueMode() === "clean") {
-		console.log("{}");
-		return;
-	}
 
 	// AGY fires PreInvocation before every model call in a turn; only the first carries the user turn.
 	if (harness === "agy" && typeof payload.invocationNum === "number" && payload.invocationNum > 1) {
@@ -386,16 +398,18 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 	}
 	const extra = (payload.extra && typeof payload.extra === "object" ? payload.extra : {}) as Record<string, unknown>;
 	const promptText = String(payload.lastUserInput ?? payload.prompt ?? payload.userPrompt ?? extra.user_message ?? "");
-	const convId = String(payload.conversationId ?? payload.session_id ?? payload.sessionId ?? "");
-	const scope = convId ? `${harness}:${convId}` : "";
 
 	const blocks: string[] = [];
 	if (scope) {
-		const st = readHookState<{ ts: string }>("start", scope);
-		if (!st?.ts) writeHookState("start", scope, { ts: new Date().toISOString() });
+		const startKey = `${paths.home}\0${scope}`;
+		const st = readHookState<{ ts: string }>("start", startKey);
+		if (!st?.ts) writeHookState("start", startKey, { ts: new Date().toISOString() });
 		if (getFlagBool(flags, "with-boot") && !st?.ts) {
-			const bootBlock = buildBootSnapshot(config, paths, cwd, { modelName: rawModel }).block;
-			if (bootBlock) blocks.push(bootBlock);
+			const snap = buildBootSnapshot(config, paths, cwd, { modelName: rawModel, channel: "hook" });
+			if (snap.block) {
+				blocks.push(snap.block);
+				recordSessionBoot(paths, scope, snap.record);
+			}
 		}
 	}
 
@@ -855,6 +869,8 @@ async function main(): Promise<void> {
 				mode: mode as ClueMode | undefined,
 				modelName: getFlagStr(flags, "model"),
 			});
+			const session = traceSessionKey(invoker.harness, getFlagStr(flags, "session"));
+			if (session) recordSessionBoot(paths, session, snap.record);
 			const fmt = (getFlagStr(flags, "format") ?? "text").toLowerCase();
 			if (fmt === "agy") console.log(JSON.stringify(formatAgySessionStart(snap)));
 			else if (fmt === "claude") console.log(JSON.stringify(formatClaudeHookOutput("SessionStart", snap.block || null)));
@@ -895,7 +911,7 @@ async function main(): Promise<void> {
 					`- 当前项目 (${projectKey ?? "global"})：${brief ? `更新于 ${brief.updated_at.slice(0, 16)}` : "暂无现状卡"}`,
 					...(brief ? formatProjectBrief(brief).split("\n").map(l => `  ${l}`) : []),
 					`- 活跃记忆：${m.totalActive} 条（偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived}）`,
-					`- 主动查阅：${m.totalHits} 次 | 健康：${health.status === "healthy" ? "健康" : health.reasons.join("；")}`,
+					`- 查阅权重计数（含旧记录）：${m.totalHits} | 健康：${health.status === "healthy" ? "健康" : health.reasons.join("；")}`,
 					`- 最近提交：`,
 					...(commits.length > 0 ? commits.map(c => `  ${c}`) : ["  (暂无)"]),
 				].join("\n"),
@@ -934,7 +950,7 @@ async function main(): Promise<void> {
 				.map(s => Number.parseInt(s.replace(/^#/, ""), 10))
 				.filter(n => Number.isInteger(n) && n > 0);
 			if (ids.length === 0) fail("用法：clue get <id...>");
-			const items = getMemoriesByIds(paths, ids, true, invoker.session || undefined);
+			const items = getMemoriesByIds(paths, ids, true, traceSessionKey(invoker.harness, invoker.session));
 			if (json) {
 				console.log(JSON.stringify({ schemaVersion: 2, memories: items }, null, 2));
 				return;
@@ -958,7 +974,7 @@ async function main(): Promise<void> {
 				limit: Number.isFinite(limRaw) ? limRaw : 8,
 				includeArchived: getFlagBool(flags, "all"),
 				recordUsage: Boolean(query),
-				session: invoker.session || undefined,
+				session: traceSessionKey(invoker.harness, invoker.session),
 				synonyms: config.synonyms,
 			});
 			if (json) {
@@ -972,7 +988,7 @@ async function main(): Promise<void> {
 		case "trace": {
 			const trace = buildSessionTrace(config, paths, {
 				project: projectKey,
-				session: getFlagStr(flags, "session") ?? (invoker.session || undefined),
+				session: getFlagStr(flags, "session") ?? traceSessionKey(invoker.harness, invoker.session),
 			});
 			console.log(json ? JSON.stringify(trace, null, 2) : formatSessionTrace(trace));
 			return;

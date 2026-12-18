@@ -1,15 +1,19 @@
 import type { ClueConfig, CluePaths } from "./config.ts";
-import type { SessionMemoryTrace } from "./memory-format.ts";
+import { formatCoreLine, visibleHash, type BootRecord } from "./boot-record.ts";
+import { readFileAtGitRef } from "./git.ts";
+import { formatMemoryIndexLine, type SessionMemoryTrace } from "./memory-format.ts";
+import { redactSecrets } from "./security.ts";
 import {
 	attachStats,
 	coreLineCost,
+	normalizeMemory,
 	readMemories,
 	recencyKey,
 	type Memory,
 	type MemoryKind,
 	type MemoryWithStats,
 } from "./memory-store.ts";
-import { readHitStats, readSessionReadIds, recordHits, recordSessionReads } from "./stats.ts";
+import { readHitStats, readSessionBoot, readSessionUsage, recordLookupUsage, resolveTraceSession } from "./stats.ts";
 import {
 	normalizeScope,
 	normalizeSearchText,
@@ -164,8 +168,7 @@ export function getMemoriesByIds(
 		if (row && !hits.some(h => h.id === row.id)) hits.push(row);
 	}
 	if (recordUsage && hits.length > 0) {
-		recordHits(paths, hits.map(h => `mem:${h.id}`));
-		recordSessionReads(paths, session, hits.map(h => h.id));
+		recordLookupUsage(paths, { session, expanded: hits });
 	}
 	return hits;
 }
@@ -446,8 +449,7 @@ export function searchMemories(paths: CluePaths, opts: SearchMemoriesOptions = {
 	scored.sort((a, b) => b.score - a.score || b.row.updated_at.localeCompare(a.row.updated_at));
 	const hits = scored.slice(0, limit).map(s => s.row);
 	if (opts.recordUsage !== false && hits.length > 0) {
-		recordHits(paths, hits.map(h => `mem:${h.id}`));
-		recordSessionReads(paths, opts.session, hits.map(h => h.id));
+		recordLookupUsage(paths, { session: opts.session, matched: hits });
 	}
 	return hits;
 }
@@ -533,23 +535,59 @@ export function findPotentialConflicts(
 	return out.slice(0, 2).map(({ id, title, reason }) => ({ id, title, reason }));
 }
 
+function restoreVisibleLines(paths: CluePaths, boot: BootRecord) {
+	if (!boot.coreIds.length && !boot.indexIds.length) return { coreMemories: [], indexMemories: [] };
+	if (!boot.revision || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(boot.revision)) return null;
+	const raw = readFileAtGitRef(paths.home, boot.revision, "memories.jsonl");
+	if (!raw) return null;
+	const wanted = new Set([...boot.coreIds, ...boot.indexIds]);
+	const byId = new Map<number, Memory>();
+	for (const line of raw.split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			const row = JSON.parse(line);
+			if (wanted.has(row.id)) byId.set(row.id, normalizeMemory(row));
+		} catch {
+			return null;
+		}
+	}
+	if (byId.size !== wanted.size) return null;
+	const coreMemories = boot.coreIds.map(id => {
+		const row = byId.get(id)!;
+		const line = boot.channel === "mcp" ? redactSecrets(formatCoreLine(row, true)) : formatCoreLine(row);
+		return { id, line };
+	});
+	const indexMemories = boot.indexIds.map(id => ({ id, line: formatMemoryIndexLine(byId.get(id)!) }));
+	// Never represent a different rendering or a concurrent revision as the actual injection.
+	if (visibleHash([...coreMemories, ...indexMemories].map(row => row.line)) !== boot.visibleHash) return null;
+	return { coreMemories, indexMemories };
+}
+
 /**
  * Inspect which memories were injected at boot (core) and which ones were explicitly expanded or
  * matched during this session, so the model can answer "did an old memory bias this?" honestly.
  */
 export function buildSessionTrace(
-	config: ClueConfig,
+	_config: ClueConfig,
 	paths: CluePaths,
 	opts: { project: string | null; session?: string },
 ): SessionMemoryTrace {
-	const part = partitionBootMemories(config, paths, opts.project);
-	const readIds = readSessionReadIds(paths, opts.session);
-	const readMemories = readIds.length > 0 ? getMemoriesByIds(paths, readIds, false) : [];
+	const session = resolveTraceSession(paths, opts.session);
+	const record = readSessionBoot(paths, session);
+	const boot = record && Array.isArray(record.coreIds) && Array.isArray(record.indexIds)
+		&& Number.isSafeInteger(record.chars) && typeof record.visibleHash === "string" ? record : null;
+	const visible = boot && restoreVisibleLines(paths, boot);
+	const { matchedIds, expandedIds, legacyIds, titles } = session
+		? readSessionUsage(paths, session)
+		: { matchedIds: [], expandedIds: [], legacyIds: [], titles: undefined };
+	const ids = new Set([...expandedIds, ...matchedIds, ...legacyIds]);
 	return {
-		schemaVersion: 2,
-		project: opts.project,
-		session: opts.session?.trim() ?? "",
-		coreMemories: part.core,
-		readMemories,
+		schemaVersion: 3,
+		project: boot ? boot.project : opts.project,
+		session, boot, restored: Boolean(visible),
+		coreMemories: visible?.coreMemories ?? [],
+		indexMemories: visible?.indexMemories ?? [],
+		matchedIds, expandedIds, legacyIds,
+		readMemories: Array.from(ids, id => ({ id, title: titles?.[id] })),
 	};
 }

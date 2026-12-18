@@ -1,8 +1,9 @@
 import { inspectHarnessAdapters } from "../adapters/status.ts";
 import { getRecallSources, getRecentProjectSessionAnchors, refreshRecallIfStale } from "../recall/store.ts";
+import { bootRecord, formatCoreLine, type BootRecord } from "./boot-record.ts";
 import { formatProjectBrief, getProjectBrief } from "./brief.ts";
 import { isWorkerRole, resolveClueMode, type ClueConfig, type ClueMode, type CluePaths } from "./config.ts";
-import { detectUnauthorizedChanges } from "./git.ts";
+import { detectUnauthorizedChanges, getHeadSha } from "./git.ts";
 import { evaluateBootHealthQuick } from "./health.ts";
 import { classifyPromptIntent } from "./intent.ts";
 import { formatMemoryIndexLine, partitionBootMemories } from "./memory.ts";
@@ -18,6 +19,7 @@ export interface BootSnapshot {
 	overflowCount: number;
 	continuityCount: number;
 	healthHint: string | null;
+	record: BootRecord;
 	block: string;
 }
 
@@ -60,10 +62,11 @@ export function buildBootSnapshot(
 	config: ClueConfig,
 	paths: CluePaths,
 	cwd: string,
-	opts: { refreshRecall?: boolean; mode?: ClueMode; modelName?: string | null } = {},
+	opts: { refreshRecall?: boolean; mode?: ClueMode; modelName?: string | null; channel?: BootRecord["channel"] } = {},
 ): BootSnapshot {
 	const mode = opts.mode ?? resolveClueMode();
 	const projectKey = resolveProjectKey(cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
+	const channel = opts.channel ?? "cli";
 	if (mode === "clean") {
 		return {
 			projectKey,
@@ -75,6 +78,7 @@ export function buildBootSnapshot(
 			continuityCount: 0,
 			healthHint: null,
 			block: "",
+			record: bootRecord("", { project: projectKey, mode, channel, revision: null }, [], []),
 		};
 	}
 
@@ -90,6 +94,7 @@ export function buildBootSnapshot(
 	}
 
 	const tampering = detectUnauthorizedChanges(paths.home);
+	const revision = tampering.dirty ? null : getHeadSha(paths.home) || null;
 	const stale = mode === "normal" ? staleHarnesses(paths) : [];
 	const health = evaluateBootHealthQuick(config, paths, { modelName: opts.modelName });
 	const brief = mode === "normal" ? getProjectBrief(paths.briefsPath, projectKey, { config, cwd }) : null;
@@ -131,16 +136,12 @@ export function buildBootSnapshot(
 		sections.push(`## BRIEF (${brief.project} · ${brief.updated_at.slice(0, 10)})\n${formatProjectBrief(brief)}`);
 	}
 
-	if (part.core.length > 0) {
-		const coreLines = part.core.map(m => {
-			const boundaryPart = m.boundary ? `（适用：${m.boundary}）` : "";
-			return `- [#${m.id}] ${m.body}${boundaryPart}`;
-		});
-		sections.push(`## CORE\n${coreLines.join("\n")}`);
-	}
+	const core = part.core.map(m => ({ id: m.id, line: formatCoreLine(m) }));
+	const index = mode === "normal" ? part.index.map(m => ({ id: m.id, line: formatMemoryIndexLine(m) })) : [];
+	if (core.length) sections.push(`## CORE\n${core.map(row => row.line).join("\n")}`);
 
-	if (mode === "normal" && part.index.length > 0) {
-		const idxLines = part.index.map(formatMemoryIndexLine);
+	if (index.length) {
+		const idxLines = index.map(row => row.line);
 		if (part.overflowCount > 0) {
 			idxLines.push(`- …另有 ${part.overflowCount} 条较早记忆，可按需 \`memory_search\``);
 		}
@@ -157,6 +158,7 @@ export function buildBootSnapshot(
 	}
 
 	sections.push("</clue-memory>");
+	const block = sections.join("\n\n");
 	return {
 		projectKey,
 		mode,
@@ -166,7 +168,8 @@ export function buildBootSnapshot(
 		overflowCount: mode === "normal" ? part.overflowCount : 0,
 		continuityCount: continuityAnchors.length,
 		healthHint: mode === "normal" && !worker ? health.hint : null,
-		block: sections.join("\n\n"),
+		block,
+		record: bootRecord(block, { project: projectKey, mode, channel, revision }, core, index),
 	};
 }
 

@@ -595,6 +595,17 @@ describe("v0.1.3 MCP protocol upgrades", () => {
 			expect(truncated.length).toBeLessThanOrEqual(1500);
 			expect(truncated.endsWith("…")).toBe(true);
 			expect(truncated).toContain("LONG_3_");
+			const trace = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_trace", arguments: { json: true } } },
+				{ ...ctx, harness: "zed" },
+			);
+			const visible = JSON.parse(toolTextOf(trace));
+			expect(visible.boot.channel).toBe("mcp");
+			expect(visible.boot.truncated).toBe(true);
+			expect(visible.boot.chars).toBe([...truncated].length);
+			expect(visible.restored).toBe(true);
+			expect(visible.coreMemories.length).toBeGreaterThan(0);
+			for (const row of visible.coreMemories) expect(truncated).toContain(row.line);
 		} finally {
 			restoreEnv("CLUE_MODE", prev.mode);
 			restoreEnv("CLUE_CLEAN", prev.clean);

@@ -83,6 +83,12 @@ const remembered = await tools.get("memory_remember")!.execute("test", {
 	body: "The pi extension writes through the shared core.",
 }, undefined, undefined, ctx);
 if (!remembered.content[0]!.text.includes("已记住")) throw new Error("memory_remember failed");
+const traceResult = await tools.get("memory_trace")!.execute("test", { json: true }, undefined, undefined, ctx);
+const trace = JSON.parse(traceResult.content[0]!.text);
+const injection = turn.systemPrompt.slice(turn.systemPrompt.indexOf("<clue-memory"));
+if (trace.boot?.chars !== [...injection].length || !trace.restored || !trace.matchedIds.includes(1) || trace.expandedIds.length) {
+	throw new Error("native trace did not preserve the original injection or distinguish search results");
+}
 events.get("agent_end")?.({}, ctx);
 const receiptEntries = appendedEntries.filter(e => e.customType === "clue-receipt");
 if (receiptEntries.length !== 1) throw new Error(`expected exactly one clue-receipt entry, got ${receiptEntries.length}`);
