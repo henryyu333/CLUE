@@ -392,6 +392,42 @@ describe("clue setup onboarding", () => {
 		}
 	}, 30000);
 
+	test("setup --mcp-config without --yes only configures the custom MCP file", () => {
+		const { root, home, memory } = sandbox();
+		try {
+			mkdirSync(join(home, ".claude"), { recursive: true });
+			const configPath = join(root, "custom-only.json");
+			writeFileSync(configPath, '{\n  "mcpServers": { "other": { "command": "/other" } }\n}\n');
+			const result = runSetupCli(root, home, memory, ["--mcp-config", configPath, "--json"]);
+			expect(result.status).toBe(0);
+			const report = JSON.parse(result.stdout) as {
+				ok: boolean;
+				adapters: unknown[];
+				customMcp?: { status: string };
+			};
+			expect(report.ok).toBe(true);
+			expect(report.adapters).toEqual([]);
+			expect(report.customMcp?.status).toBe("verified");
+			const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+				mcpServers: Record<string, { command?: string; args?: string[] }>;
+			};
+			expect(config.mcpServers.clue!.args).toEqual(["mcp"]);
+			expect(config.mcpServers.other!.command).toBe("/other");
+			expect(existsSync(join(home, ".claude", "settings.json"))).toBe(false);
+			expect(existsSync(join(home, ".claude.json"))).toBe(false);
+			expect(existsSync(join(memory, ".git", "HEAD"))).toBe(true);
+			const text = runSetupCli(root, home, join(root, "memory-text"), [
+				"--mcp-config",
+				configPath,
+			]);
+			expect(text.status).toBe(0);
+			expect(text.stdout).toContain("请新开一个 AI 会话开始使用。");
+			expect(text.stdout).not.toContain("安装 AI 工具后重新运行 clue setup");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	}, 30000);
+
 	test("TTY wizard supports cancel with zero writes and enter-to-install recommended", () => {
 		if (process.platform !== "darwin" && process.platform !== "linux") return;
 		const probe = spawnSync("sh", ["-c", "command -v script"], { encoding: "utf8" });

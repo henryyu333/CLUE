@@ -586,7 +586,11 @@ export function formatSetupReport(report: SetupReport): string {
 	lines.push(`索引：${report.index.detail}`);
 	lines.push(`验证：${report.verification.detail}`);
 	if (report.ok && !report.dryRun) {
-		lines.push(report.adapters.length > 0 ? "请新开一个 AI 会话开始使用。" : "clue 已安装；安装 AI 工具后重新运行 clue setup 即可接入。");
+		lines.push(
+			report.adapters.length > 0 || report.customMcp !== undefined
+				? "请新开一个 AI 会话开始使用。"
+				: "clue 已安装；安装 AI 工具后重新运行 clue setup 即可接入。",
+		);
 	}
 	return lines.join("\n");
 }

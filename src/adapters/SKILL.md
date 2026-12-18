@@ -75,7 +75,9 @@ clue dream [--full] [--json]                           # actionable tidy plan + 
 clue dream --apply [--only 1,3]                        # apply confirmed tidy plan atomically in 1 commit (undoable via clue undo)
 clue pack [--out backup.cluepack.gz]                   # export lightweight migration bundle (memories + referenced transcripts only)
 clue unpack backup.cluepack.gz [--dry-run]             # safely merge/import bundle on a new machine (undoable via clue undo)
-clue doctor --adapters                                 # check memory integrity, hooks, skills, and MCP wiring across 17 hosts
+clue doctor --adapters                                 # check memory integrity, hooks, skills, and MCP wiring across detected hosts & custom MCP
 clue uninstall <target|--all> [--dry-run]              # surgically unwire clue while keeping user config & comments intact
 clue digest [--out <path>]                             # opt-in export of read-only CORE.md summary of global pinned core
+clue setup --discover                                  # read-only setup discovery for detected tools, recommendations and custom MCP state
+clue install custom --mcp-config <path>                # wire clue into any custom MCP config file (mcp | mcp-compact)
 ```

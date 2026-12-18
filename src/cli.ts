@@ -636,7 +636,7 @@ async function main(): Promise<void> {
 						console.log("已取消，未修改任何文件。");
 						return;
 					}
-					const report = runSetup({ ...setupBase, skip, mcpConfig: configPath });
+					const report = runSetup({ ...setupBase, targets: [], skip, mcpConfig: configPath });
 					console.log(formatSetupReport(report));
 					if (!report.ok) process.exit(1);
 					return;
@@ -662,11 +662,11 @@ async function main(): Promise<void> {
 							selected = "skip";
 							break;
 						}
-						if (isIntegrationMode(value)) {
+						if (isIntegrationMode(value) && adapter.supportedModes.includes(value)) {
 							selected = value;
 							break;
 						}
-						console.log("输入无效，请输入 native、mcp、mcp-compact、cli 或 skip。");
+						console.log(`输入无效，请输入 ${adapter.supportedModes.join("、")} 或 skip。`);
 					}
 					if (selected === "skip") selectedSkips.push(adapter.harness);
 					else selectedModes[adapter.harness] = selected ?? adapter.recommendedMode;
@@ -695,12 +695,13 @@ async function main(): Promise<void> {
 			}
 			return;
 		}
+		const customOnly = mcpConfig !== undefined && !yes && targets === undefined && modes === undefined;
 		const options: SetupOptions = {
 			home,
 			bin,
 			dryRun,
 			strict,
-			targets,
+			targets: targets ?? (customOnly ? [] : undefined),
 			skip,
 			...(mode ? { mode } : {}),
 			...(modes ? { modes } : {}),
