@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import {
 	extractBestSnippet,
@@ -8,10 +9,18 @@ import {
 } from "../core/text.ts";
 import { openRecallDbForRead } from "./db.ts";
 import type { RecallHarness } from "./parsers.ts";
-import { statSqliteWithWal } from "./parsers/common.ts";
+import { cleanMessageText, statSqliteWithWal } from "./parsers/common.ts";
+
+export function identifyPrompt(sessionId: string, text: string) {
+	if (!sessionId || !text) return undefined;
+	const cleaned = cleanMessageText(text);
+	if (!cleaned) return undefined;
+	return { sessionId, digest: createHash("sha256").update(cleaned).digest("hex") };
+}
 
 export interface RecallOptions {
 	query: string;
+	currentPrompt?: { sessionId: string; digest: string };
 	harness?: RecallHarness;
 	project?: string | null;
 	/** Explicit opt-in to search across unrelated projects (default false when `project` is set). */
@@ -382,6 +391,17 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 		}
 		if (!opts.includeNoise) {
 			whereParts.push("s.is_noise = 0");
+		}
+		// A session id alone isn't enough: its newest indexed turn may still be an earlier question.
+		if (opts.currentPrompt && opts.role !== "assistant") {
+			const { sessionId, digest } = opts.currentPrompt;
+			const latest = db.query(
+				"SELECT id, content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY seq DESC LIMIT 1",
+			).get(sessionId) as { id: number; content: string } | null;
+			if (latest && createHash("sha256").update(latest.content).digest("hex") === digest) {
+				whereParts.push("m.id <> ?");
+				filterParams.push(latest.id);
+			}
 		}
 
 		const parsed = parseSearchQuery(opts.query, opts.synonyms);

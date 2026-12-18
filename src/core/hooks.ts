@@ -92,7 +92,7 @@ export function buildBootSnapshot(
 	const tampering = detectUnauthorizedChanges(paths.home);
 	const stale = mode === "normal" ? staleHarnesses(paths) : [];
 	const health = evaluateBootHealthQuick(config, paths, { modelName: opts.modelName });
-	const brief = mode === "normal" ? getProjectBrief(paths.briefsPath, projectKey) : null;
+	const brief = mode === "normal" ? getProjectBrief(paths.briefsPath, projectKey, { config, cwd }) : null;
 	const part = partitionBootMemories(config, paths, mode === "core-only" ? null : projectKey);
 
 	const continuityAnchors =

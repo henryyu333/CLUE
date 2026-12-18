@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { currentHookPrompt } from "../core/hook-state.ts";
 import {
 	buildDreamPacket,
 	buildDreamPlan,
@@ -533,7 +534,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_context": {
-			const brief = getProjectBrief(paths.briefsPath, projectKey);
+			const brief = getProjectBrief(paths.briefsPath, projectKey, projectKey === identity.projectKey ? { config, cwd } : undefined);
 			const health = evaluateMemoryHealth(config, paths);
 			const part = partitionBootMemories(config, paths, projectKey);
 			const m = health.metrics;
@@ -575,6 +576,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const limit = Math.max(1, Math.min(30, Math.floor(asNum(args.limit) ?? 8)));
 			const hits = recallSessions(paths.recallDbPath, {
 				query,
+				currentPrompt: currentHookPrompt(paths.home, ctx.harness, ctx.session),
 				harness,
 				project: projectKey,
 				allProjects,

@@ -223,6 +223,7 @@ export function detectInvoker(): InvokerInfo {
 		env.PI_SESSION_ID ??
 		env.CLAUDE_SESSION_ID ??
 		env.CODEX_THREAD_ID ??
+		env.HERMES_SESSION_ID ??
 		""
 	).trim();
 	return { harness: harness || "cli", session };

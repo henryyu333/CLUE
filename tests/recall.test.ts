@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
 	getRecallSources,
 	getRecentProjectSessionAnchors,
+	identifyPrompt,
 	indexRecallSessions,
 	recallSessions,
 	redactSecrets,
@@ -25,6 +26,29 @@ afterEach(() => {
 });
 
 describe("cross-harness recall & redaction", () => {
+	test("filter only the verified current prompt before ranking, not earlier turns or other sessions", () => {
+		const dir = join(fakeHome, ".claude", "projects", "demo");
+		mkdirSync(dir, { recursive: true });
+		const prompt = "orioncheck nowmarker";
+		for (const [id, messages] of [["current", ["orioncheck earlier", prompt]], ["other", [prompt]]] as const) {
+			writeFileSync(join(dir, `${id}.jsonl`), messages.map(content =>
+				JSON.stringify({ type: "user", cwd: "/Users/alice/workspace/demo", message: { role: "user", content } }),
+			).join("\n"));
+		}
+		indexRecallSessions(recallDb, { homeDir: fakeHome });
+		const sessionId = "claude:current";
+		const currentPrompt = identifyPrompt(sessionId, prompt);
+		const opts = { currentPrompt, includeNoise: true };
+		const hits = recallSessions(recallDb, { ...opts, query: "orioncheck" });
+		expect(hits.find(h => h.sessionId === sessionId)?.snippet).toContain("earlier");
+		expect(hits.find(h => h.sessionId === "claude:other")?.seq).toBe(1);
+		expect(recallSessions(recallDb, { ...opts, query: "nowmarker", limit: 1 })[0]?.sessionId).toBe("claude:other");
+		expect(recallSessions(recallDb, { ...opts, role: "user", query: "" }).find(h => h.sessionId === sessionId)?.seq).toBe(1);
+		const mismatch = identifyPrompt(sessionId, "not yet indexed");
+		expect(recallSessions(recallDb, { ...opts, query: "nowmarker", currentPrompt: mismatch }).some(h => h.sessionId === sessionId)).toBe(true);
+		expect(showSessionWindow(recallDb, { idPrefix: sessionId, around: 2 }).messages?.[1]?.content).toBe(prompt);
+	});
+
 	test("redacts secrets before indexing", () => {
 		const cleaned = redactSecrets("use key sk-proj-1234567890abcdefghijklmnop and ghp_1234567890abcdefghijklmnopqrstuvwxyz");
 		expect(cleaned).not.toContain("sk-proj-");

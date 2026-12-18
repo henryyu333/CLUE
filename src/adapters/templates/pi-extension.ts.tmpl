@@ -41,7 +41,7 @@ import {
 	type MemoryBatchOperation,
 	type MemoryKind,
 } from __CLUE_CORE__;
-import { indexRecallSessions, recallSessions, showSessionWindow, type RecallHarness } from __CLUE_RECALL__;
+import { identifyPrompt, indexRecallSessions, recallSessions, showSessionWindow, type RecallHarness } from __CLUE_RECALL__;
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -134,6 +134,7 @@ export default function clueMemory(pi: HostApi) {
 	let frozenBlock = "";
 	let compactions = 0;
 	let turnStartSha = "";
+	let currentPrompt: ReturnType<typeof identifyPrompt>;
 	const viewed = new Set<string>();
 
 	const isMain = (ctx: HostContext) => !ctx.agent?.kind || ctx.agent.kind === "main";
@@ -147,6 +148,7 @@ export default function clueMemory(pi: HostApi) {
 		else ctx.ui?.setStatus?.("clue", worker ? "clue (read-only)" : "clue");
 		frozenBlock = buildBootSnapshot(config, paths, ctx.cwd, { modelName: modelNameOf(ctx) }).block;
 		compactions = 0;
+		currentPrompt = undefined;
 		viewed.clear();
 		noteHarnessSeen(paths, HARNESS);
 	};
@@ -178,6 +180,7 @@ export default function clueMemory(pi: HostApi) {
 		const prompt = typeof event.prompt === "string" ? event.prompt : "";
 		const systemPrompt = frozenBlock ? withClueBlock(event.systemPrompt, frozenBlock) : undefined;
 		const sid = sessionId(ctx);
+		currentPrompt = sid ? identifyPrompt(`${HARNESS}:${sid}`, prompt) : undefined;
 
 		let notice = buildTurnNotice(config, paths, prompt, ctx.cwd, {
 			compactions,
@@ -211,6 +214,7 @@ export default function clueMemory(pi: HostApi) {
 	pi.on("agent_end", (_e, ctx) => {
 		if (!isMain(ctx) || !turnStartSha) return;
 		const sid = sessionId(ctx);
+		currentPrompt = undefined;
 		const receipt = describeCommitsSince(paths.home, turnStartSha, { harness: HARNESS, session: sid || undefined });
 		turnStartSha = "";
 		if (!receipt) return;
@@ -349,7 +353,7 @@ export default function clueMemory(pi: HostApi) {
 		async execute(_id: string, params: { project?: string }, _s: unknown, _u: unknown, ctx: HostContext) {
 			const identity = resolveProjectIdentity(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const projectKey = params.project?.trim().toLowerCase() || identity.projectKey;
-			const brief = getProjectBrief(paths.briefsPath, projectKey);
+			const brief = getProjectBrief(paths.briefsPath, projectKey, projectKey === identity.projectKey ? { config, cwd: ctx.cwd } : undefined);
 			const health = evaluateMemoryHealth(config, paths);
 			const part = partitionBootMemories(config, paths, projectKey);
 			const m = health.metrics;
@@ -401,6 +405,7 @@ export default function clueMemory(pi: HostApi) {
 			});
 			const hits = recallSessions(paths.recallDbPath, {
 				query: params.query,
+				currentPrompt: currentPrompt?.sessionId === `${HARNESS}:${sessionId(ctx)}` ? currentPrompt : undefined,
 				harness: params.harness,
 				project: projectKey,
 				allProjects: params.allProjects === true,

@@ -11,14 +11,14 @@ export interface IntentSignals {
  */
 const WRAP_RE = /收尾|收工|\bwrap(?:\s*|-)up\b/i;
 const START_RE = /开工|\bkick\s*off\b|\bstart\s+work\b/i;
-const DREAM_RE = /做梦整理|记忆体检|体检(?:一下)?(?:个人)?记忆|(?:深度)?整理(?:一下)?(?:个人)?记忆|clue\s+dream/i;
-const MEMORY_EDIT_RE =
-	/记住|记下|记一下|记进|写进记忆|写入记忆|存进记忆|更新记忆|改(?:一下)?记忆|删(?:掉|除)?.{0,8}记忆|忘掉|撤掉|撤回记忆|回滚记忆|\bremember\b|\bforget\b|clue\s+undo/i;
+// Match a request at the start of a clause, not an operation mentioned in a report or design discussion.
+const REQUEST_PREFIX_RE = /^(?:(?:请(?:你)?|麻烦(?:你)?|帮我|给我|现在|先|再|然后|顺便|please\b|run\b|执行|运行)\s*)+/i;
+const DREAM_RE = /^(?:(?:做梦整理|(?:做(?:一次|个|一下)?)?记忆体检|体检(?:一下)?(?:个人)?记忆|(?:深度)?整理(?:一下)?(?:个人)?记忆)(?:一下|一次)?(?:吧|下)?|clue\s+dream(?:\s+--[\w-]+)*)$/i;
+const MEMORY_EDIT_RE = /^(?:记住|记下|记一下|记进|写进记忆|写入记忆|存进记忆|更新记忆|改(?:一下)?记忆|删(?:掉|除)?.{0,8}记忆|忘掉|撤掉|撤回记忆|回滚记忆|remember\b|forget\b|clue\s+undo\b)(?!去?了|的|时|功能|机制|流程)/i;
+const OBJECT_EDIT_RE = /^(?:把|将).+?(?:记住|记下|记进(?:去|来)?|(?:写入|写进|存进|记入|记进)(?:个人|长期)?记忆(?:里|中)?|忘掉|撤掉)(?:吧|一下)?$/;
 
 const NEG_WRAP_RE = /(?:不用|不要|不必|无需|不需要|别|先别|暂不|暂时不)\s*(?:收尾|收工)/;
 const NEG_START_RE = /(?:不用|不要|不必|无需|不需要|别|先别|暂不|暂时不)\s*开工/;
-const NEG_DREAM_RE = /(?:不用|不要|不必|无需|不需要|别|先别|暂不|暂时不)\s*(?:整理记忆|记忆体检|做梦整理)/;
-const NEG_EDIT_RE = /(?:不用|不要|不必|无需|不需要|别|先别|暂不|暂时不)\s*(?:记住|记下|记一下|记进|写入记忆|写进记忆|存进记忆|更新记忆|删|忘掉)/;
 
 /** Phrases where "收尾" is discussed as a topic/phase/habit rather than requested as an action. */
 const WRAP_DISCUSS_RE =
@@ -27,7 +27,7 @@ const QUESTION_RE = /[吗呢？?]|什么|为什么|是不是|怎么|难道|要�
 
 function splitClauses(text: string): string[] {
 	return text
-		.split(/[，,。！？!?；;\n]+/)
+		.split(/[，,。！!；;\n]+|(?<=[？?])/)
 		.map(s => s.trim())
 		.filter(Boolean);
 }
@@ -61,13 +61,12 @@ export function classifyPromptIntent(rawPrompt: string): IntentSignals {
 	const none = { isStart: false, isWrapUp: false, isExplicitMemoryEdit: false, isDream: false };
 	if (!text) return none;
 	const clauses = splitClauses(text);
-	const hasPositiveClause = (re: RegExp, negRe: RegExp, allowQuestion = false) =>
-		clauses.some(c => re.test(c) && !negRe.test(c) && (allowQuestion || !QUESTION_RE.test(c)));
+	const requests = clauses.filter(c => !QUESTION_RE.test(c)).map(c => c.replace(REQUEST_PREFIX_RE, ""));
 
 	return {
-		isStart: hasPositiveClause(START_RE, NEG_START_RE),
+		isStart: clauses.some(c => START_RE.test(c) && !NEG_START_RE.test(c) && !QUESTION_RE.test(c)),
 		isWrapUp: asksToWrapUp(text),
-		isDream: hasPositiveClause(DREAM_RE, NEG_DREAM_RE, true),
-		isExplicitMemoryEdit: hasPositiveClause(MEMORY_EDIT_RE, NEG_EDIT_RE),
+		isDream: requests.some(c => DREAM_RE.test(c)),
+		isExplicitMemoryEdit: requests.some(c => MEMORY_EDIT_RE.test(c) || OBJECT_EDIT_RE.test(c)),
 	};
 }

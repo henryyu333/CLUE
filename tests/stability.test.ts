@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -402,6 +402,47 @@ describe("engineering stability: locks, SAVEPOINT, WAL sync, Scheme-B full unpac
 		expect(dreamReceipt.changes.some(c => c.action === "dream-apply")).toBe(true);
 		expect(renderReceiptText(dreamReceipt)).toContain("整理 ·");
 	}, 15_000);
+
+	test("CLI workers can read but cannot alter truth, permissions or completion markers", () => {
+		const paths = ensureClueStorage(loadClueConfig(join(tempRoot, "memory")));
+		const env = { ...process.env, HOME: tempRoot, USERPROFILE: tempRoot, CLUE_HOME: paths.home, CLUE_ROLE: "worker" };
+		const before = readFileSync(paths.briefsPath, "utf8");
+		for (const args of [
+			["remember", "--kind", "decision", "--title", "test", "--body", "blocked"],
+			["brief", "--project", "demo", "--goal", "blocked"],
+			["dream", "--mark-done"], ["unlock"], ["migrate"], ["digest", "--out", paths.briefsPath],
+		]) {
+			const result = spawnSync(process.execPath, [CLI_PATH, ...args], { encoding: "utf8", env });
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain("只读");
+		}
+		expect(readFileSync(paths.briefsPath, "utf8")).toBe(before);
+		expect(readMemories(paths)).toEqual([]);
+		const status = execFileSync(process.execPath, [CLI_PATH, "status", "--json"], { encoding: "utf8", env });
+		expect(JSON.parse(status).home).toBe(paths.home);
+	});
+
+	test("hook identifies the current prompt for CLI and MCP without hiding explicit show", () => {
+		const dir = join(tempRoot, ".claude", "projects", "sample");
+		mkdirSync(dir, { recursive: true });
+		const prompt = "recallecho newest";
+		writeFileSync(join(dir, "active.jsonl"), ["recallecho earlier", prompt].map(content =>
+			JSON.stringify({ type: "user", message: { role: "user", content } }),
+		).join("\n"));
+		const env = {
+			...process.env, HOME: tempRoot, USERPROFILE: tempRoot, CLUE_HOME: join(tempRoot, "memory"),
+			TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot, CLUE_MODE: "normal", CLUE_ROLE: "",
+			CLUE_HARNESS: "claude", CLUE_SESSION: "active",
+		};
+		const cli = (args: string[], input = "") =>
+			execFileSync(process.execPath, [CLI_PATH, ...args], { env, input, encoding: "utf8" });
+		cli(["hook", "prompt", "--harness", "claude"], JSON.stringify({ session_id: "active", prompt }));
+		const args = { query: "recallecho", includeNoise: true, allProjects: true };
+		const request = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_recall", arguments: args } };
+		expect(cli(["mcp"], `${JSON.stringify(request)}\n`)).toContain("recallecho earlier");
+		expect(JSON.parse(cli(["recall", args.query, "--all", "--all-projects", "--json"])).hits[0].seq).toBe(1);
+		expect(cli(["show", "claude:active", "--all-projects", "--around", "2"])).toContain(prompt);
+	});
 
 	test("CLI parseArgs does not let boolean flags swallow trailing positional arguments", () => {
 		const memHome = join(tempRoot, "cli-mem");

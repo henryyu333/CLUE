@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { currentHookPrompt, readHookState, writeHookState } from "./core/hook-state.ts";
 import {
 	acceptManualEdits,
 	buildBootSnapshot,
@@ -66,6 +66,7 @@ import {
 } from "./core/index.ts";
 import {
 	getRecallSources,
+	identifyPrompt,
 	indexRecallSessions,
 	recallSessions,
 	showSessionWindow,
@@ -282,56 +283,6 @@ function fail(message: string): never {
 	process.exit(1);
 }
 
-// ---------------------------------------------------------------------------
-// Per-conversation scratch state for CLI-hook harnesses (one process per hook call).
-
-const HOOK_STATE_DIR = join(tmpdir(), "clue-hook-dedup");
-const HOOK_STATE_TTL_MS = 3 * 24 * 60 * 60 * 1000;
-
-function hookStateFile(prefix: string, scopeKey: string): string {
-	mkdirSync(HOOK_STATE_DIR, { recursive: true });
-	return join(HOOK_STATE_DIR, `${prefix}-${createHash("sha1").update(scopeKey).digest("hex").slice(0, 16)}.json`);
-}
-
-function readHookState<T>(prefix: string, scopeKey: string): T | null {
-	try {
-		const file = hookStateFile(prefix, scopeKey);
-		return existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as T) : null;
-	} catch {
-		return null;
-	}
-}
-
-function writeHookState(prefix: string, scopeKey: string, value: unknown): void {
-	try {
-		const target = hookStateFile(prefix, scopeKey);
-		const tmp = `${target}.tmp.${process.pid}.${Date.now()}`;
-		writeFileSync(tmp, JSON.stringify(value), "utf8");
-		try {
-			renameSync(tmp, target);
-		} catch {
-			try {
-				rmSync(tmp, { force: true });
-			} catch {
-				// ignore
-			}
-		}
-		if (Math.random() < 0.05) {
-			const now = Date.now();
-			for (const name of readdirSync(HOOK_STATE_DIR)) {
-				const full = join(HOOK_STATE_DIR, name);
-				try {
-					if (now - statSync(full).mtimeMs > HOOK_STATE_TTL_MS) rmSync(full, { force: true });
-				} catch {
-					// File may have been cleaned up concurrently.
-				}
-			}
-		}
-	} catch {
-		// Scratch state must never fail a hook.
-	}
-}
-
 function printHelp(): void {
 	console.log(`clue v${VERSION} — local-first, unified personal memory & cross-harness recall
 
@@ -449,11 +400,15 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 	}
 
 	let duplicate = false;
-	if ((harness === "agy" || harness === "hermes") && scope && promptText.trim()) {
+	if (scope && promptText.trim()) {
 		const turnAnchor = String(payload.turnId ?? payload.messageId ?? "");
 		const fp = createHash("sha1").update(`${turnAnchor}:${promptText.trim()}`).digest("hex");
-		duplicate = readHookState<{ fp: string }>("turn", scope)?.fp === fp;
-		if (!duplicate) writeHookState("turn", scope, { fp });
+		const key = `${paths.home}\0${scope}`;
+		if (harness === "agy" || harness === "hermes") duplicate = readHookState<{ fp: string }>("turn", key)?.fp === fp;
+		if (!duplicate) {
+			const digest = identifyPrompt(scope, promptText)?.digest;
+			writeHookState("turn", key, { fp, digest, at: Date.now() });
+		}
 	}
 
 	if (!duplicate) {
@@ -879,6 +834,11 @@ async function main(): Promise<void> {
 		return;
 	}
 
+	if (isWorkerRole() && (
+		["lock", "unlock", "migrate", "pack", "digest"].includes(cmd) ||
+		(cmd === "dream" && getFlagBool(flags, "mark-done"))
+	)) fail("只读执行窗格不能执行该写入操作。");
+
 	const config = loadClueConfig(getFlagStr(flags, "home"));
 	const paths = ensureClueStorage(config);
 	const cwd = getFlagStr(flags, "cwd") ?? process.cwd();
@@ -906,7 +866,7 @@ async function main(): Promise<void> {
 		case "status": {
 			const health = evaluateMemoryHealth(config, paths);
 			const tampering = detectUnauthorizedChanges(paths.home);
-			const brief = getProjectBrief(paths.briefsPath, projectKey);
+			const brief = getProjectBrief(paths.briefsPath, projectKey, projectKey === identity.projectKey ? { config, cwd } : undefined);
 			const commits = getRecentMemoryCommits(paths.home, 5);
 			if (json) {
 				console.log(
@@ -1305,6 +1265,7 @@ async function main(): Promise<void> {
 			const allProjects = getFlagBool(flags, "all-projects");
 			const hits = recallSessions(paths.recallDbPath, {
 				query,
+				currentPrompt: currentHookPrompt(paths.home, invoker.harness, invoker.session),
 				harness: harnessFlag,
 				project: getFlagStr(flags, "project")?.trim().toLowerCase() ?? projectKey,
 				allProjects,

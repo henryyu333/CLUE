@@ -94,11 +94,35 @@ if (appendedEntries.filter(e => e.customType === "clue-receipt").length !== 1) t
 const recalled = await tools.get("memory_recall")!.execute("test", { query: "nodezstduniquemarker", allProjects: true, includeNoise: true }, undefined, undefined, ctx);
 if (!recalled.content[0]!.text.includes("nodezstduniquemarker")) throw new Error("memory_recall failed");
 
+const mainToolCount = tools.size;
+for (const harness of ["pi", "omp"]) {
+	const bundled = await load(join(repoRoot, "dist", "generated", `clue-extension-${harness}.js`));
+	const folder = join(home, `.${harness}`, "agent", "sessions", "sandbox");
+	mkdirSync(folder, { recursive: true });
+	const prompt = "nativecurrent uniquequestion";
+	writeFileSync(join(folder, "2026-12-15T12-00-00.jsonl"), [
+		JSON.stringify({ type: "session", id: "active", cwd: sandbox }),
+		...["nativecurrent earlier", prompt].map(content => JSON.stringify({ type: "message", message: { role: "user", content } })),
+	].join("\n"));
+	process.env.CLUE_ROLE = "worker";
+	tools.clear();
+	events.clear();
+	bundled.default(host);
+	if (tools.has("memory_remember") || tools.has("memory_brief")) throw new Error(`${harness}: worker exposed a writer`);
+	const current = { ...ctx, sessionManager: { getSessionId: () => "active" } };
+	events.get("session_start")?.({}, current);
+	events.get("before_agent_start")?.({ prompt, systemPrompt: "base" }, current);
+	const hits = await tools.get("memory_recall")!.execute("test", {
+		query: "nativecurrent", harness, includeNoise: true, allProjects: true,
+	}, undefined, undefined, current);
+	if (!hits.content[0]!.text.includes("nativecurrent earlier")) throw new Error(`${harness}: current prompt displaced history`);
+}
+
 console.log(JSON.stringify({
 	runtime: "node",
 	memoryWrite: write.message,
 	recall: hits.length,
-	tools: tools.size,
+	tools: mainToolCount,
 	bootInjected: true,
 	receiptEntries: receiptEntries.length,
 	receiptContent,

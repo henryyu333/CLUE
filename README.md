@@ -77,6 +77,8 @@ Start a new session in your AI tool and talk naturally:
 - “Update this project's checkpoint to…”
 - “Export a portable memory bundle.”
 
+Use a direct request such as “Remember…” or “clue dream” for a memory action prompt. Startup omits brief fields owned by a project workflow. When Clue can identify the current session and question, recall skips that question; `clue show` still includes it.
+
 Useful commands:
 
 ```bash

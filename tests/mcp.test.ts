@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { commitMemoryGit, ensureClueStorage, loadClueConfig, readMemories, rememberMemory } from "../src/core/index.ts";
+import { commitMemoryGit, ensureClueStorage, loadClueConfig, readBriefStore, readMemories, rememberMemory } from "../src/core/index.ts";
 import { handleMcpRequest, type McpRuntimeContext } from "../src/mcp/server.ts";
 import { recallSessions } from "../src/recall/index.ts";
 
@@ -108,8 +108,8 @@ describe("clue stdio MCP server (v0.9)", () => {
 		}
 	});
 
-	test("read-only worker hides write tools and rejects memory_remember", () => {
-		const { ctx, cleanup } = makeTempEnv();
+	test("worker hides write tools and rejects direct memory and brief calls", () => {
+		const { paths, ctx, cleanup } = makeTempEnv();
 		const prev = process.env.CLUE_ROLE;
 		process.env.CLUE_ROLE = "worker";
 		try {
@@ -135,6 +135,13 @@ describe("clue stdio MCP server (v0.9)", () => {
 				ctx,
 			);
 			expect((blocked?.result as { isError?: boolean }).isError).toBe(true);
+			const brief = handleMcpRequest({
+				jsonrpc: "2.0", id: 3, method: "tools/call",
+				params: { name: "memory_brief", arguments: { project: "demo", goal: "blocked" } },
+			}, { ...ctx, profile: "compact" });
+			expect(toolTextOf(brief)).toContain("只读");
+			expect(readMemories(paths)).toEqual([]);
+			expect(readBriefStore(paths.briefsPath)).toEqual({});
 		} finally {
 			if (prev === undefined) delete process.env.CLUE_ROLE;
 			else process.env.CLUE_ROLE = prev;

@@ -3,6 +3,7 @@ import { isWorkerRole, type BriefSlot, type ClueConfig, type CluePaths, type Inv
 import { commitMemoryGitStrict, detectUnauthorizedChanges, resetMemoryGitIndex } from "./git.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import { charCount, cleanLine, normalizeScope } from "./text.ts";
+import { skippedBriefSlots } from "./project.ts";
 import { scanMemoryContent } from "./security.ts";
 
 /**
@@ -48,10 +49,18 @@ export function readBriefStore(briefsPath: string): BriefStore {
 	}
 }
 
-export function getProjectBrief(briefsPath: string, projectKey: string | null): ProjectBrief | null {
+export function getProjectBrief(
+	briefsPath: string,
+	projectKey: string | null,
+	workspace?: { config: ClueConfig; cwd: string },
+): ProjectBrief | null {
 	if (!projectKey) return null;
 	const store = readBriefStore(briefsPath);
-	return store[normalizeScope(projectKey, "")] ?? null;
+	const brief = store[normalizeScope(projectKey, "")] ?? null;
+	if (!brief || !workspace) return brief;
+	// Filter only this read; removing the workflow marker restores the stored fields.
+	for (const slot of skippedBriefSlots(workspace.config, workspace.cwd)) brief[slot] = "";
+	return brief.goal || brief.checkpoint ? brief : null;
 }
 
 export function formatProjectBrief(brief: ProjectBrief): string {

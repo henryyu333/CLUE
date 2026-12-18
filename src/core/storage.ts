@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { GITIGNORE_LINES, getCluePaths, type ClueConfig, type CluePaths } from "./config.ts";
+import { GITIGNORE_LINES, getCluePaths, isWorkerRole, type ClueConfig, type CluePaths } from "./config.ts";
 import { commitMemoryGitStrict, ensureMemoryGit, TRUTH_FILENAMES } from "./git.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import { migrateToUnifiedStore } from "./migrate.ts";
@@ -40,6 +40,13 @@ function needsGitignoreUpdate(path: string): boolean {
 
 export function ensureClueStorage(config: ClueConfig): CluePaths {
 	const paths = getCluePaths(config.home);
+	// A worker must not initialize truth files or auto-migrate an older store, even on reads.
+	if (isWorkerRole()) {
+		if (!existsSync(paths.memoriesPath) || !existsSync(paths.briefsPath)) {
+			throw new Error("只读执行窗格不能初始化或迁移记忆库，请先在主会话完成初始化。");
+		}
+		return paths;
+	}
 	mkdirSync(config.home, { recursive: true });
 
 	if (!existsSync(paths.memoriesPath) && hasLegacyStore(paths)) {

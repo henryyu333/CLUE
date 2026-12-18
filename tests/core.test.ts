@@ -232,6 +232,12 @@ describe("unified memory direct write, protection & undo (1.A)", () => {
 				rememberMemory(config, paths, { kind: "decision", title: "t", body: "b" }, { invoker: INV }).ok,
 			).toBe(false);
 			expect(updateProjectBrief(config, paths, { project: "clue", goal: "g" }, { defaultProject: "clue", invoker: INV }).ok).toBe(false);
+			const legacy = join(paths.home, "legacy");
+			mkdirSync(legacy);
+			writeFileSync(join(legacy, "PROFILE.md"), "# Preferences\n- Keep history\n");
+			expect(() => ensureClueStorage(loadClueConfig(legacy))).toThrow("只读");
+			expect(existsSync(join(legacy, "memories.jsonl"))).toBe(false);
+			expect(existsSync(join(legacy, "briefs.json"))).toBe(false);
 		} finally {
 			if (prev === undefined) delete process.env.CLUE_ROLE;
 			else process.env.CLUE_ROLE = prev;
@@ -241,6 +247,30 @@ describe("unified memory direct write, protection & undo (1.A)", () => {
 });
 
 describe("slim 2-slot project brief (2.A)", () => {
+	test("boot only shows fields still owned by clue and never rewrites the stored brief", () => {
+		const { config, paths, cleanup } = makeTempStore();
+		try {
+			const cwd = join(paths.home, "workspace", "demo");
+			mkdirSync(cwd, { recursive: true });
+			const project = resolveProjectIdentity(cwd).projectKey!;
+			const result = updateProjectBrief(config, paths, { project, goal: "keep-goal", checkpoint: "old-checkpoint" }, { defaultProject: project, invoker: INV });
+			expect(result.ok).toBe(true);
+			const boot = (...briefSkipSlots: ("goal" | "checkpoint")[]) => buildBootSnapshot({
+				...config, projectWorkflows: [{ name: "external", detectFile: "STATUS.md", briefSkipSlots }],
+			}, paths, cwd).block;
+			expect(boot("checkpoint")).toContain("old-checkpoint");
+			writeFileSync(join(cwd, "STATUS.md"), "external");
+			expect(boot("checkpoint")).toContain("keep-goal");
+			expect(boot("checkpoint")).not.toContain("old-checkpoint");
+			expect(boot("goal")).not.toContain("keep-goal");
+			expect(boot("goal")).toContain("old-checkpoint");
+			expect(boot("goal", "checkpoint")).not.toContain("## BRIEF");
+			expect(getProjectBrief(paths.briefsPath, project)).toEqual(result.brief!);
+		} finally {
+			cleanup();
+		}
+	});
+
 	test("updates goal & checkpoint partially and respects workflow-owned slots", () => {
 		const repo = mkdtempSync(join(tmpdir(), "clue-repo-"));
 		mkdirSync(join(repo, "notes"), { recursive: true });
@@ -372,6 +402,27 @@ describe("progressive disclosure boot index, search & slim flashback", () => {
 });
 
 describe("tightened prompt intent detection", () => {
+	test("only explicit memory commands produce edit or tidy notices", () => {
+		const { config, paths, cleanup } = makeTempStore();
+		try {
+			const notice = (prompt: string) => buildTurnNotice(config, paths, prompt, paths.home);
+			for (const text of ["他可能记进去了", "我不希望他把这些东西记进去", "如果你记住这个会怎样？",
+				"讨论一下记忆体检", "把这个功能放进做梦整理", "做梦整理系统里面怎么做", "记忆体检的触发条件",
+				"他说“帮我记进去”", "不要整理一下记忆", "记进去了", "整理一下记忆？", "记住了吗？",
+				"I remember the old version", "explain clue dream"]) {
+				expect(notice(text)).toBeNull();
+			}
+			for (const text of ["帮我记进去", "请把这条写进记忆", "记住：代码缩进用 Tab", "撤掉 #12", "Please remember this"]) {
+				expect(notice(text)).toContain("【clue 记忆操作】");
+			}
+			for (const text of ["整理一下记忆", "帮我做一次记忆体检", "做梦整理", "clue dream"]) {
+				expect(notice(text)).toContain("【clue 记忆体检与整理】");
+			}
+		} finally {
+			cleanup();
+		}
+	});
+
 	test("triggers on genuine wrap-up commands and ignores discussing wrap-up", () => {
 		expect(classifyPromptIntent("收尾").isWrapUp).toBe(true);
 		expect(classifyPromptIntent("今天先收工吧").isWrapUp).toBe(true);
