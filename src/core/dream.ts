@@ -18,6 +18,7 @@ import {
 	type MemoryBatchResult,
 	type MemoryWithStats,
 } from "./memory.ts";
+import { REVIEW_SIGNAL_LABEL, type ReviewSignal } from "./review-signals.ts";
 
 export interface DreamPlanAction {
 	index: number;
@@ -34,6 +35,8 @@ export interface DreamPlan {
 	schemaVersion: 2;
 	health: MemoryHealthReport;
 	actions: DreamPlanAction[];
+	/** Advisory evidence for manual review only; excluded from `actions`. */
+	reviewSignals: ReviewSignal[];
 	unreviewedSessions: RecentSessionAnchor[];
 }
 
@@ -131,6 +134,7 @@ export function buildDreamPlan(config: ClueConfig, paths: CluePaths, opts: Healt
 		schemaVersion: 2,
 		health,
 		actions,
+		reviewSignals: m.reviewSignals,
 		unreviewedSessions,
 	};
 }
@@ -208,7 +212,7 @@ export function buildDreamPacket(
 		"整理方案应由用户确认后再执行。",
 		`活跃记忆：${m.totalActive} 条（偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived}）`,
 		`置顶核心预算：${globalPart.pinnedCharsUsed}/${config.limits.bootCoreChars} 字${globalPart.pinnedOverflow > 0 ? `（⚠️ ${globalPart.pinnedOverflow} 条置顶被挤出 CORE，建议把工作流细节请出核心区，并列清单供用户手动 unpin/精简）` : "（正常）"}`,
-		`主动查阅累计：${m.totalHits} 次 | 距上次整理：${m.daysSinceDream === null ? "从未" : `${m.daysSinceDream} 天`} / ${m.writesSinceDream} 次提交`,
+		`查阅权重计数（含旧记录）：${m.totalHits} | 距上次整理：${m.daysSinceDream === null ? "从未" : `${m.daysSinceDream} 天`} / ${m.writesSinceDream} 次提交`,
 		"",
 		"【整理原则】",
 		"1. 置顶（📌）条目受系统锁死保护，AI 绝不直接改动；若核心区超额，只列精简/降级建议供用户手动放行。",
@@ -262,6 +266,27 @@ export function buildDreamPacket(
 			`--- 断链与路径漂移检查 (${m.brokenLinks.length} 处，建议核对原话或修正路径) ---`,
 			...m.brokenLinks.slice(0, 15).map(b => `- #${b.id}「${b.title}」[${b.kind}] ${b.target} — ${b.detail}`),
 		);
+	}
+
+	if (m.reviewSignals.length > 0) {
+		out.push(
+			"",
+			`--- 需人工复核的版本/实现变化与流程表述 (${m.reviewSignals.length} 条，仅供复核，不参与自动整理) ---`,
+		);
+		for (const s of m.reviewSignals) {
+			out.push(`- [${REVIEW_SIGNAL_LABEL[s.type]}] #${s.id} [${MEMORY_KIND_LABEL[s.kind]} · ${s.scope}]「${s.title}」— ${s.reason}`);
+			for (const e of s.evidence.slice(0, 4)) {
+				const meta = [
+					e.source,
+					e.path,
+					e.role,
+					e.sessionId ? `${e.sessionId}#${e.seq ?? ""}` : "",
+				]
+					.filter(Boolean)
+					.join(" ");
+				out.push(`    证据（${meta}）：${e.detail}`);
+			}
+		}
 	}
 
 	if (m.conflictCandidates.length > 0) {

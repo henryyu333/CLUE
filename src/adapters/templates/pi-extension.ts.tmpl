@@ -246,7 +246,7 @@ export default function clueMemory(pi: HostApi) {
 			const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const content =
 				sub === "dream"
-					? buildDreamPacket(config, paths)
+					? buildDreamPacket(config, paths, { cwd: ctx.cwd, projectKey: proj })
 					: sub === "receipt"
 						? renderReceiptText(buildReceiptData(paths, { project: proj, session: sessionId(ctx) || undefined }))
 						: buildBootSnapshot(config, paths, ctx.cwd).block;
@@ -363,7 +363,7 @@ export default function clueMemory(pi: HostApi) {
 			const identity = resolveProjectIdentity(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const projectKey = params.project?.trim().toLowerCase() || identity.projectKey;
 			const brief = getProjectBrief(paths.briefsPath, projectKey, projectKey === identity.projectKey ? { config, cwd: ctx.cwd } : undefined);
-			const health = evaluateMemoryHealth(config, paths);
+			const health = evaluateMemoryHealth(config, paths, { projectKey, cwd: projectKey === identity.projectKey ? ctx.cwd : undefined });
 			const part = partitionBootMemories(config, paths, projectKey);
 			const m = health.metrics;
 			const out = [

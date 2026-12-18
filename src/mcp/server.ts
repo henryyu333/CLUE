@@ -359,6 +359,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 			inputSchema: {
 				type: "object",
 				properties: {
+					cwd: { type: "string", description: "Project directory for version and file change evidence" },
 					action: { type: "string", enum: ["plan", "apply", "mark_done"], description: 'Default: "plan"' },
 					indices: { type: "array", items: { type: "number" }, description: "1-based action numbers from the plan to apply (omit to apply all)" },
 					operations: {
@@ -548,7 +549,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 
 		case "memory_context": {
 			const brief = getProjectBrief(paths.briefsPath, projectKey, projectKey === identity.projectKey ? { config, cwd } : undefined);
-			const health = evaluateMemoryHealth(config, paths);
+			const health = evaluateMemoryHealth(config, paths, { projectKey, cwd: projectKey === identity.projectKey ? cwd : undefined });
 			const part = partitionBootMemories(config, paths, projectKey);
 			const m = health.metrics;
 			const projectLabel = projectKey
@@ -767,10 +768,11 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_dream": {
+			const workspace = { projectKey, cwd: projectKey === identity.projectKey ? cwd : undefined };
 			const action = asStr(args.action)?.toLowerCase() ?? "plan";
 			if (action === "plan") {
 				if (asBool(args.json)) {
-					const plan = buildDreamPlan(config, paths, { cwd, projectKey });
+					const plan = buildDreamPlan(config, paths, workspace);
 					return toolText(
 						JSON.stringify(
 							{
@@ -784,7 +786,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 						),
 					);
 				}
-				return toolText(buildDreamPacket(config, paths, { full: asBool(args.full), cwd, projectKey }));
+				return toolText(buildDreamPacket(config, paths, { full: asBool(args.full), ...workspace }));
 			}
 			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能执行记忆整理。", true);
 			if (action === "mark_done") {

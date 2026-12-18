@@ -81,6 +81,8 @@ Use a direct request such as “Remember…” or “clue dream” for a memory 
 
 `clue trace --session <id>` shows the recorded startup mode, character count, visible bodies and titles, search matches and direct reads. Missing snapshots are reported as unknown. A read does not imply adoption. `clue boot --format json` previews the current block and its size without changing a recorded session.
 
+Run `clue dream` in a project to review memories that may be out of date: version numbers that no longer match the project's `package.json` (version mismatch), referenced project files changed by later Git commits (implementation changed), and entries that may turn an assistant's one-off steps into standing rules (procedure to review), distinguishing procedures the user explicitly asked for from steps the assistant adopted on its own, with recall evidence. `clue status` and the memory brief show how many of each were found. These findings list reasons and evidence for review only; Clue never rewrites or archives memories based on them, and they are not part of `clue dream --apply`. Only files inside the current project are read, path traversal and symlink escapes are rejected, and recognized secrets are redacted.
+
 Useful commands:
 
 ```bash

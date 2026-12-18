@@ -880,7 +880,7 @@ async function main(): Promise<void> {
 		}
 
 		case "status": {
-			const health = evaluateMemoryHealth(config, paths);
+			const health = evaluateMemoryHealth(config, paths, { projectKey, cwd: projectKey === identity.projectKey ? cwd : undefined });
 			const tampering = detectUnauthorizedChanges(paths.home);
 			const brief = getProjectBrief(paths.briefsPath, projectKey, projectKey === identity.projectKey ? { config, cwd } : undefined);
 			const commits = getRecentMemoryCommits(paths.home, 5);
@@ -1341,6 +1341,7 @@ async function main(): Promise<void> {
 		}
 
 		case "dream": {
+			const workspace = { projectKey, cwd: projectKey === identity.projectKey ? cwd : undefined };
 			if (getFlagBool(flags, "apply")) {
 				const explicitStdin = getFlagBool(flags, "stdin");
 				const stdinObj = explicitStdin ? parseJsonOrNull(await readStdinText(5000, true)) : null;
@@ -1375,7 +1376,7 @@ async function main(): Promise<void> {
 				return;
 			}
 			if (json) {
-				const plan = buildDreamPlan(config, paths, { cwd, projectKey });
+				const plan = buildDreamPlan(config, paths, workspace);
 				console.log(
 					JSON.stringify(
 						{
@@ -1390,7 +1391,7 @@ async function main(): Promise<void> {
 				);
 				return;
 			}
-			console.log(buildDreamPacket(config, paths, { full: getFlagBool(flags, "full"), cwd, projectKey }));
+			console.log(buildDreamPacket(config, paths, { full: getFlagBool(flags, "full"), ...workspace }));
 			return;
 		}
 

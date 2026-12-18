@@ -15,9 +15,11 @@ import {
 	type MemoryKind,
 	type MemoryWithStats,
 } from "./memory.ts";
+import { collectReviewSignals, type ReviewSignal } from "./review-signals.ts";
 import { textSimilarity } from "./text.ts";
 
 export * from "./dream.ts";
+export * from "./review-signals.ts";
 
 export interface ClueMeta {
 	lastDreamAt?: string | null;
@@ -110,6 +112,8 @@ export interface MemoryHealthReport {
 		coldItems: ColdMemoryItem[];
 		promotionCandidates: PromotionCandidate[];
 		misScopedCandidates: MisScopedCandidate[];
+		/** Advisory review evidence only; never drives dream actions or automatic changes. */
+		reviewSignals: ReviewSignal[];
 	};
 }
 
@@ -394,6 +398,7 @@ export function evaluateMemoryHealth(
 
 	const misScopedCandidates = detectMisScopedGlobals(all, active, readBriefStore(paths.briefsPath));
 	const brokenLinks = detectBrokenLinks(all, active, paths, opts);
+	const reviewSignals = collectReviewSignals(paths, active, opts);
 
 	const reasons: string[] = [];
 	if (corruptLines.length > 0) reasons.push(`memories.jsonl 存在 ${corruptLines.length} 行格式损坏`);
@@ -404,6 +409,15 @@ export function evaluateMemoryHealth(
 	if (misScopedCandidates.length > 0) reasons.push(`${misScopedCandidates.length} 条全局记忆疑似属于特定项目`);
 	if (coldItems.length > 0) reasons.push(`${coldItems.length} 条超过 ${baseColdThreshold} 天未命中`);
 	if (promotionCandidates.length > 0) reasons.push(`${promotionCandidates.length} 项跨项目经验可升为全局`);
+	if (reviewSignals.length > 0) {
+		const counts: string[] = [];
+		const byType = new Map<string, number>();
+		for (const s of reviewSignals) byType.set(s.type, (byType.get(s.type) ?? 0) + 1);
+		if (byType.get("version-mismatch")) counts.push(`${byType.get("version-mismatch")} 项版本不一致`);
+		if (byType.get("implementation-change")) counts.push(`${byType.get("implementation-change")} 项实现已变更`);
+		if (byType.get("procedure-requirement")) counts.push(`${byType.get("procedure-requirement")} 项疑似流程表述过强`);
+		reasons.push(`复核提示：${counts.join("、")}（仅列证据，不自动改写）`);
+	}
 	if (writesSinceDream >= config.limits.dreamMaxWrites) reasons.push(`距上次整理已累计 ${writesSinceDream} 次写入`);
 	else if (daysSinceDream !== null && daysSinceDream >= config.limits.dreamMaxDays) {
 		reasons.push(`已 ${daysSinceDream} 天未整理`);
@@ -432,6 +446,7 @@ export function evaluateMemoryHealth(
 			coldItems,
 			promotionCandidates,
 			misScopedCandidates,
+			reviewSignals,
 		},
 	};
 }
