@@ -549,8 +549,10 @@ describe("17-host registry, detection collision rules, and status inspection", (
 					join(appData, "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"),
 				);
 
-				process.env.APPDATA = join(root, "custom-appdata");
-				expect(getAdapterSpec("zed").mcpConfigPath?.(winHome, "win32")).toBe(join(root, "custom-appdata", "Zed", "settings.json"));
+				process.env.APPDATA = join(winHome, "CustomAppData");
+				expect(getAdapterSpec("zed").mcpConfigPath?.(winHome, "win32")).toBe(join(winHome, "CustomAppData", "Zed", "settings.json"));
+				process.env.APPDATA = join(root, "outside-appdata");
+				expect(getAdapterSpec("zed").mcpConfigPath?.(winHome, "win32")).toBe(join(appData, "Zed", "settings.json"));
 				delete process.env.APPDATA;
 
 				const linuxHome = join(root, "linux-home");
@@ -583,9 +585,11 @@ describe("17-host registry, detection collision rules, and status inspection", (
 					"roo",
 				]);
 
-				process.env.XDG_CONFIG_HOME = join(root, "xdg");
-				expect(getAdapterSpec("zed").mcpConfigPath?.(linuxHome, "linux")).toBe(join(root, "xdg", "zed", "settings.json"));
-				expect(getAdapterSpec("goose").mcpConfigPath?.(linuxHome, "linux")).toBe(join(root, "xdg", "goose", "config.yaml"));
+				process.env.XDG_CONFIG_HOME = join(linuxHome, ".xdg");
+				expect(getAdapterSpec("zed").mcpConfigPath?.(linuxHome, "linux")).toBe(join(linuxHome, ".xdg", "zed", "settings.json"));
+				expect(getAdapterSpec("goose").mcpConfigPath?.(linuxHome, "linux")).toBe(join(linuxHome, ".xdg", "goose", "config.yaml"));
+				process.env.XDG_CONFIG_HOME = join(root, "outside-xdg");
+				expect(getAdapterSpec("zed").mcpConfigPath?.(linuxHome, "linux")).toBe(join(linuxHome, ".config", "zed", "settings.json"));
 			} finally {
 				cleanup();
 			}
@@ -1123,7 +1127,7 @@ describe("setup filtering, digest, config & invoker additions", () => {
 				'{\n  // cursor comment\n  "mcpServers": { "other": { "command": "/other" } }\n}\n',
 			);
 			expect(installHarnessAdapter({ target: "cursor", homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: process.platform }).ok).toBe(true);
-			expect(installHarnessAdapter({ target: "zed", homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: "linux" }).ok).toBe(true);
+			expect(installHarnessAdapter({ target: "zed", homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: process.platform }).ok).toBe(true);
 
 			const dry = runCli(["uninstall", "cursor", "--dry-run"], { home, memory, cwd: root });
 			expect(dry.status).toBe(0);
@@ -1136,7 +1140,11 @@ describe("setup filtering, digest, config & invoker additions", () => {
 			expect(cursorCfg.mcpServers.clue).toBeUndefined();
 			expect(cursorCfg.mcpServers.other.command).toBe("/other");
 			expect(readFileSync(join(cursorDir, "mcp.json"), "utf8")).toContain("// cursor comment");
-			expect(JSON.stringify(readJsonObject(join(home, ".config", "zed", "settings.json")))).not.toContain('"clue"');
+			const zedPath =
+				process.platform === "win32"
+					? join(home, "AppData", "Roaming", "Zed", "settings.json")
+					: join(home, ".config", "zed", "settings.json");
+			expect(JSON.stringify(readJsonObject(zedPath))).not.toContain('"clue"');
 			expect(existsSync(join(home, ".agents", "skills", "clue", "SKILL.md"))).toBe(false);
 		} finally {
 			cleanup();

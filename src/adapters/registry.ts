@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { isSameOrSubPath } from "../core/project.ts";
 
 export const ADAPTER_TARGETS = [
 	"agy",
@@ -41,16 +42,23 @@ export interface AdapterSpec {
 	detect: (homeDir: string, platform: string) => boolean;
 }
 
+function scopedEnvDir(envName: string, homeDir: string, platform: string): string | null {
+	const raw = process.env[envName]?.trim();
+	if (!raw) return null;
+	const caseInsensitive = platform === "win32" || process.platform === "win32";
+	return isSameOrSubPath(raw, homeDir, caseInsensitive) ? raw : null;
+}
+
 function xdgConfigDir(homeDir: string, platform: string): string {
 	if (platform !== "win32") {
-		const xdg = process.env.XDG_CONFIG_HOME?.trim();
+		const xdg = scopedEnvDir("XDG_CONFIG_HOME", homeDir, platform);
 		if (xdg) return xdg;
 	}
 	return join(homeDir, ".config");
 }
 
 function roamingAppDataDir(homeDir: string): string {
-	const appData = process.env.APPDATA?.trim();
+	const appData = scopedEnvDir("APPDATA", homeDir, "win32");
 	if (appData) return appData;
 	return join(homeDir, "AppData", "Roaming");
 }

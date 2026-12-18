@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { openSqlite, type SqlDatabase } from "../../core/sqlite.ts";
-import { buildParsedSession, normalizeIsoTimestamp, statSqliteWithWal, walkFiles } from "./common.ts";
+import { buildParsedSession, normalizeIsoTimestamp, scopedEnvDir, statSqliteWithWal, walkFiles } from "./common.ts";
 import type {
 	HarnessLogParser,
 	ParsedSession,
@@ -12,11 +12,11 @@ import type {
 
 function gooseSqlitePaths(homeDir: string): string[] {
 	if (process.platform === "win32") {
-		const appData = process.env.APPDATA?.trim() || join(homeDir, "AppData", "Roaming");
+		const appData = scopedEnvDir("APPDATA", homeDir) || join(homeDir, "AppData", "Roaming");
 		return [join(appData, "Block", "goose", "data", "sessions", "sessions.db")];
 	}
 	const out: string[] = [];
-	const xdgData = process.env.XDG_DATA_HOME?.trim();
+	const xdgData = scopedEnvDir("XDG_DATA_HOME", homeDir);
 	if (xdgData) out.push(join(xdgData, "goose", "sessions", "sessions.db"));
 	out.push(join(homeDir, ".local", "share", "goose", "sessions", "sessions.db"));
 	out.push(join(homeDir, ".config", "goose", "sessions", "sessions.db"));

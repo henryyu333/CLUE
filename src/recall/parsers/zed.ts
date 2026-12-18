@@ -6,6 +6,7 @@ import { zstdDecompressSync } from "../../core/zstd.ts";
 import {
 	buildParsedSession,
 	normalizeIsoTimestamp,
+	scopedEnvDir,
 	statSqliteWithWal,
 } from "./common.ts";
 import type {
@@ -23,13 +24,13 @@ interface RawMessage {
 
 function zedThreadsDbPath(homeDir: string): string {
 	if (process.platform === "win32") {
-		const localAppData = process.env.LOCALAPPDATA?.trim() || join(homeDir, "AppData", "Local");
+		const localAppData = scopedEnvDir("LOCALAPPDATA", homeDir) || join(homeDir, "AppData", "Local");
 		return join(localAppData, "Zed", "threads", "threads.db");
 	}
 	if (process.platform === "darwin") {
 		return join(homeDir, "Library", "Application Support", "Zed", "threads", "threads.db");
 	}
-	const xdgData = process.env.XDG_DATA_HOME?.trim();
+	const xdgData = scopedEnvDir("XDG_DATA_HOME", homeDir);
 	return xdgData ? join(xdgData, "zed", "threads", "threads.db") : join(homeDir, ".local", "share", "zed", "threads", "threads.db");
 }
 

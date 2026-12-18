@@ -5,6 +5,7 @@ import { DEFAULT_WORKSPACE_ROOTS, DEFAULT_WORKTREE_SUFFIXES } from "../../core/c
 import {
 	disambiguateNonGitProjectKey,
 	isHarnessInternalDir,
+	isSameOrSubPath,
 	isWindowsDrivePath,
 	normalizePathForCompare,
 	resolveProjectIdentity,
@@ -263,15 +264,21 @@ export function readLinesFlexible(filePath: string): string[] {
 	return raw.split("\n");
 }
 
+export function scopedEnvDir(envName: string, homeDir: string): string | null {
+	const raw = process.env[envName]?.trim();
+	if (!raw) return null;
+	return isSameOrSubPath(raw, homeDir, process.platform === "win32") ? raw : null;
+}
+
 export function editorGlobalStoragePaths(homeDir: string, apps: readonly string[] = ["Code", "Cursor"]): string[] {
 	if (process.platform === "win32") {
-		const appData = process.env.APPDATA?.trim() || join(homeDir, "AppData", "Roaming");
+		const appData = scopedEnvDir("APPDATA", homeDir) || join(homeDir, "AppData", "Roaming");
 		return apps.map(app => join(appData, app, "User", "globalStorage"));
 	}
 	if (process.platform === "darwin") {
 		return apps.map(app => join(homeDir, "Library", "Application Support", app, "User", "globalStorage"));
 	}
-	const configBase = process.env.XDG_CONFIG_HOME?.trim() || join(homeDir, ".config");
+	const configBase = scopedEnvDir("XDG_CONFIG_HOME", homeDir) || join(homeDir, ".config");
 	return apps.map(app => join(configBase, app, "User", "globalStorage"));
 }
 
