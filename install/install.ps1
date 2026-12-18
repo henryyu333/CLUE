@@ -120,7 +120,7 @@ try {
         if ($LASTEXITCODE -ne 0) {
             Fail "clue setup is incomplete; clue remains installed and active. Fix the reported issue, then run: $Link setup"
         }
-        Write-Output '`clue` 已安装完成！在终端运行 `clue setup` 交互式选择接入方式，或运行 `clue setup --yes` 按推荐一键开箱配置。'
+        Write-Output "clue is installed. Run 'clue setup' in your terminal to choose integrations, or 'clue setup --yes' to apply recommended defaults."
     }
 }
 finally {

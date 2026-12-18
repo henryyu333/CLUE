@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const INSTALLER = resolve(import.meta.dir, "..", "install", "install.sh");
+const PS_INSTALLER = resolve(import.meta.dir, "..", "install", "install.ps1");
 const VERSION = "v0.1.0";
 
 interface FixtureOptions {
@@ -189,5 +190,16 @@ describe.skipIf(process.platform === "win32")("one-command POSIX installer", () 
 			fixture.server.stop(true);
 			rmSync(fixture.root, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("Windows PowerShell installer static invariants", () => {
+	test("install.ps1 stays pure ASCII for PowerShell 5.1 CP936/CP1252 compatibility and gates auto-setup", () => {
+		const content = readFileSync(PS_INSTALLER, "utf8");
+		expect(/^[\x00-\x7F]*$/.test(content)).toBe(true);
+		expect(content).not.toContain("tar.exe");
+		expect(content).toContain("CLUE_AUTO_SETUP");
+		expect(content).toContain("setup --discover");
+		expect(content).toContain("setup --bin $Link --yes");
 	});
 });
