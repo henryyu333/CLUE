@@ -5,7 +5,7 @@ import { parseRelativeDate } from "./search.ts";
 import { extractFileEvents } from "./file-events.ts";
 import { readSqlEvents } from "./sql-events.ts";
 import { openSqlite, type SqlDatabase } from "../core/sqlite.ts";
-import { BUILTIN_RECALL_PARSERS, readLinesFlexible, type SourceUnit } from "./parsers.ts";
+import { BUILTIN_RECALL_PARSERS, readAgyTranscriptLines, readLinesFlexible, type SourceUnit } from "./parsers.ts";
 import type { ObservedSession } from "./observations.ts";
 import { formatErrorHistory, queryErrorHistory } from "./recurrence.ts";
 
@@ -91,7 +91,8 @@ export function* observedSessions(dbPath: string, scope: EvidenceScope, warnings
 					}
 					events = readSqlEvents(connection, row.harness, row.id);
 				} else {
-					events = extractFileEvents(row.harness, readLinesFlexible(source.path));
+					const lines = row.harness === "agy" ? readAgyTranscriptLines(source.path) : readLinesFlexible(source.path);
+					events = extractFileEvents(row.harness, lines);
 				}
 			} catch {
 				unreadable++;

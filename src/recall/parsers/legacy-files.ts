@@ -1,11 +1,11 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { discoverAgyUnits, parseAgyUnit } from "./agy.ts";
 import {
 	cleanMessageText,
 	deriveProjectFromPath,
 	extractTextFromContent,
-	inferProjectFromMentions,
 	isTempDirectory,
 	isTempEncodedDirName,
 	makeAnchorExcerpt,
@@ -40,27 +40,15 @@ export function discoverFileSources(homeDir = homedir(), filterHarness?: RecallH
 	};
 
 	if (!filterHarness || filterHarness === "agy") {
-		// AGY isolates storage by client mode. Prefer the full transcript and the current
-		// CLI/ACP copies when the same conversation UUID exists in more than one mode.
-		const sessions = new Map<string, { path: string; priority: number }>();
-		for (const [priority, mode] of ["antigravity-cli", "antigravity-acp", "antigravity"].entries()) {
-			const brainDir = join(homeDir, ".gemini", mode, "brain");
-			if (!existsSync(brainDir)) continue;
-			try {
-				for (const ent of readdirSync(brainDir, { withFileTypes: true })) {
-					if (!ent.isDirectory()) continue;
-					const logsDir = join(brainDir, ent.name, ".system_generated", "logs");
-					const full = join(logsDir, "transcript_full.jsonl");
-					const path = existsSync(full) ? full : join(logsDir, "transcript.jsonl");
-					if (!existsSync(path)) continue;
-					const current = sessions.get(ent.name);
-					if (!current || priority < current.priority) sessions.set(ent.name, { path, priority });
-				}
-			} catch {
-				// ignore unreadable mode directories
-			}
+		for (const unit of discoverAgyUnits(homeDir)) {
+			files.push({
+				sourceKey: unit.sourceKey,
+				harness: unit.harness,
+				path: unit.path,
+				mtimeMs: unit.mtimeMs,
+				sizeBytes: unit.sizeBytes,
+			});
 		}
-		for (const { path } of sessions.values()) pushFile("agy", path);
 	}
 
 	if (!filterHarness || filterHarness === "claude") {
@@ -98,6 +86,9 @@ export function parseFileSession(
 	file: DiscoveredFile,
 	opts?: ProjectDerivationOptions,
 ): ParsedSession | null {
+	if (file.harness === "agy") {
+		return parseAgyUnit(file, opts).sessions[0] ?? null;
+	}
 	let lines: string[];
 	try {
 		lines = readLinesFlexible(file.path);
@@ -129,27 +120,7 @@ export function parseFileSession(
 		messages.push({ seq: messages.length + 1, role, ts: ts || "", content: text });
 	};
 
-	if (file.harness === "agy") {
-		const parts = file.path.split(/[/\\]+/);
-		const brainIdx = parts.lastIndexOf("brain");
-		sessionId = `agy:${brainIdx >= 0 && parts[brainIdx + 1] ? parts[brainIdx + 1] : basename(file.path)}`;
-		for (const line of lines) {
-			if (!line.trim()) continue;
-			let obj: Record<string, unknown>;
-			try {
-				obj = JSON.parse(line) as Record<string, unknown>;
-			} catch {
-				continue;
-			}
-			const type = String(obj.type ?? "");
-			const ts = String(obj.created_at ?? "");
-			if (type === "USER_INPUT" && obj.source === "USER_EXPLICIT") {
-				recordMsg("user", String(obj.content ?? ""), ts);
-			} else if (type === "PLANNER_RESPONSE" && typeof obj.content === "string" && obj.content.trim()) {
-				recordMsg("assistant", obj.content, ts);
-			}
-		}
-	} else if (file.harness === "claude") {
+	if (file.harness === "claude") {
 		sessionId = `claude:${basename(file.path, ".jsonl")}`;
 		cwd = basename(join(file.path, ".."));
 		for (const line of lines) {
@@ -236,17 +207,14 @@ export function parseFileSession(
 		sourceKey: file.sourceKey,
 		id: sessionId,
 		harness: file.harness,
-		project:
-			file.harness === "agy" && !cwd
-				? inferProjectFromMentions(messages, opts)
-				: deriveProjectFromPath(
-						cwd || basename(join(file.path, "..")),
-						opts?.worktreeSuffixes,
-						opts?.workspaceRoots,
-						opts?.projectAliases,
-						opts?.projectCache,
-						opts?.homeDir,
-					),
+		project: deriveProjectFromPath(
+			cwd || basename(join(file.path, "..")),
+			opts?.worktreeSuffixes,
+			opts?.workspaceRoots,
+			opts?.projectAliases,
+			opts?.projectCache,
+			opts?.homeDir,
+		),
 		cwd,
 		title: title || basename(file.path),
 		firstUserMsg,
@@ -261,7 +229,7 @@ export function parseFileSession(
 	};
 }
 
-function legacyFileParser(harness: "agy" | "claude" | "codex" | "omp" | "pi"): HarnessLogParser {
+function legacyFileParser(harness: "claude" | "codex" | "omp" | "pi"): HarnessLogParser {
 	return {
 		name: harness,
 		discover(homeDir, opts) {
@@ -275,7 +243,6 @@ function legacyFileParser(harness: "agy" | "claude" | "codex" | "omp" | "pi"): H
 }
 
 export const legacyFileParsers: readonly HarnessLogParser[] = [
-	legacyFileParser("agy"),
 	legacyFileParser("claude"),
 	legacyFileParser("codex"),
 	legacyFileParser("omp"),

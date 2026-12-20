@@ -1,5 +1,6 @@
 import { makeObservation, type ToolObservation } from "./observations.ts";
-import { cleanMessageText, extractTextFromContent } from "./parsers/common.ts";
+import { stripAgyToolOutputHeader } from "./parsers/agy.ts";
+import { cleanMessageText, extractAgyUserText, extractTextFromContent } from "./parsers/common.ts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -36,7 +37,6 @@ const AGY_ERROR_STATUSES: Record<string, true> = {
 	CANCELED: true,
 	INTERRUPTED: true,
 };
-const AGY_HEADER = /^(?:Step Id: \d+\n)?Created At: [^\n]*\n(?:Completed At: [^\n]*\n)?/;
 
 function asObject(value: unknown): JsonObject | null {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : null;
@@ -432,7 +432,7 @@ function extractAgyEvents(lines: readonly string[]): ToolObservation[] {
 		const type = String(obj.type ?? "");
 		const ts = isoTime(obj.created_at);
 		if (type === "USER_INPUT" && obj.source === "USER_EXPLICIT") {
-			if (cleanMessageText(String(obj.content ?? ""))) msgCount++;
+			if (cleanMessageText(extractAgyUserText(String(obj.content ?? "")))) msgCount++;
 			continue;
 		}
 		if (type === "PLANNER_RESPONSE") {
@@ -474,7 +474,7 @@ function extractAgyEvents(lines: readonly string[]): ToolObservation[] {
 		const status = typeof obj.status === "string" ? obj.status : "";
 		const errorText = typeof obj.error === "string" ? obj.error.trim() : "";
 		const failed = AGY_ERROR_STATUSES[status] === true || errorText.length > 0;
-		const content = typeof obj.content === "string" ? obj.content.replace(AGY_HEADER, "") : "";
+		const content = typeof obj.content === "string" ? stripAgyToolOutputHeader(obj.content) : "";
 		const output = [content, errorText].filter(Boolean).join("\n");
 		const exitCode = intField(obj, ["exit_code", "exitCode"]);
 		pushEvent(

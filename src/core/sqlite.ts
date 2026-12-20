@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 
 export type SqlValue = string | number | bigint | null | Uint8Array;
 
@@ -185,4 +186,47 @@ export const Database: SqliteConstructor = loadSqlite();
 /** Single Node+Bun-safe SQLite opener used by recall/log parsers. */
 export function openSqlite(path: string, options?: SqliteOpenOptions): SqlDatabase {
 	return new Database(path, options);
+}
+
+/**
+ * Open an external SQLite database strictly read-only without mutating the source directory.
+ * Falls back to SQLite URI `?immutable=1` when a WAL-mode database has no `-shm` file on disk
+ * (which otherwise throws `SQLITE_CANTOPEN` under `bun:sqlite` read-only opens).
+ */
+export function openSqliteReadOnlySafe(dbPath: string): SqlDatabase {
+	if (!existsSync(dbPath)) {
+		throw new Error(`SQLite database does not exist: ${dbPath}`);
+	}
+	try {
+		const db = openSqlite(dbPath, { readonly: true });
+		try {
+			db.exec("PRAGMA busy_timeout = 3000;");
+			db.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
+			return db;
+		} catch (innerErr) {
+			try {
+				db.close();
+			} catch {
+				// ignore close errors
+			}
+			throw innerErr;
+		}
+	} catch (firstErr) {
+		const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+		const isWalReadonlyOpenIssue = /unable to open|SQLITE_CANTOPEN|readonly/i.test(msg);
+		if (!isWalReadonlyOpenIssue) throw firstErr;
+		const uri = `${pathToFileURL(dbPath).href}?immutable=1`;
+		const db = openSqlite(uri, { readonly: true });
+		try {
+			db.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
+			return db;
+		} catch (uriErr) {
+			try {
+				db.close();
+			} catch {
+				// ignore close errors
+			}
+			throw uriErr;
+		}
+	}
 }

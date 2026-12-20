@@ -228,6 +228,10 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 					offset: { type: "number" },
 					limit: { type: "number" },
 					full: { type: "boolean" },
+					includeTools: {
+						type: "boolean",
+						description: "On explicit request only: read paired tool calls, statuses, and errors on demand from local raw logs without indexing them (default false).",
+					},
 				},
 				required: ["sessionId"],
 			},
@@ -634,6 +638,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				offset: asNum(args.offset),
 				limit: asNum(args.limit),
 				full: asBool(args.full),
+				includeTools: asBool(args.includeTools),
 			};
 			let res = showSessionWindow(paths.recallDbPath, showOpts);
 			const crossProjectDenied = !res.ok && res.message.includes("属于其他项目");

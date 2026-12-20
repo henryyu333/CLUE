@@ -458,6 +458,7 @@ export default function clueMemory(pi: HostApi) {
 			offset: z.number().optional(),
 			limit: z.number().optional(),
 			full: z.boolean().optional(),
+			includeTools: z.boolean().optional(),
 		}),
 		async execute(
 			_id: string,
@@ -469,6 +470,7 @@ export default function clueMemory(pi: HostApi) {
 				offset?: number;
 				limit?: number;
 				full?: boolean;
+				includeTools?: boolean;
 			},
 			_s: unknown,
 			_u: unknown,
@@ -491,6 +493,7 @@ export default function clueMemory(pi: HostApi) {
 				offset: params.offset,
 				limit: params.limit,
 				full: params.full === true,
+				includeTools: params.includeTools === true,
 			});
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},

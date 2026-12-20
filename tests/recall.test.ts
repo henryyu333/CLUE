@@ -407,7 +407,7 @@ describe("cross-harness recall & redaction", () => {
 		const ftsCount = (db.query("SELECT COUNT(*) AS n FROM chunks_fts").get() as { n: number }).n;
 		const schemaVer = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
 		db.close();
-		expect(schemaVer).toBe(3);
+		expect(schemaVer).toBe(4);
 		expect(chunkCount).toBeGreaterThanOrEqual(2);
 		expect(ftsCount).toBe(chunkCount);
 

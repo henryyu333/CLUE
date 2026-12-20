@@ -1,5 +1,6 @@
 export * from "./parsers/types.ts";
 export * from "./parsers/common.ts";
+export * from "./parsers/agy.ts";
 export * from "./parsers/legacy-files.ts";
 export * from "./parsers/opencode.ts";
 export * from "./parsers/hermes.ts";

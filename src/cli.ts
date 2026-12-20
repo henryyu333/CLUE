@@ -121,6 +121,7 @@ const PURE_BOOLEAN_FLAGS = new Set([
 	"quiet",
 	"all-projects",
 	"full",
+	"include-tools",
 	"apply",
 	"mark-done",
 	"include-all-recall",
@@ -302,7 +303,7 @@ Read:
   clue brief [--project <key>] [--json]
   clue recall "<query>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--all]
   clue recall --error "<error text>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--json]
-  clue show <id-prefix> [--around <seq>] [--window 4] [--full]
+  clue show <id-prefix> [--around <seq>] [--window 4] [--full] [--include-tools]
   clue index [--harness <name>] [--rebuild] | clue sources
   clue dream [--full] [--all-projects] [--mark-done] [--json] | clue export [--project <key>] | clue log [--limit n]
   clue pack [--out <file.cluepack.gz>] [--include-all-recall] [--no-config] [--json]
@@ -1327,7 +1328,7 @@ async function main(): Promise<void> {
 
 		case "show": {
 			const idPrefix = positionals[1]?.trim() ?? "";
-			if (!idPrefix) fail("用法：clue show <session-id-prefix> [--around <seq>] [--window 4] [--all-projects] [--full]");
+			if (!idPrefix) fail("用法：clue show <session-id-prefix> [--around <seq>] [--window 4] [--all-projects] [--full] [--include-tools]");
 			if (!getFlagBool(flags, "no-refresh")) {
 				indexRecallSessions(paths.recallDbPath, {
 					lockPath: paths.recallLockPath,
@@ -1347,6 +1348,7 @@ async function main(): Promise<void> {
 				offset: num("offset"),
 				limit: num("limit"),
 				full: getFlagBool(flags, "full"),
+				includeTools: getFlagBool(flags, "include-tools"),
 			});
 			if (!res.ok) fail(res.message);
 			console.log(json ? JSON.stringify({ session: res.session, messages: res.messages }, null, 2) : res.message);

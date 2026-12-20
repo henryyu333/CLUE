@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { withMemoryLock } from "../core/lock.ts";
 import { redactSecrets } from "../core/security.ts";
+import { tokenizeTextForIndex } from "../core/text.ts";
 import { insertMessageWithChunks, openRecallDb, openRecallDbForRead } from "./db.ts";
 
 export interface BundledRecallMessage {
@@ -149,13 +150,14 @@ export function importBundledSessions(
 			const existingMsgsStmt = db.query("SELECT seq, role, ts, content FROM messages WHERE session_id = ? ORDER BY seq ASC");
 			const deleteOldMsgs = db.query("DELETE FROM messages WHERE session_id = ?");
 			const upsertSession = db.query(
-				`INSERT INTO sessions (id, source_key, harness, project, cwd, title, first_user_msg, last_user_msg, source_path, started_at, updated_at, is_noise, msg_count)
-				 VALUES (?, ?, ?, ?, '', ?, ?, ?, 'bundle:imported', ?, ?, 0, ?)
+				`INSERT INTO sessions (id, source_key, harness, project, cwd, title, first_user_msg, last_user_msg, source_path, started_at, updated_at, is_noise, msg_count, title_search_tokens)
+				 VALUES (?, ?, ?, ?, '', ?, ?, ?, 'bundle:imported', ?, ?, 0, ?, ?)
 				 ON CONFLICT(id) DO UPDATE SET
 				   project=excluded.project, title=excluded.title,
 				   first_user_msg=excluded.first_user_msg, last_user_msg=excluded.last_user_msg,
 				   started_at=excluded.started_at, updated_at=excluded.updated_at,
-				   msg_count=excluded.msg_count`,
+				   msg_count=excluded.msg_count,
+				   title_search_tokens=excluded.title_search_tokens`,
 			);
 
 			let imported = 0;
@@ -215,17 +217,19 @@ export function importBundledSessions(
 					}
 					// ON DELETE CASCADE + chunks_ad trigger automatically remove old chunks and FTS rows.
 					deleteOldMsgs.run(s.id);
+					const safeTitle = redactSecrets(s.title || s.id);
 					upsertSession.run(
 						s.id,
 						`bundle:${s.id}`,
 						s.harness || "imported",
 						(s.project || "global").toLowerCase(),
-						redactSecrets(s.title || s.id),
+						safeTitle,
 						redactSecrets(s.firstUserMsg || s.title || ""),
 						redactSecrets(s.lastUserMsg || ""),
 						s.startedAt || new Date().toISOString(),
 						s.updatedAt || s.startedAt || new Date().toISOString(),
 						cleanedMsgs.length,
+						tokenizeTextForIndex(safeTitle).tokenStream,
 					);
 					for (const m of cleanedMsgs) {
 						insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content);
@@ -262,13 +266,14 @@ export function rollbackBundledSessions(
 			const deleteMsgs = db.query("DELETE FROM messages WHERE session_id = ?");
 			const deleteSession = db.query("DELETE FROM sessions WHERE id = ?");
 			const upsertSession = db.query(
-				`INSERT INTO sessions (id, source_key, harness, project, cwd, title, first_user_msg, last_user_msg, source_path, started_at, updated_at, is_noise, msg_count)
-				 VALUES (?, ?, ?, ?, '', ?, ?, ?, 'bundle:restored', ?, ?, 0, ?)
+				`INSERT INTO sessions (id, source_key, harness, project, cwd, title, first_user_msg, last_user_msg, source_path, started_at, updated_at, is_noise, msg_count, title_search_tokens)
+				 VALUES (?, ?, ?, ?, '', ?, ?, ?, 'bundle:restored', ?, ?, 0, ?, ?)
 				 ON CONFLICT(id) DO UPDATE SET
 				   project=excluded.project, title=excluded.title,
 				   first_user_msg=excluded.first_user_msg, last_user_msg=excluded.last_user_msg,
 				   started_at=excluded.started_at, updated_at=excluded.updated_at,
-				   msg_count=excluded.msg_count`,
+				   msg_count=excluded.msg_count,
+				   title_search_tokens=excluded.title_search_tokens`,
 			);
 			let removed = 0;
 			let restored = 0;
@@ -291,6 +296,7 @@ export function rollbackBundledSessions(
 						s.startedAt,
 						s.updatedAt,
 						s.messages.length,
+						tokenizeTextForIndex(s.title).tokenStream,
 					);
 					for (const m of s.messages) {
 						insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content);

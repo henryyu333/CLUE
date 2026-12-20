@@ -142,7 +142,15 @@ const SPECS: { readonly [K in InstallTarget]: AdapterSpec } = {
 		hostSkillPaths: home => [join(home, ".gemini", "config", "plugins", "clue", "skills", "clue", "SKILL.md")],
 		detect: home => {
 			const geminiDir = join(home, ".gemini");
-			if (existsSync(join(geminiDir, "antigravity")) || existsSync(join(geminiDir, "config", "plugins"))) return true;
+			if (
+				existsSync(join(geminiDir, "antigravity")) ||
+				existsSync(join(geminiDir, "antigravity-cli")) ||
+				existsSync(join(geminiDir, "antigravity-acp")) ||
+				existsSync(join(geminiDir, "antigravity-ide")) ||
+				existsSync(join(geminiDir, "config", "plugins"))
+			) {
+				return true;
+			}
 			return existsSync(geminiDir) && !isGeminiCliDetected(home);
 		},
 	},

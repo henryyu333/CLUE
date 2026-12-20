@@ -1,4 +1,5 @@
 import type { CustomRecallSource } from "../../core/config.ts";
+import { agyParser } from "./agy.ts";
 import { clineParser, rooParser } from "./cline-roo.ts";
 import { getCustomParsers } from "./custom.ts";
 import { cursorParser } from "./cursor.ts";
@@ -11,6 +12,7 @@ import type { HarnessLogParser } from "./types.ts";
 import { zedParser } from "./zed.ts";
 
 export const BUILTIN_RECALL_PARSERS: readonly HarnessLogParser[] = [
+	agyParser,
 	...legacyFileParsers,
 	opencodeParser,
 	hermesParser,

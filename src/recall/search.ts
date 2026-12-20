@@ -9,6 +9,7 @@ import {
 } from "../core/text.ts";
 import { openRecallDbForRead } from "./db.ts";
 import type { RecallHarness } from "./parsers.ts";
+import { loadAgyToolTraces, statAgyTranscriptTarget, type AgyToolTraceEntry } from "./parsers/agy.ts";
 import { cleanMessageText, statSqliteWithWal } from "./parsers/common.ts";
 
 export function identifyPrompt(sessionId: string, text: string) {
@@ -63,6 +64,8 @@ export interface ShowOptions {
 	offset?: number;
 	limit?: number;
 	full?: boolean;
+	/** Explicit opt-in to read paired tool calls & results on demand from local raw logs (default false). */
+	includeTools?: boolean;
 	/** Current project key for privacy fencing; pass `allProjects: true` to inspect another project. */
 	project?: string | null;
 	allProjects?: boolean;
@@ -185,7 +188,13 @@ export function isSessionSourceStale(dbPath: string, session: Record<string, unk
 			current = statSqliteWithWal(sourcePath);
 		} else {
 			const st = statSync(sourcePath);
-			current = { mtimeMs: Math.floor(st.mtimeMs), sizeBytes: st.size };
+			if (st.isDirectory()) {
+				const dirStat = statAgyTranscriptTarget(sourcePath);
+				if (!dirStat) return false;
+				current = { mtimeMs: dirStat.mtimeMs, sizeBytes: dirStat.sizeBytes };
+			} else {
+				current = { mtimeMs: Math.floor(st.mtimeMs), sizeBytes: st.size };
+			}
 		}
 		const db = openRecallDbForRead(dbPath);
 		if (!db) return false;
@@ -356,6 +365,17 @@ interface RawChunkCandidate {
 	bm25Score: number;
 }
 
+interface RawTitleCandidate {
+	sessionId: string;
+	harness: string;
+	project: string;
+	title: string;
+	firstUserMsg: string;
+	updatedAt: string;
+	isNoise: number;
+	bm25Score: number;
+}
+
 export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[] {
 	const db = openRecallDbForRead(dbPath);
 	if (!db) return [];
@@ -366,16 +386,24 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 		const projKey = opts.project?.trim().toLowerCase() ?? "";
 		const whereParts: string[] = [];
 		const filterParams: (string | number)[] = [];
+		const titleWhereParts: string[] = [];
+		const titleFilterParams: (string | number)[] = [];
+		let excludedPromptMsgId: number | null = null;
+		let excludedPromptSessionId = "";
 
 		// Default privacy fence: when scoped to a project, only recall that project + global
 		// unless `allProjects: true` is explicitly passed.
 		if (projKey && projKey !== "global" && !opts.allProjects) {
 			whereParts.push("s.project IN (?, 'global')");
 			filterParams.push(projKey);
+			titleWhereParts.push("s.project IN (?, 'global')");
+			titleFilterParams.push(projKey);
 		}
 		if (opts.harness) {
 			whereParts.push("s.harness = ?");
 			filterParams.push(opts.harness);
+			titleWhereParts.push("s.harness = ?");
+			titleFilterParams.push(opts.harness);
 		}
 		if (opts.role) {
 			whereParts.push("m.role = ?");
@@ -384,13 +412,18 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 		if (sinceIso) {
 			whereParts.push("COALESCE(NULLIF(m.ts, ''), s.updated_at) >= ?");
 			filterParams.push(sinceIso);
+			titleWhereParts.push("s.updated_at >= ?");
+			titleFilterParams.push(sinceIso);
 		}
 		if (untilIso) {
 			whereParts.push("COALESCE(NULLIF(m.ts, ''), s.updated_at) <= ?");
 			filterParams.push(untilIso);
+			titleWhereParts.push("s.updated_at <= ?");
+			titleFilterParams.push(untilIso);
 		}
 		if (!opts.includeNoise) {
 			whereParts.push("s.is_noise = 0");
+			titleWhereParts.push("s.is_noise = 0");
 		}
 		// A session id alone isn't enough: its newest indexed turn may still be an earlier question.
 		if (opts.currentPrompt && opts.role !== "assistant") {
@@ -401,6 +434,8 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			if (latest && createHash("sha256").update(latest.content).digest("hex") === digest) {
 				whereParts.push("m.id <> ?");
 				filterParams.push(latest.id);
+				excludedPromptMsgId = latest.id;
+				excludedPromptSessionId = sessionId;
 			}
 		}
 
@@ -526,6 +561,26 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			}
 		};
 
+		const runTitleFts = (expr: string, rowLimit: number): RawTitleCandidate[] => {
+			if (!expr.trim()) return [];
+			const conds = ["sessions_fts MATCH ?", ...titleWhereParts];
+			const sql = `
+				SELECT s.id as sessionId, s.harness, s.project, s.title,
+				       s.first_user_msg as firstUserMsg, s.updated_at as updatedAt,
+				       s.is_noise as isNoise, bm25(sessions_fts) as bm25Score
+				FROM sessions_fts f
+				JOIN sessions s ON s.rowid = f.rowid
+				WHERE ${conds.join(" AND ")}
+				ORDER BY s.is_noise ASC, bm25(sessions_fts) ASC, s.updated_at DESC
+				LIMIT ?
+			`;
+			try {
+				return db.query(sql).all(expr, ...titleFilterParams, rowLimit) as RawTitleCandidate[];
+			} catch {
+				return [];
+			}
+		};
+
 		// Pass A: Strict FTS5 query (exact CJK bigram phrases + AND within each OR group)
 		const strictGroupExprs: string[] = [];
 		for (const g of parsed.groups) {
@@ -536,10 +591,15 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 		}
 		const strictExpr = strictGroupExprs.join(" OR ");
 		const strictRows = strictExpr ? runChunkFts(strictExpr, Math.max(40, limit * 10)) : [];
+		const strictTitleRows = strictExpr ? runTitleFts(strictExpr, Math.max(20, limit * 4)) : [];
 
 		// Pass B: Relaxed Soft-AND + Prefix + Synonym expansion when Pass A doesn't saturate candidates
-		const strictSessionCount = new Set(strictRows.map(r => r.sessionId)).size;
+		const strictSessionCount = new Set([
+			...strictRows.map(r => r.sessionId),
+			...strictTitleRows.map(r => r.sessionId),
+		]).size;
 		let relaxedRows: RawChunkCandidate[] = [];
+		let relaxedTitleRows: RawTitleCandidate[] = [];
 		if (strictSessionCount < limit * 2) {
 			const allRelaxed: string[] = [];
 			for (const g of parsed.groups) {
@@ -552,6 +612,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 				const relaxedExpr = dedupRelaxed.join(" OR ");
 				if (relaxedExpr !== strictExpr) {
 					relaxedRows = runChunkFts(relaxedExpr, Math.max(60, limit * 14));
+					relaxedTitleRows = runTitleFts(relaxedExpr, Math.max(20, limit * 4));
 				}
 			}
 		}
@@ -646,6 +707,93 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 		ingestPass(strictRows, 1.5);
 		ingestPass(relaxedRows, 0.85);
 
+		// Fuse session-title FTS hits (1 row per session; never multiplies across messages).
+		const repMsgCache = new Map<string, { seq: number; role: string; ts: string; content: string } | null>();
+		const getRepresentativeMsg = (sessionId: string): { seq: number; role: string; ts: string; content: string } | null => {
+			if (repMsgCache.has(sessionId)) return repMsgCache.get(sessionId) ?? null;
+			const conds = ["session_id = ?"];
+			const params: (string | number)[] = [sessionId];
+			if (opts.role) {
+				conds.push("role = ?");
+				params.push(opts.role);
+			}
+			if (excludedPromptMsgId !== null && sessionId === excludedPromptSessionId) {
+				conds.push("id <> ?");
+				params.push(excludedPromptMsgId);
+			}
+			if (sinceIso) {
+				conds.push("COALESCE(NULLIF(ts, ''), ?) >= ?");
+				params.push(sinceIso, sinceIso);
+			}
+			if (untilIso) {
+				conds.push("COALESCE(NULLIF(ts, ''), ?) <= ?");
+				params.push(untilIso, untilIso);
+			}
+			const row = db
+				.query(
+					`SELECT seq, role, ts, content FROM messages
+					 WHERE ${conds.join(" AND ")}
+					 ORDER BY CASE WHEN role = 'user' THEN 0 ELSE 1 END, seq ASC
+					 LIMIT 1`,
+				)
+				.get(...params) as { seq: number; role: string; ts: string; content: string } | null;
+			repMsgCache.set(sessionId, row);
+			return row;
+		};
+
+		const titleBoostedSessions = new Set<string>();
+		const ingestTitlePass = (rows: readonly RawTitleCandidate[], passWeight: number) => {
+			for (let i = 0; i < rows.length; i++) {
+				const row = rows[i]!;
+				if (titleBoostedSessions.has(row.sessionId)) continue;
+				const titleChunkText = row.firstUserMsg ? `[标题命中] ${row.title} | ${row.firstUserMsg}` : `[标题命中] ${row.title}`;
+				const synthetic: RawChunkCandidate = {
+					sessionId: row.sessionId,
+					harness: row.harness,
+					project: row.project,
+					title: row.title,
+					seq: 1,
+					role: opts.role ?? "user",
+					ts: row.updatedAt,
+					isNoise: row.isNoise,
+					chunkContent: row.title,
+					bm25Score: row.bm25Score,
+				};
+				const titleScore = scoreCandidateChunk(synthetic, i, passWeight);
+				if (titleScore < 0) continue;
+
+				const existing = bySession.get(row.sessionId);
+				if (existing) {
+					// Already matched on message content: give a modest title boost without duplicating the session.
+					existing.rrfScore += Math.min(1.0, titleScore * 0.14);
+					titleBoostedSessions.add(row.sessionId);
+					continue;
+				}
+
+				const rep = getRepresentativeMsg(row.sessionId);
+				if (!rep && (opts.role || (excludedPromptMsgId !== null && row.sessionId === excludedPromptSessionId))) {
+					continue;
+				}
+				const candidate: RawChunkCandidate = {
+					...synthetic,
+					seq: rep?.seq ?? 1,
+					role: rep?.role ?? (opts.role ?? "user"),
+					ts: rep?.ts || row.updatedAt,
+					chunkContent: titleChunkText,
+				};
+				bySession.set(row.sessionId, {
+					bestRow: candidate,
+					bestChunkScore: titleScore * 0.92,
+					rrfScore: titleScore * 0.92,
+					matchedChunks: 1,
+				});
+				titleBoostedSessions.add(row.sessionId);
+			}
+		};
+
+		ingestTitlePass(strictTitleRows, 1.35);
+		ingestTitlePass(relaxedTitleRows, 0.75);
+
 		const ranked = [...bySession.values()].sort(
 			(a, b) => b.rrfScore - a.rrfScore || b.bestRow.ts.localeCompare(a.bestRow.ts),
 		);
@@ -666,11 +814,21 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 	}
 }
 
+function formatToolTraceBlock(trace: AgyToolTraceEntry, index: number): string {
+	const header = `[TOOL #${index} ${trace.toolName} | ${trace.status}${trace.ts ? ` @ ${trace.ts.slice(0, 19)}` : ""}]`;
+	const lines = [header];
+	if (trace.argsText) lines.push(`args: ${trace.argsText}`);
+	if (trace.errorText) lines.push(`error: ${trace.errorText}`);
+	if (trace.outputText) lines.push(`output: ${trace.outputText}`);
+	return lines.join("\n");
+}
+
 export function showSessionWindow(dbPath: string, opts: ShowOptions): {
 	ok: boolean;
 	message: string;
 	session?: Record<string, unknown>;
 	messages?: Array<{ seq: number; role: string; ts: string; content: string }>;
+	tools?: AgyToolTraceEntry[];
 } {
 	const db = openRecallDbForRead(dbPath);
 	if (!db) {
@@ -686,6 +844,7 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): {
 			project: string;
 			cwd: string;
 			title: string;
+			source_path: string;
 			started_at: string;
 			updated_at: string;
 			msg_count: number;
@@ -738,17 +897,65 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): {
 			};
 		});
 
-		const header = [
+		let toolsNote = "";
+		let visibleTools: AgyToolTraceEntry[] | undefined;
+		const toolsByAfterSeq = new Map<number, AgyToolTraceEntry[]>();
+
+		if (opts.includeTools) {
+			if (s.harness === "agy") {
+				const loaded = loadAgyToolTraces(s.source_path, { full: opts.full });
+				if (!loaded.ok) {
+					toolsNote = `Tools: 不可用（${loaded.reason ?? "读取失败"}），以下展示对话正文`;
+				} else {
+					const shownSeqs = new Set(capped.map(m => m.seq));
+					const includePreFirst = capped.length > 0 && capped[0]!.seq === 1;
+					const filtered = loaded.traces.filter(
+						t => shownSeqs.has(t.afterSeq) || (includePreFirst && t.afterSeq === 0),
+					);
+					visibleTools = filtered;
+					for (const t of filtered) {
+						const bucket = toolsByAfterSeq.get(t.afterSeq);
+						if (bucket) bucket.push(t);
+						else toolsByAfterSeq.set(t.afterSeq, [t]);
+					}
+					toolsNote = `Tools: ${filtered.length}/${loaded.traces.length} calls (on-demand from raw log)`;
+				}
+			} else {
+				toolsNote = `Tools: 当前仅 AGY 支持按需展开工具记录（harness=${s.harness}），以下展示对话正文`;
+			}
+		}
+
+		const headerLines = [
 			`=== Session ${s.id} ===`,
 			`Harness: ${s.harness} | Project: ${s.project} | Messages: ${s.msg_count} | Updated: ${s.updated_at}`,
 			`Title: ${s.title}`,
+			...(toolsNote ? [toolsNote] : []),
 			"",
-		].join("\n");
-		const body = capped
-			.map(m => `[#${m.seq} ${m.role.toUpperCase()}${m.ts ? ` @ ${m.ts.slice(0, 19)}` : ""}]\n${m.content}`)
-			.join("\n\n---\n\n");
+		];
+		const header = headerLines.join("\n");
 
-		return { ok: true, message: `${header}${body}`, session: s, messages: capped };
+		let toolCounter = 0;
+		const blocks: string[] = [];
+		const preTools = toolsByAfterSeq.get(0);
+		if (preTools && preTools.length > 0) {
+			for (const t of preTools) blocks.push(formatToolTraceBlock(t, ++toolCounter));
+		}
+		for (const m of capped) {
+			blocks.push(`[#${m.seq} ${m.role.toUpperCase()}${m.ts ? ` @ ${m.ts.slice(0, 19)}` : ""}]\n${m.content}`);
+			const afterTools = toolsByAfterSeq.get(m.seq);
+			if (afterTools && afterTools.length > 0) {
+				for (const t of afterTools) blocks.push(formatToolTraceBlock(t, ++toolCounter));
+			}
+		}
+		const body = blocks.join("\n\n---\n\n");
+
+		return {
+			ok: true,
+			message: `${header}${body}`,
+			session: s,
+			messages: capped,
+			...(visibleTools ? { tools: visibleTools } : {}),
+		};
 	} finally {
 		db.close();
 	}

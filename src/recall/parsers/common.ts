@@ -43,11 +43,121 @@ export function statSqliteWithWal(dbPath: string): { mtimeMs: number; sizeBytes:
 	return { mtimeMs, sizeBytes };
 }
 
+const KNOWN_AGY_TRAILER_BLOCK_RE =
+	/^\s*(?:<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE|SYSTEM_MESSAGE)>[\s\S]*?<\/\1>|\[file\s+"[^"]*"(?:\s+\(uploaded as "[^"]*"\))?\s+was omitted[^\n]*(?:\n|$))/i;
+
+const TRAILING_AGY_META_RE =
+	/(?:\s*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE)>[\s\S]*?<\/\1>|\s*\[file\s+"[^"]*"(?:\s+\(uploaded as "[^"]*"\))?\s+was omitted[^\n]*)\s*$/i;
+
+function isOnlyKnownAgyTrailer(segment: string): boolean {
+	let rest = segment;
+	while (rest.trim().length > 0) {
+		const m = KNOWN_AGY_TRAILER_BLOCK_RE.exec(rest);
+		if (!m || m[0].length === 0) return false;
+		rest = rest.slice(m[0].length);
+	}
+	return true;
+}
+
+function stripTrailingKnownAgyMetadata(text: string): string {
+	let cur = text;
+	while (true) {
+		const next = cur.replace(TRAILING_AGY_META_RE, "");
+		if (next === cur) break;
+		cur = next;
+	}
+	return cur.trim();
+}
+
+function trimSingleBoundaryNewline(text: string): string {
+	return text.replace(/^\r?\n/, "").replace(/\r?\n$/, "").trim();
+}
+
+function isAllowedAgyPrefix(prefix: string): boolean {
+	const trimmed = prefix.trim();
+	if (!trimmed) return true;
+	return /^Comments on artifact URI:/i.test(trimmed);
+}
+
+/**
+ * Extract genuine user text from an Antigravity (AGY) `USER_INPUT` envelope while
+ * stripping system trailers (`<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, omitted-file notes).
+ *
+ * Uses balanced tag scanning with outer-boundary checks so:
+ * - Multiple top-level `<USER_REQUEST>` blocks in one record are all preserved.
+ * - Literal `<USER_REQUEST>...</USER_REQUEST>` examples or arbitrary XML tags inside the user's
+ *   own message are never truncated or deleted.
+ * - Ordinary prose mentioning `<USER_REQUEST>` mid-sentence is left untouched.
+ */
+export function extractAgyUserText(raw: string, stripTrailingMetaWithoutWrapper = true): string {
+	if (!raw) return "";
+	const tagRe = /<\/?USER_REQUEST>/gi;
+	const tokens: Array<{ isOpen: boolean; start: number; end: number }> = [];
+	for (const m of raw.matchAll(tagRe)) {
+		if (m.index === undefined) continue;
+		tokens.push({
+			isOpen: m[0][1] !== "/",
+			start: m.index,
+			end: m.index + m[0].length,
+		});
+	}
+
+	const firstOpen = tokens.find(t => t.isOpen);
+	if (!firstOpen || !isAllowedAgyPrefix(raw.slice(0, firstOpen.start))) {
+		return stripTrailingMetaWithoutWrapper ? stripTrailingKnownAgyMetadata(raw) : raw.trim();
+	}
+
+	const extracted: string[] = [];
+	let depth = 0;
+	let blockStart = -1;
+
+	for (let i = 0; i < tokens.length; i++) {
+		const tok = tokens[i]!;
+		if (tok.isOpen) {
+			if (depth === 0) blockStart = tok.end;
+			depth++;
+			continue;
+		}
+		if (depth === 0) continue;
+		if (depth > 1) {
+			depth--;
+			continue;
+		}
+		const nextOpen = tokens.slice(i + 1).find(t => t.isOpen);
+		const hasLaterClose = tokens.slice(i + 1).some(t => !t.isOpen);
+		const afterToBoundary = nextOpen ? raw.slice(tok.end, nextOpen.start) : raw.slice(tok.end);
+		const validOuterClose =
+			isOnlyKnownAgyTrailer(afterToBoundary) || (!hasLaterClose && isOnlyKnownAgyTrailer(raw.slice(tok.end)));
+
+		if (!validOuterClose && hasLaterClose) {
+			continue;
+		}
+		if (!validOuterClose && !hasLaterClose && !nextOpen) {
+			// User wrote `<USER_REQUEST>...</USER_REQUEST>` followed by ordinary prose, not an AGY trailer.
+			return stripTrailingMetaWithoutWrapper ? stripTrailingKnownAgyMetadata(raw) : raw.trim();
+		}
+		const body = trimSingleBoundaryNewline(raw.slice(blockStart, tok.start));
+		if (body) extracted.push(body);
+		depth = 0;
+		blockStart = -1;
+	}
+
+	if (depth > 0 && blockStart >= 0) {
+		const body = trimSingleBoundaryNewline(stripTrailingKnownAgyMetadata(raw.slice(blockStart)));
+		if (body) extracted.push(body);
+	}
+
+	if (extracted.length > 0) {
+		return extracted.join("\n\n");
+	}
+
+	const strippedAll = stripTrailingKnownAgyMetadata(raw.replace(/<\/?USER_REQUEST>/gi, ""));
+	if (/^Comments on artifact URI:/i.test(strippedAll)) return "";
+	return strippedAll;
+}
+
 export function cleanMessageText(raw: string): string {
-	let text = raw
-		.replace(/^<USER_REQUEST>\s*/i, "")
-		.replace(/\s*<\/USER_REQUEST>$/i, "")
-		.trim();
+	let text = /<USER_REQUEST>/i.test(raw) ? extractAgyUserText(raw, false) : raw.trim();
 	if (!text) return "";
 	// Drop injected system wrappers & compaction summaries so FTS stays high-signal
 	if (
