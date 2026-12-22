@@ -31,6 +31,21 @@ export interface ParsedSession {
 	mtimeMs: number;
 	sizeBytes: number;
 	messages: ParsedMessage[];
+	/** Transcript lines already in memory, reused to extract tool records without a second read. Never stored. */
+	rawLines?: readonly (string | Record<string, unknown>)[];
+}
+
+/** One tool call as shown by `clue show --include-tools`. */
+export interface ToolTraceEntry {
+	afterSeq: number;
+	ordinal: number;
+	toolName: string;
+	argsText: string;
+	status: string;
+	isError: boolean;
+	errorText: string;
+	outputText: string;
+	ts: string;
 }
 
 export interface DiscoveredFile {

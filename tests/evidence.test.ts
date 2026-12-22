@@ -38,12 +38,12 @@ function writeLog(id: string, project: string, day: number) {
 	return path;
 }
 
-test("indexed evidence stays scoped, skips changed sources, and keeps chat anchors intact", () => {
+test("indexed evidence stays scoped, survives log rotation, and keeps chat anchors intact", () => {
 	const db = join(root, "recall.db");
 	const file = writeLog("first", "alpha", 1);
 	writeLog("other", "beta", 2);
 	indexRecallSessions(db, { homeDir: root });
-	const scope = { homeDir: root, project: "alpha", includeNoise: true };
+	const scope = { project: "alpha", includeNoise: true };
 	const found = [...observedSessions(db, scope, [])];
 	expect(found.map(s => s.sessionId)).toEqual(["pi:first"]);
 	const first = found[0]!.events[0]!;
@@ -54,10 +54,11 @@ test("indexed evidence stays scoped, skips changed sources, and keeps chat ancho
 	expect(json).not.toContain("fixture-sensitive");
 	expect(json).not.toContain("pi:other");
 	expect(errorHistoryReport(db, "buildpreset42", { ...scope, allProjects: true }, true)).toContain("pi:other");
-	writeFileSync(file, "unindexed replacement");
+	rmSync(file);
+	indexRecallSessions(db, { homeDir: root });
 	const warnings: string[] = [];
-	expect([...observedSessions(db, scope, warnings)]).toEqual([]);
-	expect(warnings.join(" ")).toContain("clue index");
+	expect([...observedSessions(db, scope, warnings)].map(s => s.events.length)).toEqual([3]);
+	expect(warnings).toEqual([]);
 });
 
 test("dream reports only unrecorded recurring errors; commands stay behind an explicit query", () => {

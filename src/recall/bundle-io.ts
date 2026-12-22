@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { withMemoryLock } from "../core/lock.ts";
 import { redactSecrets } from "../core/security.ts";
 import { tokenizeTextForIndex } from "../core/text.ts";
-import { insertMessageWithChunks, openRecallDb, openRecallDbForRead } from "./db.ts";
+import { insertMessageWithChunks, openRecallDb, openRecallDbForRead, replaceToolEvents, stampSourceKey } from "./db.ts";
 
 export interface BundledRecallMessage {
 	seq: number;
@@ -220,7 +220,7 @@ export function importBundledSessions(
 					const safeTitle = redactSecrets(s.title || s.id);
 					upsertSession.run(
 						s.id,
-						`bundle:${s.id}`,
+						stampSourceKey(`bundle:${s.id}`),
 						s.harness || "imported",
 						(s.project || "global").toLowerCase(),
 						safeTitle,
@@ -231,6 +231,7 @@ export function importBundledSessions(
 						cleanedMsgs.length,
 						tokenizeTextForIndex(safeTitle).tokenStream,
 					);
+					replaceToolEvents(db, s.id, null);
 					for (const m of cleanedMsgs) {
 						insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content);
 						messages++;
@@ -280,6 +281,7 @@ export function rollbackBundledSessions(
 			const run = db.transaction(() => {
 				for (const sid of rollback.addedSessionIds) {
 					deleteMsgs.run(sid);
+					replaceToolEvents(db, sid, null);
 					const res = deleteSession.run(sid);
 					if (res.changes > 0) removed++;
 				}
@@ -287,7 +289,7 @@ export function rollbackBundledSessions(
 					deleteMsgs.run(s.id);
 					upsertSession.run(
 						s.id,
-						`bundle:${s.id}`,
+						stampSourceKey(`bundle:${s.id}`),
 						s.harness,
 						s.project,
 						s.title,
@@ -298,6 +300,7 @@ export function rollbackBundledSessions(
 						s.messages.length,
 						tokenizeTextForIndex(s.title).tokenStream,
 					);
+					replaceToolEvents(db, s.id, null);
 					for (const m of s.messages) {
 						insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content);
 					}

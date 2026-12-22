@@ -23,6 +23,7 @@ import type {
 	ParsedSession,
 	ProjectDerivationOptions,
 	SourceUnit,
+	ToolTraceEntry,
 } from "./types.ts";
 
 const AGY_MODE_DIRS = ["antigravity-cli", "antigravity-acp", "antigravity", "antigravity-ide"] as const;
@@ -59,18 +60,6 @@ export interface AgyTranscriptStat {
 	mtimeMs: number;
 	sizeBytes: number;
 	isDirectory: boolean;
-}
-
-export interface AgyToolTraceEntry {
-	afterSeq: number;
-	ordinal: number;
-	toolName: string;
-	argsText: string;
-	status: string;
-	isError: boolean;
-	errorText: string;
-	outputText: string;
-	ts: string;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -818,6 +807,7 @@ export function parseAgyUnit(
 		mtimeMs: unit.mtimeMs,
 		sizeBytes: unit.sizeBytes,
 		messages,
+		rawLines: steps,
 	};
 
 	return { sessions: [session], skippedSessions: 0 };
@@ -858,7 +848,7 @@ function truncateRedacted(raw: string, cap: number): string {
 export function loadAgyToolTraces(
 	sourcePath: string,
 	options: { full?: boolean } = {},
-): { ok: boolean; reason?: string; traces: AgyToolTraceEntry[] } {
+): { ok: boolean; reason?: string; traces: ToolTraceEntry[] } {
 	if (!sourcePath || !existsSync(sourcePath)) {
 		return { ok: false, reason: "原始日志文件不存在或已被清理", traces: [] };
 	}
@@ -885,7 +875,7 @@ export function loadAgyToolTraces(
 		traceIndex: number;
 	}
 
-	const traces: AgyToolTraceEntry[] = [];
+	const traces: ToolTraceEntry[] = [];
 	let msgSeq = 0;
 	let plannerStep: number | undefined;
 	let pending: PendingCall[] = [];
@@ -922,7 +912,7 @@ export function loadAgyToolTraces(
 						serializedArgs = String(decodedArgs);
 					}
 				}
-				const entry: AgyToolTraceEntry = {
+				const entry: ToolTraceEntry = {
 					afterSeq: msgSeq,
 					ordinal: idx,
 					toolName: name,

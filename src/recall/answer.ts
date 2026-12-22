@@ -1,0 +1,53 @@
+import type { ClueConfig, CluePaths } from "../core/config.ts";
+import { errorHistoryReport, fileHistoryReport } from "./evidence.ts";
+import { indexRecallSessions, recallIndexOptions } from "./indexer.ts";
+import type { RecallHarness } from "./parsers.ts";
+import { formatRecallHit, recallSessions, type RecallOptions } from "./search.ts";
+
+export interface RecallRequest {
+	query?: string;
+	/** Look up sessions that modified this file instead of searching text. */
+	file?: string;
+	errorHistory?: boolean;
+	cwd: string;
+	project: string | null;
+	allProjects?: boolean;
+	harness?: RecallHarness;
+	since?: string;
+	until?: string;
+	limit?: number;
+	includeNoise?: boolean;
+	currentPrompt?: RecallOptions["currentPrompt"];
+	currentSession?: string;
+}
+
+/** Refresh the index and answer one `memory_recall` call. Shared by the MCP server and the native extensions. */
+export function answerRecall(config: ClueConfig, paths: CluePaths, req: RecallRequest): { ok: boolean; text: string } {
+	const query = req.query?.trim() ?? "";
+	const file = req.file?.trim() ?? "";
+	if (!query && !file) return { ok: false, text: "memory_recall 需要 query 或 file。" };
+	if (query && file) return { ok: false, text: "query 与 file 只能传一个：file 查哪些会话改过该文件，query 搜索对话原文。" };
+
+	const summary = indexRecallSessions(paths.recallDbPath, { ...recallIndexOptions(config, paths), harness: req.harness });
+	const limit = Math.max(1, Math.min(30, Math.floor(req.limit ?? 8)));
+	const { project, allProjects, harness, since, until, includeNoise, currentSession } = req;
+	const { dispatchedMarkers } = config.recall;
+	const scope = { project, allProjects, harness, since, until, includeNoise, limit };
+	const finish = (text: string) => ({ ok: true, text: [text, ...summary.warnings.map(w => `⚠️ ${w}`)].join("\n") });
+
+	if (file) return finish(fileHistoryReport(paths.recallDbPath, file, req.cwd, { ...scope, dispatchedMarkers, currentSession }, false));
+	if (req.errorHistory) return finish(errorHistoryReport(paths.recallDbPath, query, scope, false));
+	const hits = recallSessions(paths.recallDbPath, {
+		...scope,
+		query,
+		currentPrompt: req.currentPrompt,
+		currentSession,
+		dispatchedMarkers,
+		synonyms: config.synonyms,
+	});
+	if (hits.length === 0) {
+		const hint = project && !allProjects ? "（当前默认仅检索本项目与全局对话；如需跨项目请传 allProjects: true）" : "";
+		return finish(`未检索到匹配 "${query}" 的历史原话。${hint}`);
+	}
+	return finish(`命中 ${hits.length} 条历史原话（可用 memory_show 展开）：\n\n${hits.map(formatRecallHit).join("\n\n")}`);
+}

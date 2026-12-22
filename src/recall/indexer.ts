@@ -1,13 +1,21 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import type { CustomRecallSource } from "../core/config.ts";
+import type { ClueConfig, CluePaths, CustomRecallSource } from "../core/config.ts";
 import { withMemoryLock } from "../core/lock.ts";
 import { tokenizeTextForIndex } from "../core/text.ts";
 import { chunkMessageContent } from "./chunker.ts";
-import { insertMessageWithChunks, openRecallDb, openRecallDbForRead } from "./db.ts";
+import {
+	insertMessageWithChunks,
+	NewerRecallSchemaError,
+	openRecallDb,
+	openRecallDbForRead,
+	replaceToolEvents,
+	stampSourceKey,
+} from "./db.ts";
 import { getRecallParsers } from "./parsers.ts";
 import { cleanMessageText, extractAgyUserText, makeAnchorExcerpt } from "./parsers/common.ts";
 import type { ParsedSession, ProjectDerivationOptions, RecallHarness, SourceUnit } from "./parsers.ts";
+import { createToolReader, type ToolEventRow } from "./tool-records.ts";
 
 export interface IndexSummary {
 	scannedFiles: number;
@@ -17,6 +25,23 @@ export interface IndexSummary {
 	byHarness: Record<string, { sessions: number; messages: number }>;
 	warnings: string[];
 	elapsedMs: number;
+}
+
+/**
+ * Rewriting sessions leaves dead full-text segments behind. Merging them during a bulk pass lets later writes
+ * reuse the space. Never VACUUM this file: it may renumber `sessions` rowids, which `sessions_fts` refers to.
+ */
+const COMPACT_EVERY_SESSIONS = 1000;
+
+/** Index settings that come from the user's configuration. */
+export function recallIndexOptions(config: ClueConfig, paths: CluePaths) {
+	return {
+		lockPath: paths.recallLockPath,
+		worktreeSuffixes: config.worktreeSuffixes,
+		workspaceRoots: config.workspaceRoots,
+		projectAliases: config.projectAliases,
+		customSources: config.recall.customSources,
+	};
 }
 
 const STALE_AGY_ENVELOPE_RE = /<\/USER_REQUEST>\s*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/i;
@@ -98,7 +123,17 @@ export function indexRecallSessions(
 	return withMemoryLock(lockPath, () => {
 		const started = Date.now();
 		const homeDir = options.homeDir ?? homedir();
-		const db = openRecallDb(dbPath);
+		let db: ReturnType<typeof openRecallDb>;
+		try {
+			db = openRecallDb(dbPath);
+		} catch (error) {
+			if (!(error instanceof NewerRecallSchemaError)) throw error;
+			return {
+				scannedFiles: 0, indexedSessions: 0, skippedUnchanged: 0, indexedMessages: 0,
+				byHarness: {}, warnings: [error.message], elapsedMs: Date.now() - started,
+			};
+		}
+		const tools = createToolReader();
 		if (options.rebuild) {
 			// Force a full re-parse while keeping every session row: harnesses delete old transcripts,
 			// so this index can be the last surviving copy of a conversation.
@@ -112,6 +147,7 @@ export function indexRecallSessions(
 		const warnings: string[] = [];
 
 		try {
+			const firstAgyPass = db.query("SELECT 1 FROM index_sources WHERE harness = 'agy' LIMIT 1").get() === null;
 			const getSource = db.query("SELECT mtime_ms, size_bytes FROM index_sources WHERE source_key = ?");
 			const upsertSource = db.query(
 				`INSERT INTO index_sources (source_key, harness, path, mtime_ms, size_bytes, indexed_at)
@@ -132,7 +168,7 @@ export function indexRecallSessions(
 			);
 
 			const reindexedSessionIds = new Set<string>();
-			const writeSessionBatch = db.transaction((sessions: ParsedSession[]) => {
+			const writeSessionBatch = db.transaction((sessions: ParsedSession[], events: ReadonlyMap<string, ToolEventRow[] | null>) => {
 				const now = new Date().toISOString();
 				for (const s of sessions) {
 					reindexedSessionIds.add(s.id);
@@ -140,7 +176,7 @@ export function indexRecallSessions(
 					deleteOldMsgs.run(s.id);
 					upsertSession.run(
 						s.id,
-						s.sourceKey,
+						stampSourceKey(s.sourceKey),
 						s.harness,
 						s.project,
 						s.cwd,
@@ -157,7 +193,8 @@ export function indexRecallSessions(
 					for (const m of s.messages) {
 						insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content);
 					}
-					upsertSource.run(s.sourceKey, s.harness, s.sourcePath, s.mtimeMs, s.sizeBytes, now);
+					replaceToolEvents(db, s.id, events.get(s.id) ?? null);
+					upsertSource.run(stampSourceKey(s.sourceKey), s.harness, s.sourcePath, s.mtimeMs, s.sizeBytes, now);
 					indexedSessions++;
 					indexedMessages += s.messages.length;
 				}
@@ -178,8 +215,8 @@ export function indexRecallSessions(
 				const map = new Map<string, string>();
 				if (!options.rebuild) {
 					const rows = db
-						.query("SELECT id, updated_at FROM sessions WHERE harness = ?")
-						.all(harness) as Array<{ id: string; updated_at: string }>;
+						.query("SELECT id, updated_at FROM sessions WHERE harness = ? AND source_key GLOB ?")
+						.all(harness, `${stampSourceKey("")}*`) as Array<{ id: string; updated_at: string }>;
 					for (const row of rows) map.set(row.id, row.updated_at);
 				}
 				existingUpdatedCache.set(harness, map);
@@ -200,7 +237,8 @@ export function indexRecallSessions(
 				for (const unit of units) {
 					if (options.harness && unit.harness !== options.harness) continue;
 					scannedFiles++;
-					const existing = getSource.get(unit.sourceKey) as { mtime_ms: number; size_bytes: number } | null;
+					const sourceKey = stampSourceKey(unit.sourceKey);
+					const existing = getSource.get(sourceKey) as { mtime_ms: number; size_bytes: number } | null;
 					if (existing && existing.mtime_ms === unit.mtimeMs && existing.size_bytes === unit.sizeBytes) {
 						skippedUnchanged++;
 						continue;
@@ -212,15 +250,31 @@ export function indexRecallSessions(
 						warnings.push(`${unit.harness}: ${err instanceof Error ? err.message : String(err)}`);
 						continue;
 					}
-					if (parsed.sessions.length > 0) writeSessionBatch(parsed.sessions);
+					if (parsed.sessions.length > 0) {
+						const events = new Map<string, ToolEventRow[] | null>();
+						for (const session of parsed.sessions) {
+							try {
+								events.set(session.id, tools.read(session));
+							} catch (err: unknown) {
+								warnings.push(`${session.id}: 工具记录读取失败（${err instanceof Error ? err.message : String(err)}）`);
+							}
+						}
+						const before = indexedSessions;
+						writeSessionBatch(parsed.sessions, events);
+						if (Math.floor(before / COMPACT_EVERY_SESSIONS) !== Math.floor(indexedSessions / COMPACT_EVERY_SESSIONS)) {
+							db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES ('optimize')");
+						}
+					}
 					skippedUnchanged += parsed.skippedSessions;
-					upsertSource.run(unit.sourceKey, unit.harness, unit.path, unit.mtimeMs, unit.sizeBytes, new Date().toISOString());
+					upsertSource.run(sourceKey, unit.harness, unit.path, unit.mtimeMs, unit.sizeBytes, new Date().toISOString());
 				}
 			}
 
-			if (options.rebuild && (!options.harness || options.harness === "agy")) {
+			if ((options.rebuild || firstAgyPass) && (!options.harness || options.harness === "agy")) {
 				sanitizeArchivedAgySessions(db, reindexedSessionIds);
 			}
+
+			if (indexedSessions >= COMPACT_EVERY_SESSIONS) db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES ('optimize')");
 
 			const statsRows = db
 				.query("SELECT harness, COUNT(*) as sessions, COALESCE(SUM(msg_count), 0) as messages FROM sessions GROUP BY harness")
@@ -240,6 +294,7 @@ export function indexRecallSessions(
 				elapsedMs: Date.now() - started,
 			};
 		} finally {
+			tools.close();
 			db.close();
 		}
 	});

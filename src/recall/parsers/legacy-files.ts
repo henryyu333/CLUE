@@ -226,6 +226,7 @@ export function parseFileSession(
 		mtimeMs: file.mtimeMs,
 		sizeBytes: file.sizeBytes,
 		messages,
+		rawLines: lines,
 	};
 }
 

@@ -44,7 +44,15 @@ import {
 	type MemoryBatchOperation,
 	type MemoryKind,
 } from __CLUE_CORE__;
-import { errorHistoryReport, identifyPrompt, indexRecallSessions, recallSessions, showSessionWindow, type RecallHarness } from __CLUE_RECALL__;
+import {
+	answerRecall,
+	identifyPrompt,
+	indexRecallSessions,
+	noteWorkerSession,
+	recallIndexOptions,
+	showSessionWindow,
+	type RecallHarness,
+} from __CLUE_RECALL__;
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -140,6 +148,7 @@ export default function clueMemory(pi: HostApi) {
 	let turnStartSha = "";
 	let currentPrompt: ReturnType<typeof identifyPrompt>;
 	const viewed = new Set<string>();
+	let workerNoted = false;
 
 	const isMain = (ctx: HostContext) => !ctx.agent?.kind || ctx.agent.kind === "main";
 	const sessionId = (ctx: HostContext) => ctx.sessionManager?.getSessionId?.() ?? "";
@@ -155,6 +164,7 @@ export default function clueMemory(pi: HostApi) {
 		compactions = 0;
 		currentPrompt = undefined;
 		viewed.clear();
+		workerNoted = false;
 		noteHarnessSeen(paths, HARNESS);
 	};
 	pi.on("session_start", (_e, ctx) => reset(ctx));
@@ -181,6 +191,10 @@ export default function clueMemory(pi: HostApi) {
 		if (!frozen) reset(ctx);
 		if (!frozen) return;
 		const sid = sessionId(ctx);
+		if (worker && sid && !workerNoted) {
+			noteWorkerSession(paths.recallDbPath, traceSessionKey(HARNESS, sid));
+			workerNoted = true;
+		}
 		const systemPrompt = frozen.block ? withClueBlock(event.systemPrompt, frozen.block) : undefined;
 		if (!recorded && sid && (systemPrompt !== undefined || frozen.mode === "clean")) {
 			recordSessionBoot(paths, traceSessionKey(HARNESS, sid), frozen.record);
@@ -383,11 +397,12 @@ export default function clueMemory(pi: HostApi) {
 		name: "memory_recall",
 		label: "Recall past conversations (clue)",
 		description:
-			"Search verbatim past conversations across all installed harnesses. Defaults to current project + global; set allProjects=true to search across other projects.",
+			"Search verbatim past conversations across all installed harnesses, or pass file to list the sessions that modified a file and the requests behind each change. Defaults to current project + global; set allProjects=true to search across other projects.",
 		loadMode: "always",
 		approval: "read",
 		parameters: z.object({
-			query: z.string(),
+			query: z.string().optional(),
+			file: z.string().optional(),
 			errorHistory: z.boolean().optional(),
 			harness: z.enum(["omp", "claude", "codex", "agy", "pi", "opencode", "hermes"]).optional(),
 			project: z.string().optional(),
@@ -398,49 +413,22 @@ export default function clueMemory(pi: HostApi) {
 		}),
 		async execute(
 			_id: string,
-			params: { query: string; errorHistory?: boolean; harness?: RecallHarness; project?: string; allProjects?: boolean; includeNoise?: boolean; since?: string; limit?: number },
+			params: { query?: string; file?: string; errorHistory?: boolean; harness?: RecallHarness; project?: string; allProjects?: boolean; includeNoise?: boolean; since?: string; limit?: number },
 			_s: unknown,
 			_u: unknown,
 			ctx: HostContext,
 		) {
-			const projectKey =
-				params.project?.trim().toLowerCase() ||
-				resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
-			indexRecallSessions(paths.recallDbPath, {
-				harness: params.harness,
-				lockPath: paths.recallLockPath,
-				worktreeSuffixes: config.worktreeSuffixes,
-				workspaceRoots: config.workspaceRoots,
-				projectAliases: config.projectAliases,
-				customSources: config.recall.customSources,
+			const current = traceSessionKey(HARNESS, sessionId(ctx));
+			const answer = answerRecall(config, paths, {
+				...params,
+				cwd: ctx.cwd,
+				project:
+					params.project?.trim().toLowerCase() ||
+					resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes),
+				currentPrompt: current && currentPrompt?.sessionId === current ? currentPrompt : undefined,
+				currentSession: current || undefined,
 			});
-			if (params.errorHistory === true) {
-				const text = errorHistoryReport(paths.recallDbPath, params.query, {
-					project: projectKey, harness: params.harness, since: params.since, allProjects: params.allProjects === true,
-					includeNoise: params.includeNoise === true, limit: params.limit ?? 8,
-				}, false);
-				return { content: [{ type: "text", text }] };
-			}
-			const hits = recallSessions(paths.recallDbPath, {
-				query: params.query,
-				currentPrompt: currentPrompt?.sessionId === `${HARNESS}:${sessionId(ctx)}` ? currentPrompt : undefined,
-				harness: params.harness,
-				project: projectKey,
-				allProjects: params.allProjects === true,
-				includeNoise: params.includeNoise === true,
-				since: params.since,
-				limit: params.limit ?? 8,
-				synonyms: config.synonyms,
-			});
-			if (hits.length === 0) {
-				const hint = projectKey && !params.allProjects ? "（默认仅查本项目与全局；跨项目请传 allProjects: true）" : "";
-				return { content: [{ type: "text", text: `未检索到匹配 "${params.query}" 的历史原话。${hint}` }] };
-			}
-			const lines = hits.map(h => {
-				const shortId = h.sessionId.length > 26 ? h.sessionId.slice(0, 26) : h.sessionId;
-				return `[${shortId} | ${h.harness} | proj=${h.project} | #${h.seq} ${h.role} | ${h.ts.slice(0, 10)}]\n  标题: ${h.title}\n  原话: ${h.snippet}`;
-			});
-			return { content: [{ type: "text", text: `命中 ${hits.length} 条历史原话（可用 memory_show 展开）：\n\n${lines.join("\n\n")}` }] };
+			return { isError: !answer.ok, content: [{ type: "text", text: answer.text }] };
 		},
 	});
 
@@ -477,11 +465,7 @@ export default function clueMemory(pi: HostApi) {
 			ctx: HostContext,
 		) {
 			indexRecallSessions(paths.recallDbPath, {
-				lockPath: paths.recallLockPath,
-				worktreeSuffixes: config.worktreeSuffixes,
-				workspaceRoots: config.workspaceRoots,
-				projectAliases: config.projectAliases,
-				customSources: config.recall.customSources,
+				...recallIndexOptions(config, paths),
 			});
 			const projectKey = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const res = showSessionWindow(paths.recallDbPath, {

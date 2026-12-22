@@ -55,6 +55,8 @@ export interface CustomRecallSource {
 
 export interface ClueRecallConfig {
 	customSources: readonly CustomRecallSource[];
+	/** Text found in the opening message of tasks handed to worker agents; such sessions rank lower in recall. */
+	dispatchedMarkers: readonly string[];
 }
 
 export interface ClueConfig {
@@ -243,6 +245,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 	let dreamModelAllowlist: readonly string[] = [];
 	let synonyms: Record<string, readonly string[]> = {};
 	let customSources: CustomRecallSource[] = [];
+	let dispatchedMarkers: string[] = [];
 
 	if (existsSync(configFile)) {
 		try {
@@ -256,7 +259,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 				projectAliases: Record<string, string>;
 				dreamModelAllowlist: string[];
 				synonyms: Record<string, string[]>;
-				recall: { customSources?: unknown };
+				recall: { customSources?: unknown; dispatchedMarkers?: unknown };
 			}>;
 			if (raw.limits && typeof raw.limits === "object") {
 				const validated: Partial<ClueLimits> = {};
@@ -312,6 +315,12 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 					if (cleanVals.length > 0) synonyms[cleanK] = cleanVals;
 				}
 			}
+			if (Array.isArray(raw.recall?.dispatchedMarkers)) {
+				dispatchedMarkers = raw.recall.dispatchedMarkers
+					.filter((m): m is string => typeof m === "string")
+					.map(m => m.trim())
+					.filter(Boolean);
+			}
 			if (raw.recall && typeof raw.recall === "object" && !Array.isArray(raw.recall) && Array.isArray(raw.recall.customSources)) {
 				for (const item of raw.recall.customSources) {
 					if (!item || typeof item !== "object" || Array.isArray(item)) continue;
@@ -348,7 +357,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 		projectAliases,
 		dreamModelAllowlist,
 		synonyms,
-		recall: { customSources },
+		recall: { customSources, dispatchedMarkers },
 	};
 }
 

@@ -185,11 +185,11 @@ describe("AGY metadata cleaning and cross-platform URI parsing", () => {
 		expect(parseAgyFileUri("file://fileserver/team-share/repo%20name", "win32")).toBe(
 			"\\\\fileserver\\team-share\\repo name",
 		);
-		expect(parseAgyFileUri("file:///Users/y3u/workspace/Rakko%20Videos", "darwin")).toBe(
-			"/Users/y3u/workspace/Rakko Videos",
+		expect(parseAgyFileUri("file:///Users/alice/workspace/Rakko%20Videos", "darwin")).toBe(
+			"/Users/alice/workspace/Rakko Videos",
 		);
-		expect(parseAgyFileUri("file:///Users/y3u/workspace/%E4%B8%AD%E6%96%87%20%E9%A1%B9%E7%9B%AE", "darwin")).toBe(
-			"/Users/y3u/workspace/中文 项目",
+		expect(parseAgyFileUri("file:///Users/alice/workspace/%E4%B8%AD%E6%96%87%20%E9%A1%B9%E7%9B%AE", "darwin")).toBe(
+			"/Users/alice/workspace/中文 项目",
 		);
 		expect(parseAgyFileUri("vscode-remote://ssh-remote+box/home/alice/repo")).toBeNull();
 	});
@@ -798,13 +798,13 @@ describe("On-demand tool history (--include-tools / includeTools) and lossless m
 			project: string;
 			title: string;
 		}>;
-		const claudeSource = checkDb.query("SELECT source_key FROM index_sources WHERE harness = 'claude'").get();
+		const claudeRows = checkDb.query("SELECT id FROM sessions WHERE harness = 'claude'").all();
 		checkDb.close();
 		expect(agyRows).toEqual([
 			{ id: "agy:deleted-archive", project: "clue", title: "已删原日志的归档标题白泽" },
 			{ id: "agy:migrate-1", project: "clue", title: "迁移恢复的真实标题麒麟" },
 		]);
-		expect(claudeSource).not.toBeNull();
+		expect(claudeRows).toEqual([{ id: "claude:c1" }]);
 
 		// Polluted metadata gone (including archived deleted-log AGY rows); titles all searchable
 		expect(recallSessions(recallDb, { query: "old_poison", allProjects: true })).toHaveLength(0);

@@ -127,6 +127,7 @@ export function buildProactiveFlashback(
 			allProjects: false,
 			limit: 4,
 			includeNoise: false,
+			dispatchedMarkers: config.recall.dispatchedMarkers,
 		});
 		for (const h of hits) {
 			if (currentConversationId && h.sessionId.includes(currentConversationId)) continue;

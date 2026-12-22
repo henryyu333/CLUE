@@ -9,8 +9,11 @@ import {
 } from "../core/text.ts";
 import { openRecallDbForRead } from "./db.ts";
 import type { RecallHarness } from "./parsers.ts";
-import { loadAgyToolTraces, statAgyTranscriptTarget, type AgyToolTraceEntry } from "./parsers/agy.ts";
+import { loadDispatchCheck, ownSessionsFirst } from "./dispatch.ts";
+import { statAgyTranscriptTarget } from "./parsers/agy.ts";
 import { cleanMessageText, statSqliteWithWal } from "./parsers/common.ts";
+import type { ToolTraceEntry } from "./parsers/types.ts";
+import { loadToolTraces } from "./tool-records.ts";
 
 export function identifyPrompt(sessionId: string, text: string) {
 	if (!sessionId || !text) return undefined;
@@ -32,6 +35,10 @@ export interface RecallOptions {
 	limit?: number;
 	includeNoise?: boolean;
 	synonyms?: Readonly<Record<string, readonly string[]>>;
+	/** Session asking the question (`harness:id`); its hits are labelled, not hidden. */
+	currentSession?: string;
+	/** Text that marks delegated worker sessions (`recall.dispatchedMarkers`). */
+	dispatchedMarkers?: readonly string[];
 }
 
 export interface RecallHit {
@@ -43,7 +50,32 @@ export interface RecallHit {
 	role: string;
 	ts: string;
 	isNoise: boolean;
+	/** Belongs to the conversation asking the question, so it is not independent evidence. */
+	isCurrent: boolean;
+	/** Task handed to a worker rather than the user's own conversation; ranked lower. */
+	isDispatched: boolean;
 	snippet: string;
+}
+
+type SessionLabel = Pick<RecallHit, "sessionId" | "harness" | "project" | "isNoise" | "isCurrent" | "isDispatched">;
+
+/** One-line session header shared by every recall surface. */
+export function sessionLabel(session: SessionLabel, position: string, ts: string): string {
+	const { sessionId: id } = session;
+	return `[${[
+		id.length > 26 ? id.slice(0, 26) : id,
+		session.harness,
+		`proj=${session.project}`,
+		position,
+		ts.slice(0, 10),
+		...(session.isCurrent ? ["当前会话"] : []),
+		...(session.isDispatched ? ["派工任务"] : []),
+		...(session.isNoise ? ["low-priority"] : []),
+	].join(" | ")}]`;
+}
+
+export function formatRecallHit(hit: RecallHit): string {
+	return `${sessionLabel(hit, `#${hit.seq} ${hit.role}`, hit.ts)}\n  标题: ${hit.title}\n  原话: ${hit.snippet}`;
 }
 
 export interface RecentSessionAnchor {
@@ -71,8 +103,12 @@ export interface ShowOptions {
 	allProjects?: boolean;
 }
 
+/** Candidates read per requested anchor, so delegated sessions cannot push out the user's own. */
+const ANCHOR_OVERFETCH = 8;
 const SNIPPET_CAP = 360;
 const SHOW_MSG_CAP = 2000;
+/** Enough for a comparable match in the user's own conversation to win, not enough to bury a clearly better one. */
+const DISPATCHED_WEIGHT = 0.7;
 
 export function parseRelativeDate(raw?: string): string | null {
 	if (!raw?.trim()) return null;
@@ -238,7 +274,7 @@ export function hasRecallSession(dbPath: string, idPrefix: string): boolean {
 export function getRecentProjectSessionAnchors(
 	dbPath: string,
 	projectKey: string,
-	options: { afterIso?: string | null; limit?: number } = {},
+	options: { afterIso?: string | null; limit?: number; dispatchedMarkers?: readonly string[] } = {},
 ): RecentSessionAnchor[] {
 	if (!projectKey) return [];
 	const db = openRecallDbForRead(dbPath);
@@ -256,7 +292,7 @@ export function getRecentProjectSessionAnchors(
 							 ORDER BY updated_at DESC
 							 LIMIT ?`,
 						)
-						.all(projectKey.toLowerCase(), afterIso, limit)
+						.all(projectKey.toLowerCase(), afterIso, limit * ANCHOR_OVERFETCH)
 				: db
 						.query(
 							`SELECT id, harness, project, title, first_user_msg, last_user_msg, updated_at, msg_count
@@ -265,7 +301,7 @@ export function getRecentProjectSessionAnchors(
 							 ORDER BY updated_at DESC
 							 LIMIT ?`,
 						)
-						.all(projectKey.toLowerCase(), limit)
+						.all(projectKey.toLowerCase(), limit * ANCHOR_OVERFETCH)
 		) as Array<{
 			id: string;
 			harness: string;
@@ -277,7 +313,7 @@ export function getRecentProjectSessionAnchors(
 			msg_count: number;
 		}>;
 
-		return rows.map(r => ({
+		return ownSessionsFirst(rows, loadDispatchCheck(db, options.dispatchedMarkers), limit).map(r => ({
 			id: r.id,
 			harness: r.harness,
 			project: r.project,
@@ -297,7 +333,7 @@ export function getRecentProjectSessionAnchors(
 /** Return recent non-noise sessions across all projects since `afterIso`, used by incremental `clue dream`. */
 export function getRecentUnreviewedSessions(
 	dbPath: string,
-	options: { afterIso?: string | null; limit?: number } = {},
+	options: { afterIso?: string | null; limit?: number; dispatchedMarkers?: readonly string[] } = {},
 ): RecentSessionAnchor[] {
 	const db = openRecallDbForRead(dbPath);
 	if (!db) return [];
@@ -314,7 +350,7 @@ export function getRecentUnreviewedSessions(
 							 ORDER BY updated_at DESC
 							 LIMIT ?`,
 						)
-						.all(afterIso, limit)
+						.all(afterIso, limit * ANCHOR_OVERFETCH)
 				: db
 						.query(
 							`SELECT id, harness, project, title, first_user_msg, last_user_msg, updated_at, msg_count
@@ -323,7 +359,7 @@ export function getRecentUnreviewedSessions(
 							 ORDER BY updated_at DESC
 							 LIMIT ?`,
 						)
-						.all(limit)
+						.all(limit * ANCHOR_OVERFETCH)
 		) as Array<{
 			id: string;
 			harness: string;
@@ -335,7 +371,7 @@ export function getRecentUnreviewedSessions(
 			msg_count: number;
 		}>;
 
-		return rows.map(r => ({
+		return ownSessionsFirst(rows, loadDispatchCheck(db, options.dispatchedMarkers), limit).map(r => ({
 			id: r.id,
 			harness: r.harness,
 			project: r.project,
@@ -357,6 +393,7 @@ interface RawChunkCandidate {
 	harness: string;
 	project: string;
 	title: string;
+	firstUserMsg: string;
 	seq: number;
 	role: string;
 	ts: string;
@@ -439,6 +476,11 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			}
 		}
 
+		const isDispatched = loadDispatchCheck(db, opts.dispatchedMarkers);
+		const flags = (sessionId: string, firstUserMsg: string) => ({
+			isCurrent: sessionId === opts.currentSession,
+			isDispatched: isDispatched(sessionId, firstUserMsg),
+		});
 		const parsed = parseSearchQuery(opts.query, opts.synonyms);
 
 		if (parsed.groups.length === 0) {
@@ -446,7 +488,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 				const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
 				const rows = db
 					.query(
-						`SELECT m.session_id as sessionId, s.harness, s.project, s.title, m.seq, m.role,
+						`SELECT m.session_id as sessionId, s.harness, s.project, s.title, s.first_user_msg as firstUserMsg, m.seq, m.role,
 						        COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise, m.content
 						 FROM messages m
 						 JOIN sessions s ON s.id = m.session_id
@@ -459,6 +501,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 					harness: string;
 					project: string;
 					title: string;
+					firstUserMsg: string;
 					ts: string;
 					isNoise: number;
 					seq: number;
@@ -477,6 +520,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 						role: r.role,
 						ts: r.ts,
 						isNoise: r.isNoise === 1,
+						...flags(r.sessionId, r.firstUserMsg),
 						snippet: extractBestSnippet(r.content, [], SNIPPET_CAP),
 					});
 					if (dedup.size >= limit) break;
@@ -508,7 +552,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			const whereSql = sessionWhereParts.length > 0 ? `WHERE ${sessionWhereParts.join(" AND ")}` : "";
 			const rows = db
 				.query(
-					`SELECT s.id as sessionId, s.harness, s.project, s.title, s.updated_at as ts, s.is_noise as isNoise,
+					`SELECT s.id as sessionId, s.harness, s.project, s.title, s.first_user_msg as firstUserMsg, s.updated_at as ts, s.is_noise as isNoise,
 					        1 as seq, 'user' as role, s.title as content
 					 FROM sessions s
 					 ${whereSql}
@@ -520,6 +564,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 				harness: string;
 				project: string;
 				title: string;
+				firstUserMsg: string;
 				ts: string;
 				isNoise: number;
 				seq: number;
@@ -535,6 +580,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 				role: r.role,
 				ts: r.ts,
 				isNoise: r.isNoise === 1,
+				...flags(r.sessionId, r.firstUserMsg),
 				snippet: extractBestSnippet(r.content, [], SNIPPET_CAP),
 			}));
 		}
@@ -543,7 +589,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			if (!expr.trim()) return [];
 			const conds = ["chunks_fts MATCH ?", ...whereParts];
 			const sql = `
-				SELECT m.session_id as sessionId, s.harness, s.project, s.title, m.seq, m.role,
+				SELECT m.session_id as sessionId, s.harness, s.project, s.title, s.first_user_msg as firstUserMsg, m.seq, m.role,
 				       COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise,
 				       c.content as chunkContent, bm25(chunks_fts) as bm25Score
 				FROM chunks_fts f
@@ -676,6 +722,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			}
 
 			if (row.isNoise === 1) score *= 0.5;
+			if (isDispatched(row.sessionId, row.firstUserMsg)) score *= DISPATCHED_WEIGHT;
 			return score;
 		};
 
@@ -752,6 +799,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 					harness: row.harness,
 					project: row.project,
 					title: row.title,
+					firstUserMsg: row.firstUserMsg,
 					seq: 1,
 					role: opts.role ?? "user",
 					ts: row.updatedAt,
@@ -807,6 +855,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			role: bestRow.role,
 			ts: bestRow.ts,
 			isNoise: bestRow.isNoise === 1,
+			...flags(bestRow.sessionId, bestRow.firstUserMsg),
 			snippet: extractBestSnippet(bestRow.chunkContent, parsed.highlightTerms, SNIPPET_CAP),
 		}));
 	} finally {
@@ -814,7 +863,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 	}
 }
 
-function formatToolTraceBlock(trace: AgyToolTraceEntry, index: number): string {
+function formatToolTraceBlock(trace: ToolTraceEntry, index: number): string {
 	const header = `[TOOL #${index} ${trace.toolName} | ${trace.status}${trace.ts ? ` @ ${trace.ts.slice(0, 19)}` : ""}]`;
 	const lines = [header];
 	if (trace.argsText) lines.push(`args: ${trace.argsText}`);
@@ -828,7 +877,7 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): {
 	message: string;
 	session?: Record<string, unknown>;
 	messages?: Array<{ seq: number; role: string; ts: string; content: string }>;
-	tools?: AgyToolTraceEntry[];
+	tools?: ToolTraceEntry[];
 } {
 	const db = openRecallDbForRead(dbPath);
 	if (!db) {
@@ -898,30 +947,23 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): {
 		});
 
 		let toolsNote = "";
-		let visibleTools: AgyToolTraceEntry[] | undefined;
-		const toolsByAfterSeq = new Map<number, AgyToolTraceEntry[]>();
+		let visibleTools: ToolTraceEntry[] | undefined;
+		const toolsByAfterSeq = new Map<number, ToolTraceEntry[]>();
 
 		if (opts.includeTools) {
-			if (s.harness === "agy") {
-				const loaded = loadAgyToolTraces(s.source_path, { full: opts.full });
-				if (!loaded.ok) {
-					toolsNote = `Tools: 不可用（${loaded.reason ?? "读取失败"}），以下展示对话正文`;
-				} else {
-					const shownSeqs = new Set(capped.map(m => m.seq));
-					const includePreFirst = capped.length > 0 && capped[0]!.seq === 1;
-					const filtered = loaded.traces.filter(
-						t => shownSeqs.has(t.afterSeq) || (includePreFirst && t.afterSeq === 0),
-					);
-					visibleTools = filtered;
-					for (const t of filtered) {
-						const bucket = toolsByAfterSeq.get(t.afterSeq);
-						if (bucket) bucket.push(t);
-						else toolsByAfterSeq.set(t.afterSeq, [t]);
-					}
-					toolsNote = `Tools: ${filtered.length}/${loaded.traces.length} calls (on-demand from raw log)`;
-				}
+			const loaded = loadToolTraces(s, { full: opts.full });
+			if (!loaded.ok) {
+				toolsNote = `Tools: 不可用（${loaded.reason ?? "读取失败"}），以下展示对话正文`;
 			} else {
-				toolsNote = `Tools: 当前仅 AGY 支持按需展开工具记录（harness=${s.harness}），以下展示对话正文`;
+				const shownSeqs = new Set(capped.map(m => m.seq));
+				const includePreFirst = capped.length > 0 && capped[0]!.seq === 1;
+				visibleTools = loaded.traces.filter(t => shownSeqs.has(t.afterSeq) || (includePreFirst && t.afterSeq === 0));
+				for (const t of visibleTools) {
+					const bucket = toolsByAfterSeq.get(t.afterSeq);
+					if (bucket) bucket.push(t);
+					else toolsByAfterSeq.set(t.afterSeq, [t]);
+				}
+				toolsNote = `Tools: ${visibleTools.length}/${loaded.traces.length} calls (on-demand from raw log)`;
 			}
 		}
 

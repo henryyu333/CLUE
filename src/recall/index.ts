@@ -1,3 +1,4 @@
 export * from "./parsers.ts";
 export * from "./store.ts";
-export { errorHistoryReport } from "./evidence.ts";
+export { answerRecall, type RecallRequest } from "./answer.ts";
+export { errorHistoryReport, fileHistoryReport } from "./evidence.ts";

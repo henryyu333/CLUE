@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -69,6 +70,35 @@ function fileHasClueHook(path: string): boolean {
 function fileHasClueGuardHook(path: string): boolean {
 	const raw = readText(path);
 	return raw !== null && isClueGuardHook(raw);
+}
+
+/**
+ * Codex runs a hook only after the user approves its exact definition, and records the approval as a
+ * hash in config.toml. Any change to the command silently disables the hook until it is approved again.
+ */
+function codexHookApproved(hooksPath: string, configToml: string): boolean {
+	const raw = readText(hooksPath);
+	if (raw === null) return true;
+	let root: unknown;
+	try {
+		root = parseJsonc(raw);
+	} catch {
+		return true;
+	}
+	const groups = isRecord(root) && isRecord(root.hooks) ? root.hooks.UserPromptSubmit : undefined;
+	if (!Array.isArray(groups)) return true;
+	for (const group of groups) {
+		for (const hook of isRecord(group) && Array.isArray(group.hooks) ? group.hooks : []) {
+			if (!isRecord(hook) || typeof hook.command !== "string" || !isClueHook(hook.command)) continue;
+			// Keys must stay in alphabetical order: Codex hashes the canonical JSON form.
+			const definition = JSON.stringify({
+				event_name: "user_prompt_submit",
+				hooks: [{ async: hook.async === true, command: hook.command, timeout: hook.timeout ?? 600, type: "command" }],
+			});
+			if (!configToml.includes(createHash("sha256").update(definition).digest("hex"))) return false;
+		}
+	}
+	return true;
 }
 
 function jsonClueValue(path: string, rootPath: readonly string[]): { wired: boolean; value: unknown } {
@@ -272,12 +302,14 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 			mcpProfile: "full" | "compact" | null;
 			nativeMemoryDisabled: boolean | null;
 			staleGuard: boolean;
+			hookApproved?: boolean;
 		},
 	): HarnessAdapterStatus {
 		const spec = getAdapterSpec(target);
 		const recommended = getRecommendedIntegrationMode(spec);
 		const warnings: string[] = [];
 		if (fields.staleGuard) warnings.push("stale-guard-hook");
+		if (fields.hookApproved === false) warnings.push("codex-hook-untrusted");
 		if (fields.nativeMemoryDisabled === false) warnings.push("native-memory-on");
 		if (fields.hookWired === true && fields.mcpWired === false) warnings.push("mcp-not-wired");
 		const wired = spec.tier === "mcp-only" ? fields.mcpWired === true : fields.hookWired === true;
@@ -291,6 +323,7 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 				"wired",
 				fields.skillWired === true ? "skill OK" : "",
 				fields.mcpWired === true ? "mcp OK" : "",
+				fields.hookApproved === false ? "Codex 尚未批准当前的 clue hook，不会执行；请在 Codex 里输入 /hooks 批准" : "",
 				fields.nativeMemoryDisabled === false ? "warning: native memory is ON" : "",
 				fields.staleGuard ? `obsolete guard hook present (re-run \`clue install ${target}\`)` : "",
 			]
@@ -398,9 +431,11 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 				const args = section?.args ? parseTomlStringArray(section.args) : null;
 				mcpProfile = mcpProfileFromArgs(args ?? undefined);
 			}
+			const hookWired = fileHasClueHook(codexHooks);
 			return buildStatus(target, {
 				detected,
-				hookWired: fileHasClueHook(codexHooks),
+				hookWired,
+				hookApproved: hookWired ? codexHookApproved(codexHooks, tomlRaw) : undefined,
 				skillWired: existsSync(join(homeDir, ".codex", "skills", "clue", "SKILL.md")) || genericSkillExists,
 				mcpWired,
 				mcpProfile,

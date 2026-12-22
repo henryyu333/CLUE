@@ -46,6 +46,10 @@ clue setup
 
 在交互式终端中，`clue setup` 会展示探测到的工具、说明每种接入方式的差异并给出推荐项，由你逐项选择或直接回车采用推荐；用于脚本自动化时可传 `clue setup --yes`、`--dry-run`、`--json`、`--strict`。
 
+### 升级
+
+更新到新版后运行一次 `clue setup --yes`，再重启正在使用的 AI 工具。索引格式有变化时，第一次索引会重新读取全部本机日志，日志较多时需要一两分钟。没有重启的工具仍在运行旧版 clue，它写入索引时会被拒绝并提示重启，已有数据不受影响。`--yes` 会接入所有检测到的工具；只更新已接入的，可加 `--targets`，例如 `--targets claude,codex`。
+
 ## 三种接入方式
 
 `clue setup` 会按工具能力自动推荐最合适的一种，你也可以随时切换：
@@ -74,10 +78,15 @@ clue uninstall <target|--all> [--dry-run]
 
 - “记住：代码缩进用 Tab。”
 - “我之前是怎么解决这个构建报错的？找出原话。”
+- “这个文件之前是哪次对话改的，为什么这么改？”
 - “把当前项目的停点更新为……”
 - “导出一份可迁移的记忆包。”
 
-需要记忆操作提示时可直接说“帮我记住……”或“整理一下记忆”。已交给项目工作流维护的简报字段不会在开场重复展示。能核对当前会话和提问时，原话检索会跳过本次提问，仍可用 `clue show` 查看。
+需要记忆操作提示时可直接说“帮我记住……”或“整理一下记忆”。已交给项目工作流维护的简报字段不会在开场重复展示。能核对当前会话和提问时，原话检索会跳过本次提问，仍可用 `clue show` 查看；同一会话里的其他命中会标为“当前会话”。
+
+以 `CLUE_ROLE=worker` 运行的会话会在检索结果里标为“派工任务”，排在你自己的对话之后，不会隐藏。更早的派工会话可以在 `clue.config.json` 的 `recall.dispatchedMarkers` 里填写开场消息的固定用语来识别，例如 `["你是只读评审"]`。
+
+`clue recall --file src/app.ts`（或 `memory_recall` 的 `file` 参数）列出修改过某个文件的会话，以及每次修改对应的提问，同一项目的不同工作树一并计入。通过命令或脚本改动的文件不在记录内。
 
 `clue trace --session <会话标识>` 显示开场模式、实际字符数、可见正文与标题，以及搜索返回和按编号展开的记录。没有快照时显示未知；查阅不代表采纳。`clue boot --format json` 可预览当前预算下的内容和字符数，不改变已记录的开场。
 
@@ -85,7 +94,7 @@ clue uninstall <target|--all> [--dry-run]
 
 `clue dream` 还会列出多个独立会话中反复出现、尚未记成踩坑的问题。用 `clue index` 刷新会话索引，再用 `clue recall --error "报错原文"`（或 `memory_recall` 的 `errorHistory: true`）查后续命令、原验证是否重跑和错误是否复发。后续命令成功不等于已证实修复原因。
 
-执行证据来自本机仍可读取的 OMP、Pi、Claude Code、Codex、Antigravity、OpenCode 和 Hermes 日志。仅按需读取并脱敏可识别的凭据，不另存命令历史。证据不足时标为未知。默认只查本项目和全局会话，跨项目需明确传 `--all-projects`。
+执行证据来自 OMP、Pi、Claude Code、Codex、Antigravity、OpenCode 和 Hermes 的日志。建立索引时，会把改动过的文件路径，以及出现过报错的会话中的命令、退出状态和报错首行脱敏后存入本机的 `recall.db`；它们不进 Git，不参与普通搜索，也不会自动注入对话。`clue show <id> --include-tools` 可现场展开完整的工具记录。证据不足时标为未知。默认只查本项目和全局会话，跨项目需明确传 `--all-projects`。
 
 常用排查与管理命令：
 
@@ -104,8 +113,8 @@ clue undo                    # 无冲突逻辑撤回上次写入或整包导入
 | :--- | :--- | :--- |
 | `memories.jsonl` | 偏好、决定、踩坑、置顶与归档记录 | 是 |
 | `briefs.json` | 各项目的目标与停点（2 行简报） | 是 |
-| `recall.db` | 本地历史会话全文索引（支持分段检索） | 否 |
-| `clue.config.json` | 私有配置（含自定义同义词、工作树后缀、`recall.customSources`） | 否 |
+| `recall.db` | 本地历史会话全文索引与脱敏后的工具记录 | 否 |
+| `clue.config.json` | 私有配置（含自定义同义词、工作树后缀、`recall.customSources`、`recall.dispatchedMarkers`） | 否 |
 | `CORE.md` | 运行 `clue digest` 时按需生成的只读摘要 | 否 |
 
 - `clue pack` / `clue unpack` 用于换机迁移，默认只打包记忆及其引用的关键对话原话，不夹带无关杂聊，并支持整包逻辑撤回。
@@ -156,6 +165,7 @@ bun run build
 
 - **读取**：`clue boot` · `clue status` · `clue list` · `clue get <id...>` · `clue search "说法1 | 说法2"` · `clue brief` · `clue recall "<查询>"` · `clue show <id-prefix> --around <序号> [--full]`
 - **写入**：`clue remember --kind <preference|decision|pitfall> --title "..." --body "..."` · `clue update <id> ...` · `clue forget <id>` · `clue unarchive <id>` · `clue pin|unpin <id>` · `clue brief --goal "..." --checkpoint "..."`
+- **按文件与报错查历史**：`clue recall --file <路径>` · `clue recall --error "<报错>"` · `clue show <id-prefix> --include-tools`
 - **历史与回执**：`clue trace` · `clue receipt` · `clue undo` · `clue log`
 - **接入与维护**：`clue setup [--discover|--yes|--dry-run]` · `clue install` · `clue uninstall` · `clue digest` · `clue index` · `clue doctor --adapters` · `clue pack` · `clue unpack <file>` · `clue mcp [--profile compact]` · `clue dream`
 

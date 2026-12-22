@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	RECALL_SCHEMA_VERSION,
 	getRecallSources,
 	getRecentProjectSessionAnchors,
 	identifyPrompt,
@@ -407,7 +408,7 @@ describe("cross-harness recall & redaction", () => {
 		const ftsCount = (db.query("SELECT COUNT(*) AS n FROM chunks_fts").get() as { n: number }).n;
 		const schemaVer = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
 		db.close();
-		expect(schemaVer).toBe(4);
+		expect(schemaVer).toBe(RECALL_SCHEMA_VERSION);
 		expect(chunkCount).toBeGreaterThanOrEqual(2);
 		expect(ftsCount).toBe(chunkCount);
 

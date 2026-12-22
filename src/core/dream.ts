@@ -153,6 +153,7 @@ function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluat
 	const unreviewedSessions = getRecentUnreviewedSessions(paths.recallDbPath, {
 		afterIso: meta.lastDreamAt ?? null,
 		limit: 8,
+		dispatchedMarkers: config.recall.dispatchedMarkers,
 	});
 
 	return {

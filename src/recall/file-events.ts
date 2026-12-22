@@ -1,15 +1,11 @@
-import { makeObservation, type ToolObservation } from "./observations.ts";
+import { toObservations, type RawToolCall, type ToolObservation } from "./observations.ts";
 import { stripAgyToolOutputHeader } from "./parsers/agy.ts";
 import { cleanMessageText, extractAgyUserText, extractTextFromContent } from "./parsers/common.ts";
 
 type JsonObject = Record<string, unknown>;
 
-interface PendingCall {
-	command: string;
-	ts: string;
-	seq: number;
-	eventId: string;
-}
+type PendingCall = Pick<RawToolCall, "tool" | "args" | "command" | "ts" | "seq" | "eventId">;
+type LogLine = string | Record<string, unknown>;
 
 const PI_SHELL_TOOLS: Record<string, true> = { bash: true, shell: true };
 const CODEX_SHELL_TOOLS: Record<string, true> = {
@@ -42,7 +38,8 @@ function asObject(value: unknown): JsonObject | null {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : null;
 }
 
-function parseJsonObject(line: string): JsonObject | null {
+function parseJsonObject(line: LogLine): JsonObject | null {
+	if (typeof line !== "string") return line;
 	if (!line.trim()) return null;
 	try {
 		return asObject(JSON.parse(line));
@@ -157,6 +154,9 @@ function createPendingCalls() {
 			}
 			return pending.length === 1 ? pending.pop() : undefined;
 		},
+		rest(): readonly PendingCall[] {
+			return pending;
+		},
 	};
 }
 
@@ -174,22 +174,12 @@ function parseCodexOutput(raw: string): { output: string; exitCode: number | nul
 	return { output: raw.slice(match[0].length), exitCode: Number(match[1]) };
 }
 
-function pushEvent(
-	events: ToolObservation[],
-	seq: number,
-	ts: string,
-	command: string,
-	exitCode: number | null,
-	output: string,
-	eventId: string,
-	failed: boolean,
-): void {
-	const observation = makeObservation(seq, ts, command, exitCode, output, eventId, failed);
-	if (observation) events.push(observation);
+function unresolvedCall(call: PendingCall): RawToolCall {
+	return { ...call, output: "", exitCode: null, failed: false, resolved: false };
 }
 
-function extractPiEvents(lines: readonly string[]): ToolObservation[] {
-	const events: ToolObservation[] = [];
+function readPiCalls(lines: readonly LogLine[]): RawToolCall[] {
+	const calls: RawToolCall[] = [];
 	let msgCount = 0;
 	const pending = createPendingCalls();
 	for (const line of lines) {
@@ -205,16 +195,11 @@ function extractPiEvents(lines: readonly string[]): ToolObservation[] {
 			for (const raw of msg.content) {
 				const block = asObject(raw);
 				if (!block || block.type !== "toolCall") continue;
-				const name = typeof block.name === "string" ? block.name : "";
-				if (PI_SHELL_TOOLS[name] !== true) continue;
-				const command = pickCommand(parseArgs(block.arguments), ["command", "cmd"]);
-				if (!command) continue;
-				pending.add({
-					command,
-					ts,
-					seq: msgCount,
-					eventId: typeof block.id === "string" ? block.id : "",
-				});
+				const tool = typeof block.name === "string" ? block.name : "";
+				const args = parseArgs(block.arguments);
+				const command = PI_SHELL_TOOLS[tool] === true ? pickCommand(args, ["command", "cmd"]) : "";
+				if (!tool || (PI_SHELL_TOOLS[tool] === true && !command)) continue;
+				pending.add({ tool, args, command, ts, seq: msgCount, eventId: typeof block.id === "string" ? block.id : "" });
 			}
 		} else if (role === "toolResult") {
 			const toolId =
@@ -228,37 +213,39 @@ function extractPiEvents(lines: readonly string[]): ToolObservation[] {
 				intField(msg.structuredContent, ["exit_code", "exitCode"]) ??
 				intField(asObject(msg.details)?.trace, ["status"]) ??
 				(isError ? trailingExitCode(output) : null);
-			pushEvent(
-				events,
-				msgCount || call.seq,
-				ts || call.ts,
-				call.command,
-				exitCode,
+			calls.push({
+				...call,
+				seq: msgCount || call.seq,
+				ts: ts || call.ts,
 				output,
-				call.eventId,
-				isError || (exitCode !== null && exitCode !== 0),
-			);
+				exitCode,
+				failed: isError || (exitCode !== null && exitCode !== 0),
+				resolved: true,
+			});
 		} else if (role === "bashExecution") {
 			const command = typeof msg.command === "string" ? msg.command.trim() : "";
 			if (!command) continue;
 			const exitCode = typeof msg.exitCode === "number" && Number.isInteger(msg.exitCode) ? msg.exitCode : null;
-			pushEvent(
-				events,
-				msgCount,
+			calls.push({
+				seq: msgCount,
 				ts,
+				tool: "bash",
+				args: { command },
 				command,
+				output: typeof msg.output === "string" ? msg.output : "",
 				exitCode,
-				typeof msg.output === "string" ? msg.output : "",
-				"",
-				msg.cancelled === true || (exitCode !== null && exitCode !== 0),
-			);
+				failed: msg.cancelled === true || (exitCode !== null && exitCode !== 0),
+				resolved: true,
+				eventId: "",
+			});
 		}
 	}
-	return events;
+	for (const call of pending.rest()) calls.push(unresolvedCall(call));
+	return calls;
 }
 
-function extractClaudeEvents(lines: readonly string[]): ToolObservation[] {
-	const events: ToolObservation[] = [];
+function readClaudeCalls(lines: readonly LogLine[]): RawToolCall[] {
+	const calls: RawToolCall[] = [];
 	let msgCount = 0;
 	const pending = createPendingCalls();
 	for (const line of lines) {
@@ -267,7 +254,6 @@ function extractClaudeEvents(lines: readonly string[]): ToolObservation[] {
 		const type = String(obj.type ?? "");
 		if (type !== "user" && type !== "assistant") continue;
 		const msg = asObject(obj.message) ?? {};
-		const role = msg.role === "user" || type === "user" ? "user" : "assistant";
 		const ts = isoTime(obj.timestamp);
 		if (cleanMessageText(extractTextFromContent(msg.content))) msgCount++;
 		if (!Array.isArray(msg.content)) continue;
@@ -275,79 +261,91 @@ function extractClaudeEvents(lines: readonly string[]): ToolObservation[] {
 			for (const raw of msg.content) {
 				const block = asObject(raw);
 				if (!block || block.type !== "tool_use") continue;
-				const name = typeof block.name === "string" ? block.name : "";
-				if (name !== "Bash" && name !== "bash") continue;
-				const command = pickCommand(block.input, ["command"]);
-				if (!command) continue;
+				const tool = typeof block.name === "string" ? block.name : "";
+				const isShell = tool === "Bash" || tool === "bash";
+				const command = isShell ? pickCommand(block.input, ["command"]) : "";
+				if (!tool || (isShell && !command)) continue;
 				pending.add({
+					tool,
+					args: block.input,
 					command,
 					ts,
 					seq: msgCount,
 					eventId: typeof block.id === "string" ? block.id : "",
 				});
 			}
-		} else {
-			for (const raw of msg.content) {
-				const block = asObject(raw);
-				if (!block || block.type !== "tool_result") continue;
-				const toolId = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
-				const call = pending.take(toolId);
-				if (!call) continue;
-				const rawOutput = textOf(block.content);
-				const useResult = obj.toolUseResult;
-				const resultObj = asObject(useResult);
-				const fallback =
-					typeof useResult === "string"
-						? useResult
-						: [textOf(resultObj?.stdout), textOf(resultObj?.stderr)].filter(Boolean).join("\n");
-				const exitCode = intField(resultObj, ["exitCode", "exit_code"]);
-				const isError = block.is_error === true || block.isError === true;
-				pushEvent(
-					events,
-					msgCount || call.seq,
-					ts || call.ts,
-					call.command,
-					exitCode,
-					rawOutput || fallback,
-					call.eventId,
-					isError || (exitCode !== null && exitCode !== 0),
-				);
-			}
+			continue;
+		}
+		for (const raw of msg.content) {
+			const block = asObject(raw);
+			if (!block || block.type !== "tool_result") continue;
+			const call = pending.take(typeof block.tool_use_id === "string" ? block.tool_use_id : "");
+			if (!call) continue;
+			const rawOutput = textOf(block.content);
+			const useResult = obj.toolUseResult;
+			const resultObj = asObject(useResult);
+			const fallback =
+				typeof useResult === "string"
+					? useResult
+					: [textOf(resultObj?.stdout), textOf(resultObj?.stderr)].filter(Boolean).join("\n");
+			const exitCode = intField(resultObj, ["exitCode", "exit_code"]);
+			const isError = block.is_error === true || block.isError === true;
+			calls.push({
+				...call,
+				seq: msgCount || call.seq,
+				ts: ts || call.ts,
+				output: rawOutput || fallback,
+				exitCode,
+				failed: isError || (exitCode !== null && exitCode !== 0),
+				resolved: true,
+			});
 		}
 	}
-	return events;
+	for (const call of pending.rest()) calls.push(unresolvedCall(call));
+	return calls;
 }
 
-function extractCodexEvents(lines: readonly string[]): ToolObservation[] {
-	const events: ToolObservation[] = [];
+/** Custom tools (such as apply_patch) wrap their output as `{"output","metadata":{"exit_code"}}`. */
+function parseCodexCustomOutput(value: unknown): { output: string; exitCode: number | null } {
+	const raw = textOf(value);
+	const parsed = raw.trimStart().startsWith("{") ? asObject(parseArgs(raw)) : null;
+	if (!parsed) return parseCodexOutput(raw);
+	return { output: textOf(parsed.output) || raw, exitCode: intField(parsed.metadata, ["exit_code", "exitCode"]) };
+}
+
+function readCodexCalls(lines: readonly LogLine[]): RawToolCall[] {
 	let msgCount = 0;
-	interface CodexCall {
-		command: string;
-		ts: string;
-		seq: number;
-	}
 	interface CodexResult {
 		output: string;
 		ts: string;
 		seq: number;
 		exitCode: number | null;
+		failed: boolean;
 		order: number;
 	}
-	const calls = new Map<string, CodexCall>();
+	const pending = new Map<string, PendingCall>();
 	const results = new Map<string, CodexResult>();
-	const addCall = (callId: string, command: string, ts: string): void => {
-		if (!callId || !command || calls.has(callId)) return;
-		calls.set(callId, { command, ts, seq: msgCount });
+	const addCall = (callId: string, tool: string, args: unknown, command: string, ts: string): void => {
+		if (!callId || !tool || pending.has(callId)) return;
+		pending.set(callId, { tool, args, command, ts, seq: msgCount, eventId: callId });
 	};
-	const addResult = (callId: string, output: string, ts: string, exitCode: number | null, order: number): void => {
+	const addResult = (
+		callId: string,
+		output: string,
+		ts: string,
+		exitCode: number | null,
+		order: number,
+		failed = false,
+	): void => {
 		if (!callId) return;
 		const existing = results.get(callId);
 		if (existing) {
 			if (!existing.output && output) existing.output = output;
 			if (existing.exitCode === null && exitCode !== null) existing.exitCode = exitCode;
+			existing.failed ||= failed;
 			return;
 		}
-		results.set(callId, { output, ts, seq: msgCount, exitCode, order });
+		results.set(callId, { output, ts, seq: msgCount, exitCode, failed, order });
 	};
 	for (const [lineIndex, line] of lines.entries()) {
 		const obj = parseJsonObject(line);
@@ -355,6 +353,7 @@ function extractCodexEvents(lines: readonly string[]): ToolObservation[] {
 		const type = String(obj.type ?? "");
 		const ts = isoTime(obj.timestamp);
 		const payload = asObject(obj.payload) ?? {};
+		const callId = typeof payload.call_id === "string" ? payload.call_id : "";
 		if (type === "response_item") {
 			const ptype = String(payload.type ?? "");
 			if (ptype === "message") {
@@ -362,65 +361,69 @@ function extractCodexEvents(lines: readonly string[]): ToolObservation[] {
 				if ((role === "user" || role === "assistant") && cleanMessageText(extractTextFromContent(payload.content))) {
 					msgCount++;
 				}
-			} else if (ptype === "function_call") {
-				const rawName = typeof payload.name === "string" ? payload.name : "";
-				const name = rawName.replace(/^functions\./, "");
-				if (CODEX_SHELL_TOOLS[name] !== true) continue;
-				const command = pickCommand(parseArgs(payload.arguments), ["command", "cmd", "argv"]);
-				addCall(typeof payload.call_id === "string" ? payload.call_id : "", command, ts);
+			} else if (ptype === "function_call" || ptype === "custom_tool_call") {
+				const tool = (typeof payload.name === "string" ? payload.name : "").replace(/^functions\./, "");
+				const args = ptype === "function_call" ? parseArgs(payload.arguments) : payload.input;
+				const isShell = ptype === "function_call" && CODEX_SHELL_TOOLS[tool] === true;
+				const command = isShell ? pickCommand(args, ["command", "cmd", "argv"]) : "";
+				if (isShell && !command) continue;
+				addCall(callId, tool, args, command, ts);
 			} else if (ptype === "local_shell_call") {
 				const action = asObject(payload.action);
 				const command =
 					commandValue(action?.command) ||
 					pickCommand(action, ["command", "cmd"]) ||
 					pickCommand(payload, ["command"]);
-				addCall(typeof payload.call_id === "string" ? payload.call_id : "", command, ts);
+				if (command) addCall(callId, "local_shell", action, command, ts);
 			} else if (ptype === "function_call_output") {
-				const callId = typeof payload.call_id === "string" ? payload.call_id : "";
 				const parsed = parseCodexOutput(textOf(payload.output));
-				const exitCode = intField(payload, ["exit_code", "exitCode"]) ?? parsed.exitCode;
-				addResult(callId, parsed.output, ts, exitCode, lineIndex);
+				addResult(callId, parsed.output, ts, intField(payload, ["exit_code", "exitCode"]) ?? parsed.exitCode, lineIndex);
+			} else if (ptype === "custom_tool_call_output") {
+				const parsed = parseCodexCustomOutput(payload.output);
+				addResult(callId, parsed.output, ts, parsed.exitCode, lineIndex);
 			}
 		} else if (type === "event_msg") {
 			const etype = String(payload.type ?? "");
-			if (etype === "exec_command_begin") {
+			if (etype === "exec_command_begin" || etype === "exec_command_end") {
 				const command = commandValue(payload.command) || pickCommand(payload, ["command", "cmd"]);
-				addCall(typeof payload.call_id === "string" ? payload.call_id : "", command, ts);
-			} else if (etype === "exec_command_end") {
-				const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-				const command = commandValue(payload.command) || pickCommand(payload, ["command", "cmd"]);
-				addCall(callId, command, ts);
-				const exitCode = intField(payload, ["exit_code", "exitCode"]);
+				if (command) addCall(callId, "exec_command", { command }, command, ts);
+			}
+			if (etype === "exec_command_end") {
 				const output =
 					textOf(payload.aggregated_output) ||
 					[textOf(payload.stdout), textOf(payload.stderr)].filter(Boolean).join("\n");
-				addResult(callId, output, ts, exitCode, lineIndex);
+				addResult(callId, output, ts, intField(payload, ["exit_code", "exitCode"]), lineIndex);
+			} else if (etype === "patch_apply_end") {
+				addCall(callId, "apply_patch", { changes: payload.changes }, "", ts);
+				const output = [textOf(payload.stdout), textOf(payload.stderr)].filter(Boolean).join("\n");
+				addResult(callId, output, ts, null, lineIndex, payload.success === false);
 			}
 		}
 	}
-	for (const [callId, result] of [...results.entries()].sort((a, b) => a[1].order - b[1].order)) {
-		const call = calls.get(callId);
+	const calls: RawToolCall[] = [];
+	for (const [callId, result] of [...results].sort((a, b) => a[1].order - b[1].order)) {
+		const call = pending.get(callId);
 		if (!call) continue;
-		const exitCode = result.exitCode;
-		pushEvent(
-			events,
-			result.seq || call.seq,
-			result.ts || call.ts,
-			call.command,
-			exitCode,
-			result.output,
-			callId,
-			exitCode !== null && exitCode !== 0,
-		);
+		pending.delete(callId);
+		calls.push({
+			...call,
+			seq: result.seq || call.seq,
+			ts: result.ts || call.ts,
+			output: result.output,
+			exitCode: result.exitCode,
+			failed: result.failed || (result.exitCode !== null && result.exitCode !== 0),
+			resolved: true,
+		});
 	}
-	return events;
+	for (const call of pending.values()) calls.push(unresolvedCall(call));
+	return calls;
 }
 
-function extractAgyEvents(lines: readonly string[]): ToolObservation[] {
-	const events: ToolObservation[] = [];
+function readAgyCalls(lines: readonly LogLine[]): RawToolCall[] {
+	const calls: RawToolCall[] = [];
 	let msgCount = 0;
 	interface AgyPending {
-		call: { command: string; ts: string; eventId: string } | null;
+		call: PendingCall | null;
 		resolved: boolean;
 	}
 	let plannerStep: number | undefined;
@@ -440,14 +443,17 @@ function extractAgyEvents(lines: readonly string[]): ToolObservation[] {
 			const rawCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
 			pending = rawCalls.map(rawCall => {
 				const call = asObject(rawCall);
-				const name = call && typeof call.name === "string" ? call.name : "";
-				const command = name === "run_command" && call ? agyCommand(call.args) : "";
-				if (!command) return { call: null, resolved: false };
+				const tool = call && typeof call.name === "string" ? call.name : "";
+				const command = tool === "run_command" && call ? agyCommand(call.args) : "";
+				if (!call || !tool || (tool === "run_command" && !command)) return { call: null, resolved: false };
 				return {
 					call: {
+						tool,
+						args: parseArgs(call.args),
 						command,
 						ts,
-						eventId: call && typeof call.id === "string" ? call.id : "",
+						seq: msgCount,
+						eventId: typeof call.id === "string" ? call.id : "",
 					},
 					resolved: false,
 				};
@@ -473,36 +479,38 @@ function extractAgyEvents(lines: readonly string[]): ToolObservation[] {
 		if (!call) continue;
 		const status = typeof obj.status === "string" ? obj.status : "";
 		const errorText = typeof obj.error === "string" ? obj.error.trim() : "";
-		const failed = AGY_ERROR_STATUSES[status] === true || errorText.length > 0;
 		const content = typeof obj.content === "string" ? stripAgyToolOutputHeader(obj.content) : "";
-		const output = [content, errorText].filter(Boolean).join("\n");
 		const exitCode = intField(obj, ["exit_code", "exitCode"]);
-		pushEvent(
-			events,
-			msgCount,
-			ts || call.ts,
-			call.command,
+		calls.push({
+			...call,
+			seq: msgCount,
+			ts: ts || call.ts,
+			output: [content, errorText].filter(Boolean).join("\n"),
 			exitCode,
-			output,
-			call.eventId,
-			failed || (exitCode !== null && exitCode !== 0),
-		);
+			failed: AGY_ERROR_STATUSES[status] === true || errorText.length > 0 || (exitCode !== null && exitCode !== 0),
+			resolved: true,
+		});
 	}
-	return events;
+	return calls;
 }
 
-export function extractFileEvents(harness: string, lines: readonly string[]): ToolObservation[] {
+/** Every tool call recorded in a file-based transcript, paired with its result. */
+export function readFileToolCalls(harness: string, lines: readonly LogLine[]): RawToolCall[] {
 	switch (harness.toLowerCase()) {
 		case "omp":
 		case "pi":
-			return extractPiEvents(lines);
+			return readPiCalls(lines);
 		case "claude":
-			return extractClaudeEvents(lines);
+			return readClaudeCalls(lines);
 		case "codex":
-			return extractCodexEvents(lines);
+			return readCodexCalls(lines);
 		case "agy":
-			return extractAgyEvents(lines);
+			return readAgyCalls(lines);
 		default:
 			return [];
 	}
+}
+
+export function extractFileEvents(harness: string, lines: readonly string[]): ToolObservation[] {
+	return toObservations(readFileToolCalls(harness, lines));
 }

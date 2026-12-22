@@ -1,5 +1,5 @@
 import type { SqlDatabase } from "../core/sqlite.ts";
-import { makeObservation, type ToolObservation } from "./observations.ts";
+import { toObservations, type RawToolCall, type ToolObservation } from "./observations.ts";
 import { cleanMessageText } from "./parsers/common.ts";
 
 type JsonRecord = Record<string, unknown>;
@@ -50,19 +50,19 @@ interface OpenCodeContext {
 	allowIdAsCall: boolean;
 }
 
-function openCodeEvent(raw: JsonRecord, ctx: OpenCodeContext): ToolObservation | null {
+function openCodeCall(raw: JsonRecord, ctx: OpenCodeContext): RawToolCall | null {
 	const state = asRecord(raw.state);
 	if (!state || (state.status !== "completed" && state.status !== "error")) return null;
 	const toolName = nonEmptyString(raw.tool) ?? nonEmptyString(raw.name);
-	if (toolName !== "bash" && toolName !== "shell") return null;
+	const isShell = toolName === "bash" || toolName === "shell";
 
 	const eventId =
 		nonEmptyString(raw.callID) ??
 		nonEmptyString(raw.call_id) ??
 		(ctx.allowIdAsCall ? nonEmptyString(raw.id) : null) ??
 		nonEmptyString(ctx.rowCallId);
-	const command = nonEmptyString(asRecord(state.input)?.command);
-	if (!eventId || !command) return null;
+	const command = isShell ? nonEmptyString(asRecord(state.input)?.command) : null;
+	if (!toolName || !eventId || (isShell && !command)) return null;
 
 	const outputParts: string[] = [];
 	if (Array.isArray(state.content)) {
@@ -89,10 +89,21 @@ function openCodeEvent(raw: JsonRecord, ctx: OpenCodeContext): ToolObservation |
 		isoTime(ctx.partTime) ||
 		isoTime(ctx.msgTime);
 
-	return makeObservation(ctx.seq, ts, command, exitCode, outputParts.join("\n"), eventId, state.status === "error");
+	return {
+		seq: ctx.seq,
+		ts,
+		tool: toolName,
+		args: state.input,
+		command: command ?? "",
+		output: outputParts.join("\n"),
+		exitCode,
+		failed: state.status === "error" || (exitCode !== null && exitCode !== 0),
+		resolved: true,
+		eventId,
+	};
 }
 
-function extractOpenCode(db: SqlDatabase, sessionId: string): ToolObservation[] {
+function readOpenCodeCalls(db: SqlDatabase, sessionId: string): RawToolCall[] {
 	const tables = tableNames(db);
 	const v2 = tables.has("session_v2") && tables.has("session_message") && sessionExists(db, "session_v2", sessionId);
 	const legacy = tables.has("session") && tables.has("message") && sessionExists(db, "session", sessionId);
@@ -144,7 +155,7 @@ function extractOpenCode(db: SqlDatabase, sessionId: string): ToolObservation[] 
 	}
 
 	let clueSeq = 0;
-	const events: ToolObservation[] = [];
+	const calls: RawToolCall[] = [];
 	for (const group of groups.values()) {
 		const meta = parseJsonRecord(group.data);
 		if (!meta) continue;
@@ -171,7 +182,7 @@ function extractOpenCode(db: SqlDatabase, sessionId: string): ToolObservation[] 
 		if (group.parts.length > 0) {
 			for (const part of group.parts) {
 				if (part.data.type !== "tool") continue;
-				const event = openCodeEvent(part.data, {
+				const call = openCodeCall(part.data, {
 					seq,
 					msgTime: group.time,
 					partTime: part.created,
@@ -179,28 +190,30 @@ function extractOpenCode(db: SqlDatabase, sessionId: string): ToolObservation[] 
 					rowCallId: part.callId,
 					allowIdAsCall: isV2,
 				});
-				if (event) events.push(event);
+				if (call) calls.push(call);
 			}
 		} else if (isV2 && Array.isArray(meta.content)) {
 			for (const item of meta.content) {
 				const block = asRecord(item);
 				if (block?.type !== "tool") continue;
-				const event = openCodeEvent(block, { seq, msgTime: group.time, allowIdAsCall: true });
-				if (event) events.push(event);
+				const call = openCodeCall(block, { seq, msgTime: group.time, allowIdAsCall: true });
+				if (call) calls.push(call);
 			}
 		}
 	}
-	return events;
+	return calls;
 }
 
 interface PendingHermesCall {
 	eventId: string;
 	seq: number;
 	ts: string;
+	tool: string;
+	args: unknown;
 	command: string | null;
 }
 
-function hermesCalls(raw: unknown): Array<{ eventId: string; command: string | null }> {
+function hermesCalls(raw: unknown): Array<Pick<PendingHermesCall, "eventId" | "tool" | "args" | "command">> {
 	if (typeof raw !== "string" || !raw.trim()) return [];
 	let parsed: unknown;
 	try {
@@ -209,15 +222,16 @@ function hermesCalls(raw: unknown): Array<{ eventId: string; command: string | n
 		return [];
 	}
 	if (!Array.isArray(parsed)) return [];
-	const calls: Array<{ eventId: string; command: string | null }> = [];
+	const calls: Array<Pick<PendingHermesCall, "eventId" | "tool" | "args" | "command">> = [];
 	for (const item of parsed) {
 		const call = asRecord(item);
 		if (!call) continue;
 		const eventId = nonEmptyString(call.id) ?? nonEmptyString(call.call_id);
 		const fn = asRecord(call.function);
-		if (!eventId || nonEmptyString(fn?.name) !== "terminal") continue;
+		const tool = nonEmptyString(fn?.name);
+		if (!eventId || !tool) continue;
 		const args = parseJsonRecord(fn?.arguments);
-		calls.push({ eventId, command: nonEmptyString(args?.command) });
+		calls.push({ eventId, tool, args, command: tool === "terminal" ? nonEmptyString(args?.command) : null });
 	}
 	return calls;
 }
@@ -235,7 +249,7 @@ function hermesResult(content: unknown): { exitCode: number | null; output: stri
 	};
 }
 
-function extractHermes(db: SqlDatabase, sessionId: string): ToolObservation[] {
+function readHermesCalls(db: SqlDatabase, sessionId: string): RawToolCall[] {
 	const tables = tableNames(db);
 	if (!tables.has("sessions") || !tables.has("messages")) return [];
 	if (!sessionExists(db, "sessions", sessionId)) return [];
@@ -263,7 +277,7 @@ function extractHermes(db: SqlDatabase, sessionId: string): ToolObservation[] {
 
 	let clueSeq = 0;
 	const pending = new Map<string, PendingHermesCall[]>();
-	const events: ToolObservation[] = [];
+	const calls: RawToolCall[] = [];
 	for (const row of rows) {
 		const role = typeof row.role === "string" ? row.role : "";
 		let seqForRow = clueSeq;
@@ -274,7 +288,7 @@ function extractHermes(db: SqlDatabase, sessionId: string): ToolObservation[] {
 		if (role === "assistant") {
 			const callTs = isoTime(row.timestamp, true);
 			for (const call of hermesCalls(row.tool_calls)) {
-				const entry: PendingHermesCall = { eventId: call.eventId, seq: seqForRow, ts: callTs, command: call.command };
+				const entry: PendingHermesCall = { ...call, seq: seqForRow, ts: callTs };
 				const queue = pending.get(call.eventId);
 				if (queue) queue.push(entry);
 				else pending.set(call.eventId, [entry]);
@@ -284,22 +298,29 @@ function extractHermes(db: SqlDatabase, sessionId: string): ToolObservation[] {
 			const queue = callId ? pending.get(callId) : undefined;
 			if (!queue || queue.length !== 1) continue;
 			const call = queue.shift()!;
-			if (!call.command) continue;
+			if (call.tool === "terminal" && !call.command) continue;
 			const result = hermesResult(row.content);
 			const ts = isoTime(row.timestamp, true) || call.ts;
-			const event = makeObservation(
-				call.seq,
+			calls.push({
+				seq: call.seq,
 				ts,
-				call.command,
-				result.exitCode,
-				result.output,
-				call.eventId,
-				result.failed,
-			);
-			if (event) events.push(event);
+				tool: call.tool,
+				args: call.args,
+				command: call.command ?? "",
+				output: result.output,
+				exitCode: result.exitCode,
+				failed: result.failed || (result.exitCode !== null && result.exitCode !== 0),
+				resolved: true,
+				eventId: call.eventId,
+			});
 		}
 	}
-	return events;
+	for (const queue of pending.values()) {
+		for (const { command, ...call } of queue) {
+			calls.push({ ...call, command: command ?? "", output: "", exitCode: null, failed: false, resolved: false });
+		}
+	}
+	return calls;
 }
 
 function splitQualifiedSessionId(harness: string, sessionId: string): string | null {
@@ -310,10 +331,15 @@ function splitQualifiedSessionId(harness: string, sessionId: string): string | n
 	return sessionId.slice(separator + 1) || null;
 }
 
-export function readSqlEvents(db: SqlDatabase, harness: string, sessionId: string): ToolObservation[] {
+/** Every tool call recorded for one session in a SQLite-backed harness store. */
+export function readSqlToolCalls(db: SqlDatabase, harness: string, sessionId: string): RawToolCall[] {
 	const rawSessionId = splitQualifiedSessionId(harness, sessionId);
 	if (!rawSessionId) return [];
-	if (harness === "opencode") return extractOpenCode(db, rawSessionId);
-	if (harness === "hermes") return extractHermes(db, rawSessionId);
+	if (harness === "opencode") return readOpenCodeCalls(db, rawSessionId);
+	if (harness === "hermes") return readHermesCalls(db, rawSessionId);
 	return [];
+}
+
+export function readSqlEvents(db: SqlDatabase, harness: string, sessionId: string): ToolObservation[] {
+	return toObservations(readSqlToolCalls(db, harness, sessionId));
 }

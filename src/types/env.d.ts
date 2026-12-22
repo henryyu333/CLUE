@@ -234,6 +234,7 @@ declare module "node:path" {
 	export function join(...paths: string[]): string;
 	export function resolve(...paths: string[]): string;
 	export function isAbsolute(p: string): boolean;
+	export const posix: { join(...paths: string[]): string; normalize(p: string): string };
 }
 
 declare module "node:zlib" {

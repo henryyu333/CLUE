@@ -46,12 +46,11 @@ import {
 	type MemoryKind,
 } from "../core/index.ts";
 import {
-	errorHistoryReport,
+	answerRecall,
 	indexRecallSessions,
 	isSessionSourceStale,
-	recallSessions,
+	recallIndexOptions,
 	showSessionWindow,
-	type RecallHarness,
 } from "../recall/index.ts";
 
 export interface McpRuntimeContext {
@@ -186,13 +185,14 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 		{
 			name: "memory_recall",
 			description:
-				"Search verbatim past conversations across all installed AI harnesses. Defaults to current project + global for privacy; pass allProjects=true only when cross-project recall is explicitly needed.",
+				"Search verbatim past conversations across all installed AI harnesses, or pass `file` to list the sessions that modified a file and the requests behind each change. Defaults to current project + global for privacy; pass allProjects=true only when cross-project recall is explicitly needed.",
 			_meta: HOT_TOOL_META,
 			annotations: READ_ONLY_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
 					query: { type: "string", description: "Search query in past conversations (fast indexed search for both CJK and English)" },
+					file: { type: "string", description: "Instead of query: file path (absolute or relative to cwd) whose past edits to look up" },
 					errorHistory: { type: "boolean", description: "Only on explicit request: look up recorded commands and reruns following this error instead of chat text." },
 					harness: {
 						type: "string",
@@ -207,7 +207,6 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 					limit: { type: "number", description: "Max results (1-30, default 8)" },
 					includeNoise: { type: "boolean" },
 				},
-				required: ["query"],
 			},
 		},
 		{
@@ -230,7 +229,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 					full: { type: "boolean" },
 					includeTools: {
 						type: "boolean",
-						description: "On explicit request only: read paired tool calls, statuses, and errors on demand from local raw logs without indexing them (default false).",
+						description: "On explicit request only: read paired tool calls, statuses, and errors on demand from local raw logs (default false).",
 					},
 				},
 				required: ["sessionId"],
@@ -577,8 +576,6 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_recall": {
-			const query = asStr(args.query);
-			if (!query) return toolText("memory_recall 需要非空 query。", true);
 			const allProjects = asBool(args.allProjects);
 			if (internalHostDir && !projectKey && !allProjects) {
 				return toolText(
@@ -586,43 +583,22 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					true,
 				);
 			}
-			const harness = asStr(args.harness)?.toLowerCase() as RecallHarness | undefined;
-			indexRecallSessions(paths.recallDbPath, {
-				harness,
-				lockPath: paths.recallLockPath,
-				worktreeSuffixes: config.worktreeSuffixes,
-				workspaceRoots: config.workspaceRoots,
-				projectAliases: config.projectAliases,
-				customSources: config.recall.customSources,
-			});
-			const limit = Math.max(1, Math.min(30, Math.floor(asNum(args.limit) ?? 8)));
-			if (asBool(args.errorHistory)) {
-				return toolText(errorHistoryReport(paths.recallDbPath, query, {
-					project: projectKey, harness, allProjects, since: asStr(args.since), until: asStr(args.until),
-					includeNoise: asBool(args.includeNoise), limit,
-				}, false));
-			}
-			const hits = recallSessions(paths.recallDbPath, {
-				query,
-				currentPrompt: currentHookPrompt(paths.home, ctx.harness, ctx.session),
-				harness,
+			const answer = answerRecall(config, paths, {
+				query: asStr(args.query),
+				file: asStr(args.file),
+				errorHistory: asBool(args.errorHistory),
+				cwd,
 				project: projectKey,
 				allProjects,
+				harness: asStr(args.harness)?.toLowerCase(),
 				since: asStr(args.since),
 				until: asStr(args.until),
-				limit,
+				limit: asNum(args.limit),
 				includeNoise: asBool(args.includeNoise),
-				synonyms: config.synonyms,
+				currentPrompt: currentHookPrompt(paths.home, ctx.harness, ctx.session),
+				currentSession: traceSession || undefined,
 			});
-			if (hits.length === 0) {
-				const hint = projectKey && !allProjects ? "（当前默认仅检索本项目与全局对话；如需跨项目请传 allProjects: true）" : "";
-				return toolText(`未检索到匹配 "${query}" 的历史原话。${hint}`);
-			}
-			const lines = hits.map(h => {
-				const shortId = h.sessionId.length > 26 ? h.sessionId.slice(0, 26) : h.sessionId;
-				return `[${shortId} | ${h.harness} | proj=${h.project} | #${h.seq} ${h.role} | ${h.ts.slice(0, 10)}]\n  标题: ${h.title}\n  原话: ${h.snippet}`;
-			});
-			return toolText(`命中 ${hits.length} 条历史原话（可用 memory_show 展开）：\n\n${lines.join("\n\n")}`);
+			return toolText(answer.text, !answer.ok);
 		}
 
 		case "memory_show": {
@@ -644,21 +620,13 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const crossProjectDenied = !res.ok && res.message.includes("属于其他项目");
 			if (!res.ok && !crossProjectDenied) {
 				indexRecallSessions(paths.recallDbPath, {
-					lockPath: paths.recallLockPath,
-					worktreeSuffixes: config.worktreeSuffixes,
-					workspaceRoots: config.workspaceRoots,
-					projectAliases: config.projectAliases,
-					customSources: config.recall.customSources,
+					...recallIndexOptions(config, paths),
 				});
 				res = showSessionWindow(paths.recallDbPath, showOpts);
 			} else if (res.ok && res.session && isSessionSourceStale(paths.recallDbPath, res.session)) {
 				indexRecallSessions(paths.recallDbPath, {
 					harness: String(res.session.harness),
-					lockPath: paths.recallLockPath,
-					worktreeSuffixes: config.worktreeSuffixes,
-					workspaceRoots: config.workspaceRoots,
-					projectAliases: config.projectAliases,
-					customSources: config.recall.customSources,
+					...recallIndexOptions(config, paths),
 				});
 				res = showSessionWindow(paths.recallDbPath, showOpts);
 			}

@@ -11,7 +11,7 @@ import {
 	type CluePaths,
 } from "../src/core/index.ts";
 import { Database } from "../src/core/sqlite.ts";
-import { indexRecallSessions, recallSessions, showSessionWindow } from "../src/recall/index.ts";
+import { RECALL_SCHEMA_VERSION, indexRecallSessions, recallSessions, showSessionWindow } from "../src/recall/index.ts";
 
 interface EvalCase {
 	slice: "cjk_2char" | "cjk_tech_compound" | "code_ident" | "mixed_bilingual" | "long_msg_needle" | "synonyms";
@@ -404,7 +404,7 @@ describe("deterministic retrieval eval harness (BM25F + Chunked FTS5 + RRF)", ()
 		const ver = (verifyDb.query("PRAGMA user_version").get() as { user_version: number }).user_version;
 		const chunks = (verifyDb.query("SELECT COUNT(*) AS n FROM message_chunks").get() as { n: number }).n;
 		verifyDb.close();
-		expect(ver).toBe(4);
+		expect(ver).toBe(RECALL_SCHEMA_VERSION);
 		expect(chunks).toBe(1);
 	});
 });

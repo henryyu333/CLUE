@@ -71,9 +71,13 @@ import {
 } from "./core/index.ts";
 import {
 	errorHistoryReport,
+	fileHistoryReport,
+	formatRecallHit,
 	getRecallSources,
 	identifyPrompt,
 	indexRecallSessions,
+	noteWorkerSession,
+	recallIndexOptions,
 	recallSessions,
 	showSessionWindow,
 	type RecallHarness,
@@ -302,6 +306,7 @@ Read:
   clue trace [--session <id>] [--json]
   clue brief [--project <key>] [--json]
   clue recall "<query>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--all]
+  clue recall --file <path> [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--json]   (sessions that modified a file, and why)
   clue recall --error "<error text>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--json]
   clue show <id-prefix> [--around <seq>] [--window 4] [--full] [--include-tools]
   clue index [--harness <name>] [--rebuild] | clue sources
@@ -365,6 +370,7 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 	const config = loadClueConfig(getFlagStr(flags, "home"));
 	const convId = String(payload.conversationId ?? payload.session_id ?? payload.sessionId ?? "");
 	const scope = traceSessionKey(harness, convId);
+	if (isWorkerRole()) noteWorkerSession(getCluePaths(config.home).recallDbPath, scope);
 	if (clean) {
 		if (scope && existsSync(config.home)) {
 			const paths = getCluePaths(config.home);
@@ -1228,11 +1234,7 @@ async function main(): Promise<void> {
 			const summary = indexRecallSessions(paths.recallDbPath, {
 				harness: getFlagStr(flags, "harness")?.toLowerCase() as RecallHarness | undefined,
 				rebuild: getFlagBool(flags, "rebuild"),
-				lockPath: paths.recallLockPath,
-				worktreeSuffixes: config.worktreeSuffixes,
-				workspaceRoots: config.workspaceRoots,
-				projectAliases: config.projectAliases,
-				customSources: config.recall.customSources,
+				...recallIndexOptions(config, paths),
 			});
 			if (json) {
 				console.log(JSON.stringify(summary, null, 2));
@@ -1271,26 +1273,29 @@ async function main(): Promise<void> {
 			const harnessFlag = getFlagStr(flags, "harness")?.toLowerCase() as RecallHarness | undefined;
 			const errorQuery = getFlagStr(flags, "error")?.trim();
 			if (hasFlag(flags, "error") && (!errorQuery || positionals.length > 1)) fail('用法：clue recall --error "<报错原文>"');
+			const fileQuery = getFlagStr(flags, "file")?.trim();
+			if (hasFlag(flags, "file") && (!fileQuery || errorQuery || positionals.length > 1)) fail("用法：clue recall --file <文件路径>");
 			if (!getFlagBool(flags, "no-refresh")) {
-				indexRecallSessions(paths.recallDbPath, {
-					harness: harnessFlag,
-					lockPath: paths.recallLockPath,
-					worktreeSuffixes: config.worktreeSuffixes,
-					workspaceRoots: config.workspaceRoots,
-					projectAliases: config.projectAliases,
-					customSources: config.recall.customSources,
-				});
+				const { warnings } = indexRecallSessions(paths.recallDbPath, { ...recallIndexOptions(config, paths), harness: harnessFlag });
+				for (const w of warnings) console.error(`⚠️ ${w}`);
 			}
 			const query = positionals.slice(1).join(" ").trim();
 			const limRaw = Number.parseInt(getFlagStr(flags, "limit") ?? "8", 10);
 			const roleFlag = getFlagStr(flags, "role")?.toLowerCase();
 			const allProjects = getFlagBool(flags, "all-projects");
+			const scope = {
+				project: projectKey, harness: harnessFlag, allProjects, includeNoise: getFlagBool(flags, "all"),
+				since: getFlagStr(flags, "since"), until: getFlagStr(flags, "until"),
+				limit: hasFlag(flags, "limit") && Number.isFinite(limRaw) ? limRaw : undefined,
+			};
 			if (errorQuery) {
-				console.log(errorHistoryReport(paths.recallDbPath, errorQuery, {
-					project: projectKey, harness: harnessFlag, allProjects, includeNoise: getFlagBool(flags, "all"),
-					since: getFlagStr(flags, "since"), until: getFlagStr(flags, "until"),
-					limit: hasFlag(flags, "limit") && Number.isFinite(limRaw) ? limRaw : undefined,
-				}, json));
+				console.log(errorHistoryReport(paths.recallDbPath, errorQuery, scope, json));
+				return;
+			}
+			const { dispatchedMarkers } = config.recall;
+			const currentSession = traceSessionKey(invoker.harness, invoker.session) || undefined;
+			if (fileQuery) {
+				console.log(fileHistoryReport(paths.recallDbPath, fileQuery, cwd, { ...scope, dispatchedMarkers, currentSession }, json));
 				return;
 			}
 			const hits = recallSessions(paths.recallDbPath, {
@@ -1305,6 +1310,8 @@ async function main(): Promise<void> {
 				limit: Math.max(1, Math.min(30, Number.isFinite(limRaw) ? limRaw : 8)),
 				includeNoise: getFlagBool(flags, "all"),
 				synonyms: config.synonyms,
+				currentSession,
+				dispatchedMarkers,
 			});
 			if (json) {
 				console.log(JSON.stringify({ query, count: hits.length, hits }, null, 2));
@@ -1315,14 +1322,7 @@ async function main(): Promise<void> {
 				return;
 			}
 			console.log(`🔎 clue 历史会话召回（命中 ${hits.length} 条；可用 \`clue show <id> --around <seq>\` 展开前后文）：\n`);
-			for (const h of hits) {
-				const shortId = h.sessionId.length > 26 ? h.sessionId.slice(0, 26) : h.sessionId;
-				console.log(
-					`[${shortId} | ${h.harness} | proj=${h.project} | #${h.seq} ${h.role} | ${h.ts.slice(0, 10)}${h.isNoise ? " | low-priority" : ""}]`,
-				);
-				console.log(`  标题: ${h.title}`);
-				console.log(`  原话: ${h.snippet}\n`);
-			}
+			for (const h of hits) console.log(`${formatRecallHit(h)}\n`);
 			return;
 		}
 
@@ -1331,11 +1331,7 @@ async function main(): Promise<void> {
 			if (!idPrefix) fail("用法：clue show <session-id-prefix> [--around <seq>] [--window 4] [--all-projects] [--full] [--include-tools]");
 			if (!getFlagBool(flags, "no-refresh")) {
 				indexRecallSessions(paths.recallDbPath, {
-					lockPath: paths.recallLockPath,
-					worktreeSuffixes: config.worktreeSuffixes,
-					workspaceRoots: config.workspaceRoots,
-					projectAliases: config.projectAliases,
-					customSources: config.recall.customSources,
+					...recallIndexOptions(config, paths),
 				});
 			}
 			const num = (k: string) => (getFlagStr(flags, k) ? Number.parseInt(getFlagStr(flags, k)!, 10) : undefined);
@@ -1351,7 +1347,7 @@ async function main(): Promise<void> {
 				includeTools: getFlagBool(flags, "include-tools"),
 			});
 			if (!res.ok) fail(res.message);
-			console.log(json ? JSON.stringify({ session: res.session, messages: res.messages }, null, 2) : res.message);
+			console.log(json ? JSON.stringify({ session: res.session, messages: res.messages, tools: res.tools }, null, 2) : res.message);
 			return;
 		}
 
@@ -1512,7 +1508,7 @@ async function main(): Promise<void> {
 				if (adapters) {
 					console.log("\n🔌 Harness 接入：");
 					for (const a of adapters) {
-						const icon = !a.detected ? "⚪" : a.wired ? "✅" : "⚠️";
+						const icon = !a.detected ? "⚪" : a.wired && !a.warnings.includes("codex-hook-untrusted") ? "✅" : "⚠️";
 						console.log(`  ${icon} ${a.harness.padEnd(15)} ${a.detail}`);
 					}
 				}

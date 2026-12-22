@@ -1,5 +1,5 @@
 import { inspectHarnessAdapters } from "../adapters/status.ts";
-import { getRecallSources, getRecentProjectSessionAnchors, refreshRecallIfStale } from "../recall/store.ts";
+import { getRecallSources, getRecentProjectSessionAnchors, recallIndexOptions, refreshRecallIfStale } from "../recall/store.ts";
 import { bootRecord, formatCoreLine, type BootRecord } from "./boot-record.ts";
 import { formatProjectBrief, getProjectBrief } from "./brief.ts";
 import { isWorkerRole, resolveClueMode, type ClueConfig, type ClueMode, type CluePaths } from "./config.ts";
@@ -85,11 +85,7 @@ export function buildBootSnapshot(
 	const worker = isWorkerRole();
 	if (opts.refreshRecall && mode === "normal") {
 		refreshRecallIfStale(paths.recallDbPath, {
-			lockPath: paths.recallLockPath,
-			worktreeSuffixes: config.worktreeSuffixes,
-			workspaceRoots: config.workspaceRoots,
-			projectAliases: config.projectAliases,
-			customSources: config.recall.customSources,
+			...recallIndexOptions(config, paths),
 		});
 	}
 
@@ -102,7 +98,11 @@ export function buildBootSnapshot(
 
 	const continuityAnchors =
 		mode === "normal" && projectKey
-			? getRecentProjectSessionAnchors(paths.recallDbPath, projectKey, { afterIso: brief?.updated_at ?? null, limit: 2 })
+			? getRecentProjectSessionAnchors(paths.recallDbPath, projectKey, {
+					afterIso: brief?.updated_at ?? null,
+					limit: 2,
+					dispatchedMarkers: config.recall.dispatchedMarkers,
+				})
 			: [];
 
 	const sections: string[] = [

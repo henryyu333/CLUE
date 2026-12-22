@@ -15,7 +15,7 @@ import {
 } from "../adapters/install.ts";
 import { INTEGRATION_MODE_DESCRIPTIONS, type IntegrationMode } from "../adapters/registry.ts";
 import { inspectAdapterState, type CustomMcpRecord } from "../adapters/state.ts";
-import { indexRecallSessions, type IndexSummary } from "../recall/store.ts";
+import { indexRecallSessions, recallIndexOptions, type IndexSummary } from "../recall/store.ts";
 import { getCluePaths, loadClueConfig, type ClueConfig, type CluePaths } from "./config.ts";
 import { ensureClueStorage } from "./storage.ts";
 import { detectUnauthorizedChanges, getHeadSha } from "./git.ts";
@@ -529,11 +529,7 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 	try {
 		const summary = indexRecallSessions(paths.recallDbPath, {
 			homeDir,
-			lockPath: paths.recallLockPath,
-			worktreeSuffixes: config.worktreeSuffixes,
-			workspaceRoots: config.workspaceRoots,
-			projectAliases: config.projectAliases,
-			customSources: config.recall.customSources,
+			...recallIndexOptions(config, paths),
 		});
 		report.index = {
 			status: summary.warnings.length > 0 ? "warning" : "applied",

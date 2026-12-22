@@ -10,6 +10,23 @@ export interface ToolObservation {
 	eventId: string;
 }
 
+/** One tool invocation as recorded by a harness, before scrubbing. Never persisted in this form. */
+export interface RawToolCall {
+	/** Sequence number of the indexed message this call follows. */
+	seq: number;
+	ts: string;
+	tool: string;
+	args: unknown;
+	/** Shell command text; empty for every non-shell tool. */
+	command: string;
+	output: string;
+	exitCode: number | null;
+	failed: boolean;
+	/** False when the log holds no result for this call. */
+	resolved: boolean;
+	eventId: string;
+}
+
 export interface ObservedSession {
 	sessionId: string;
 	harness: string;
@@ -56,4 +73,15 @@ export function makeObservation(
 		command: safeCommand.length > 512 ? `${sliceCodePoints(safeCommand, 0, 512)}…` : safeCommand,
 		exitCode: code, error, eventId,
 	};
+}
+
+/** Shell commands with a recorded result, scrubbed for storage. */
+export function toObservations(calls: readonly RawToolCall[]): ToolObservation[] {
+	const out: ToolObservation[] = [];
+	for (const call of calls) {
+		if (!call.command || !call.resolved) continue;
+		const item = makeObservation(call.seq, call.ts, call.command, call.exitCode, call.output, call.eventId, call.failed);
+		if (item) out.push(item);
+	}
+	return out;
 }

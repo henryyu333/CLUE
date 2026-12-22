@@ -2,14 +2,35 @@ import { existsSync } from "node:fs";
 import { openSqlite, type Database, type SqlDatabase } from "../core/sqlite.ts";
 import { tokenizeTextForIndex } from "../core/text.ts";
 import { chunkMessageContent } from "./chunker.ts";
+import type { ToolEventRow } from "./tool-records.ts";
 
 /**
  * Current recall.db schema version (`PRAGMA user_version`):
  * - v0/v1/v2 (legacy): `messages_fts` (trigram) + `messages_fts_bi` (Set-deduped bigram)
  * - v3: `message_chunks` + unified `chunks_fts` (`unicode61` + triggers + prefix='2 3')
- * - v4 (current): adds `sessions.title_search_tokens` + `sessions_fts` (1 row per session)
+ * - v4: adds `sessions.title_search_tokens` + `sessions_fts` (1 row per session)
+ * - v5 (current): adds `tool_events` + `session_roles`, and rejects session writes from older clue builds
  */
-export const RECALL_SCHEMA_VERSION = 4;
+export const RECALL_SCHEMA_VERSION = 5;
+
+const SOURCE_KEY_PREFIX = `v${RECALL_SCHEMA_VERSION}|`;
+
+/**
+ * Tag a source key with the schema that wrote it. Long-lived hosts keep running the clue build they
+ * loaded at startup; without the tag an old parser can silently overwrite newer rows, and the new
+ * build then skips the file as unchanged. Untagged writes are aborted by a trigger, and every source
+ * is parsed again once after a schema upgrade.
+ */
+export function stampSourceKey(sourceKey: string): string {
+	return sourceKey.startsWith(SOURCE_KEY_PREFIX) ? sourceKey : `${SOURCE_KEY_PREFIX}${sourceKey}`;
+}
+
+const STALE_WRITER_MESSAGE =
+	"会话索引已由新版 clue 升级，当前工具仍在运行旧版 clue。请重启该工具；重启前可在终端用 clue recall 查询";
+const NEWER_SCHEMA_MESSAGE = "会话索引由更新版本的 clue 建立，当前版本只能读取、不能刷新；请升级 clue 或重启当前工具";
+
+/** Raised instead of writing to an index whose schema this build does not know. Reading stays possible. */
+export class NewerRecallSchemaError extends Error {}
 
 function hasColumn(db: SqlDatabase, table: string, col: string): boolean {
 	const cols = db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
@@ -38,7 +59,7 @@ function configureWritePragmas(db: SqlDatabase): void {
 	db.exec("PRAGMA foreign_keys = ON;");
 }
 
-function runSchemaMigrationV4(db: SqlDatabase): void {
+function runSchemaMigration(db: SqlDatabase): void {
 	const migrate = db.transaction(() => {
 		// Double-check user_version inside BEGIN IMMEDIATE write lock to prevent duplicate migrations.
 		const currentVersion = getUserVersion(db);
@@ -120,15 +141,6 @@ function runSchemaMigrationV4(db: SqlDatabase): void {
 				db.exec("ALTER TABLE sessions ADD COLUMN last_user_msg TEXT NOT NULL DEFAULT '';");
 			}
 
-			// Clean up obsolete legacy FTS triggers/tables from v0-v2 so deletes never touch dead tables.
-			db.exec(`
-				DROP TRIGGER IF EXISTS messages_ai;
-				DROP TRIGGER IF EXISTS messages_ad;
-				DROP TRIGGER IF EXISTS messages_au;
-				DROP TABLE IF EXISTS messages_fts;
-				DROP TABLE IF EXISTS messages_fts_bi;
-			`);
-
 			// Backfill any pre-existing messages that do not yet have chunks (lossless v2 -> v3 upgrade).
 			const missingCount = (
 				db
@@ -198,9 +210,66 @@ function runSchemaMigrationV4(db: SqlDatabase): void {
 			INSERT INTO sessions_fts(sessions_fts) VALUES ('rebuild');
 		`);
 
+		// v4 -> v5: tool records, worker sessions and the writer guard. Clearing index_sources makes the next
+		// index pass parse every log again; sessions whose log is gone keep their stored messages.
+		if (!hasColumn(db, "sessions", "tools_indexed")) {
+			db.exec("ALTER TABLE sessions ADD COLUMN tools_indexed INTEGER NOT NULL DEFAULT 0;");
+		}
+		db.exec(`
+			CREATE TABLE IF NOT EXISTS tool_events (
+				id INTEGER PRIMARY KEY,
+				session_id TEXT NOT NULL,
+				seq INTEGER NOT NULL,
+				ts TEXT NOT NULL,
+				tool TEXT NOT NULL,
+				command TEXT,
+				exit_code INTEGER,
+				error TEXT,
+				event_id TEXT NOT NULL,
+				path TEXT,
+				file_name TEXT
+			);
+			CREATE INDEX IF NOT EXISTS idx_tool_events_session ON tool_events(session_id);
+			CREATE INDEX IF NOT EXISTS idx_tool_events_error ON tool_events(session_id) WHERE error IS NOT NULL;
+			CREATE INDEX IF NOT EXISTS idx_tool_events_file ON tool_events(file_name) WHERE file_name IS NOT NULL;
+			CREATE TABLE IF NOT EXISTS session_roles (session_id TEXT PRIMARY KEY, role TEXT NOT NULL);
+			DROP TRIGGER IF EXISTS sessions_writer_insert;
+			DROP TRIGGER IF EXISTS sessions_writer_update;
+			CREATE TRIGGER sessions_writer_insert BEFORE INSERT ON sessions
+			WHEN NEW.source_key NOT GLOB '${SOURCE_KEY_PREFIX}*' BEGIN
+				SELECT RAISE(ABORT, '${STALE_WRITER_MESSAGE}');
+			END;
+			CREATE TRIGGER sessions_writer_update BEFORE UPDATE OF source_key ON sessions
+			WHEN NEW.source_key NOT GLOB '${SOURCE_KEY_PREFIX}*' BEGIN
+				SELECT RAISE(ABORT, '${STALE_WRITER_MESSAGE}');
+			END;
+			DELETE FROM index_sources;
+		`);
+
 		db.exec(`PRAGMA user_version = ${RECALL_SCHEMA_VERSION};`);
 	});
 	migrate();
+}
+
+/**
+ * Remove the v0-v2 full-text tables. Checked on every write open, not only while migrating: a v0-v2 build
+ * recreates them empty in an already upgraded index, and their triggers then fail every session rewrite
+ * with "database disk image is malformed".
+ */
+function dropLegacyFts(db: SqlDatabase): void {
+	const found = db
+		.query("SELECT 1 FROM sqlite_master WHERE name IN ('messages_fts', 'messages_fts_bi', 'messages_ai', 'messages_ad', 'messages_au') LIMIT 1")
+		.get();
+	if (!found) return;
+	db.transaction(() => {
+		db.exec(`
+			DROP TRIGGER IF EXISTS messages_ai;
+			DROP TRIGGER IF EXISTS messages_ad;
+			DROP TRIGGER IF EXISTS messages_au;
+			DROP TABLE IF EXISTS messages_fts;
+			DROP TABLE IF EXISTS messages_fts_bi;
+		`);
+	})();
 }
 
 /**
@@ -210,10 +279,12 @@ function runSchemaMigrationV4(db: SqlDatabase): void {
 export function openRecallDb(dbPath: string): Database {
 	const db = openSqlite(dbPath);
 	try {
+		if (getUserVersion(db) > RECALL_SCHEMA_VERSION) throw new NewerRecallSchemaError(NEWER_SCHEMA_MESSAGE);
 		configureWritePragmas(db);
 		if (getUserVersion(db) < RECALL_SCHEMA_VERSION) {
-			runSchemaMigrationV4(db);
+			runSchemaMigration(db);
 		}
+		dropLegacyFts(db);
 		return db;
 	} catch (err) {
 		db.close();
@@ -267,4 +338,38 @@ export function insertMessageWithChunks(
 		insertChunk.run(msgId, sessionId, ch.chunkIdx, ch.charOffset, ch.content, ch.searchTokens);
 	}
 	return msgId;
+}
+
+/** Replace a session's tool records. `null` means none could be read, which queries report as missing evidence. */
+export function replaceToolEvents(db: SqlDatabase, sessionId: string, rows: readonly ToolEventRow[] | null): void {
+	db.query("DELETE FROM tool_events WHERE session_id = ?").run(sessionId);
+	db.query("UPDATE sessions SET tools_indexed = ? WHERE id = ?").run(rows ? 1 : 0, sessionId);
+	if (!rows) return;
+	const insert = db.query(
+		`INSERT INTO tool_events (session_id, seq, ts, tool, command, exit_code, error, event_id, path, file_name)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	);
+	for (const e of rows) {
+		const fileName = e.path ? e.path.slice(e.path.lastIndexOf("/") + 1).toLowerCase() : null;
+		insert.run(sessionId, e.seq, e.ts, e.tool, e.command, e.exitCode, e.error, e.eventId, e.path, fileName);
+	}
+}
+
+/** Remember that a session ran as a delegated worker (`CLUE_ROLE=worker`), so recall can label and rank it lower. */
+export function noteWorkerSession(dbPath: string, sessionId: string): void {
+	if (!sessionId || !existsSync(dbPath)) return;
+	try {
+		const db = openSqlite(dbPath);
+		try {
+			// A hook has seconds to answer: never wait long, and never run a migration from here.
+			db.exec("PRAGMA busy_timeout = 300;");
+			if (getUserVersion(db) !== RECALL_SCHEMA_VERSION) return;
+			if (db.query("SELECT 1 FROM session_roles WHERE session_id = ?").get(sessionId)) return;
+			db.query("INSERT OR IGNORE INTO session_roles (session_id, role) VALUES (?, 'worker')").run(sessionId);
+		} finally {
+			db.close();
+		}
+	} catch {
+		// Losing the label only affects ranking; the next prompt in this session records it again.
+	}
 }
