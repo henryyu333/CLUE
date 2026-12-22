@@ -142,19 +142,20 @@ function fileSuffix(file: string, cwd: string): string {
 	return (base && full.startsWith(base) ? full.slice(base.length) : full).toLowerCase();
 }
 
+/** Sessions that modified a file, newest first. `total` counts every match, including those beyond the limit. */
 export function queryFileHistory(
 	dbPath: string,
 	file: string,
 	cwd: string,
 	scope: EvidenceScope & { dispatchedMarkers?: readonly string[] },
 	warnings: string[],
-): FileHistoryHit[] {
+): { total: number; hits: FileHistoryHit[] } {
 	const suffix = fileSuffix(file, cwd);
 	if (!suffix || suffix.endsWith("/")) throw new Error("请提供具体的文件路径。");
 	// Delegated sub-sessions often make the actual edits, so they count here even though recall hides them.
 	const fullScope = { ...scope, includeNoise: true };
 	const db = openEvidence(dbPath, fullScope, warnings);
-	if (!db) return [];
+	if (!db) return { total: 0, hits: [] };
 	try {
 		const { where, params } = sessionFilter(fullScope);
 		const since = parseRelativeDate(scope.since);
@@ -207,7 +208,7 @@ export function queryFileHistory(
 			}
 			hit.requests = [...seen].map(([seq, text]) => ({ seq, text }));
 		}
-		return picked.map(entry => entry.hit);
+		return { total: bySession.size, hits: picked.map(entry => entry.hit) };
 	} finally {
 		db.close();
 	}
@@ -224,13 +225,14 @@ export function fileHistoryReport(
 ): string {
 	if (!file.trim()) throw new Error("请提供要查询的文件路径。");
 	const warnings: string[] = [];
-	const hits = queryFileHistory(dbPath, file.trim(), cwd, scope, warnings);
-	if (json) return JSON.stringify({ file: file.trim(), hits, warnings }, null, 2);
+	const { total, hits } = queryFileHistory(dbPath, file.trim(), cwd, scope, warnings);
+	if (json) return JSON.stringify({ file: file.trim(), total, hits, warnings }, null, 2);
 	if (hits.length === 0) {
 		const hint = scope.project && !scope.allProjects ? "默认只查本项目与全局会话，跨项目需显式放开。" : "";
 		return [`没有会话记录修改过 ${file.trim()}（不含在命令或脚本里改动的情况）。${hint}`, ...warnings].join("\n");
 	}
-	const lines = [`${hits.length} 场会话修改过 ${file.trim()}，按最近修改排列（不含在命令或脚本里改动的情况）：`];
+	const shown = hits.length < total ? `，以下是最近 ${hits.length} 场` : "";
+	const lines = [`${total} 场会话修改过 ${file.trim()}${shown}，按最近修改排列（不含在命令或脚本里改动的情况）：`];
 	for (const hit of hits) {
 		const range = hit.firstSeq === hit.lastSeq ? `#${hit.firstSeq}` : `#${hit.firstSeq}–#${hit.lastSeq}`;
 		lines.push(

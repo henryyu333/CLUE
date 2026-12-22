@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { inspectHarnessAdapters } from "../src/adapters/status.ts";
 import { buildBootSnapshot, ensureClueStorage, loadClueConfig } from "../src/core/index.ts";
-import { queryFileHistory } from "../src/recall/evidence.ts";
+import { fileHistoryReport, queryFileHistory } from "../src/recall/evidence.ts";
 import {
 	RECALL_SCHEMA_VERSION,
 	indexRecallSessions,
@@ -172,14 +172,25 @@ describe("file history", () => {
 		const scope = { project: "alpha", limit: 20 };
 		const expected = ["agy:g1", "claude:c1", "codex:x1", "omp:hashline"];
 		for (const [file, cwd] of [["src/app.ts", repo], ["app.ts", join(repo, "src")], [join(repo, "src", "app.ts"), root], [join(worktree, "src", "app.ts"), repo]] as const) {
-			const hits = queryFileHistory(db, file, cwd, scope, []);
+			const { hits } = queryFileHistory(db, file, cwd, scope, []);
 			if (file.startsWith(worktree)) expect(hits.map(h => h.sessionId)).toEqual(["omp:hashline"]);
 			else expect(hits.map(h => h.sessionId).sort()).toEqual(expected);
 		}
-		const omp = queryFileHistory(db, "src/app.ts", repo, scope, []).find(h => h.sessionId === "omp:hashline")!;
+		const omp = queryFileHistory(db, "src/app.ts", repo, scope, []).hits.find(h => h.sessionId === "omp:hashline")!;
 		expect(omp.edits).toBe(2);
 		expect(omp.requests.map(r => r.text)).toEqual(["Rename the button", "Make it blue"]);
-		expect(queryFileHistory(db, "src/app.ts", repo, { ...scope, allProjects: true }, []).map(h => h.sessionId)).toContain("omp:elsewhere");
+		expect(queryFileHistory(db, "src/app.ts", repo, { ...scope, allProjects: true }, []).hits.map(h => h.sessionId)).toContain("omp:elsewhere");
+	});
+
+	test("reports how many sessions modified the file even when the list is cut short", () => {
+		const cwd = "/Users/sample/workspace/alpha";
+		for (const id of ["a", "b", "c"]) writeOmp(id, cwd, [{ ask: id, calls: [{ name: "write", args: { path: "src/page.ts" } }] }]);
+		indexRecallSessions(db, { homeDir: root });
+		const report = (limit: number, json = false) => fileHistoryReport(db, "src/page.ts", root, { project: "alpha", limit }, json);
+		expect(report(2).startsWith("3 场会话修改过 src/page.ts，以下是最近 2 场，")).toBe(true);
+		expect(report(3).startsWith("3 场会话修改过 src/page.ts，按最近修改排列")).toBe(true);
+		const parsed = JSON.parse(report(1, true));
+		expect([parsed.total, parsed.hits.length]).toEqual([3, 1]);
 	});
 
 	test("memory_recall takes either a query or a file, and explains misuse", () => {

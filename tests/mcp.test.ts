@@ -654,7 +654,8 @@ describe("v0.1.3 MCP protocol upgrades", () => {
 		const { dir, cleanup } = makeTempEnv();
 		const workspaceRoot = mkdtempSync(join(tmpdir(), "clue-mcp-roots-"));
 		try {
-			const workspace = join(workspaceRoot, "nebula");
+			// Projects directly inside a workspace root keep their plain name, even when the temp directory is under home.
+			const workspace = join(workspaceRoot, "workspace", "nebula");
 			mkdirSync(workspace, { recursive: true });
 			const internalRoot = join(homedir(), ".gemini", "config", "plugins", "clue");
 			const scriptPath = join(workspaceRoot, "roots-client.mjs");
