@@ -50,9 +50,9 @@ exit 2
 	chmodSync(executable, 0o755);
 	const assetOs = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "darwin" : "linux";
 	const assetArch = process.arch === "arm64" ? "arm64" : "x64";
-	const assetName = `clue_0.1.0_${assetOs}_${assetArch}.tar.gz`;
+	const assetName = `clue_0.1.0_${assetOs}_${assetArch}.${assetOs === "darwin" ? "tar.xz" : "tar.gz"}`;
 	const archive = join(release, assetName);
-	execFileSync("tar", ["-czf", archive, "-C", stage, "clue"]);
+	execFileSync("tar", [assetOs === "darwin" ? "-cJf" : "-czf", archive, "-C", stage, "clue"]);
 	const digest = execFileSync("shasum", ["-a", "256", archive], { encoding: "utf8" }).split(" ")[0]!;
 	writeFileSync(join(release, "SHA256SUMS"), `${options.checksum === "invalid" ? "0".repeat(64) : digest}  ${assetName}\n`);
 	const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {

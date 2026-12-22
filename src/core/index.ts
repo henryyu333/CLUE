@@ -10,6 +10,7 @@ export * from "./memory.ts";
 export * from "./brief.ts";
 export * from "./migrate.ts";
 export * from "./receipt.ts";
+export * from "./changes.ts";
 export * from "./flashback.ts";
 export * from "./export.ts";
 export * from "./bundle.ts";

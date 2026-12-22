@@ -71,12 +71,43 @@ function inferChangedBriefScopes(memDir: string, parentRef: string, targetSha: s
 	return changed.sort();
 }
 
+export interface UndoResult {
+	ok: boolean;
+	message: string;
+	commit?: string;
+	/** The entry was changed again after the commit being undone. */
+	code?: "changed_since";
+}
+
+const CHANGED_SINCE: UndoResult = {
+	ok: false,
+	code: "changed_since",
+	message: "这条内容后来又被改过，单独撤回会覆盖后来的改动；请先撤回较新的那次。",
+};
+
+function readCommit(memDir: string, ref: string): ParsedMemoryCommit | null {
+	return parseRawCommitRecord(gitExec(memDir, ["log", "-1", "--format=%H%x1f%aI%x1f%s%x1f%B", ref]));
+}
+
+/** An undo commit carries no action of its own; undoing it restores what the original commit had written. */
+function effectiveAction(memDir: string, commit: ParsedMemoryCommit): string {
+	let current: ParsedMemoryCommit | null = commit;
+	while (current && !current.action && current.reverts.length > 0) current = readCommit(memDir, current.reverts[0]!);
+	return current?.action ?? "";
+}
+
+/** `guardLater` refuses to overwrite edits made after `targetCommit`. */
 function tryLogicalUndo(
 	memDir: string,
 	targetCommit: ParsedMemoryCommit,
 	readOnly: boolean,
-): { handled: boolean; ok: boolean; message: string; commit?: string } {
+	guardLater: boolean,
+): UndoResult & { handled: boolean } {
 	const parentRef = `${targetCommit.sha}^`;
+	const action = effectiveAction(memDir, targetCommit);
+	if (action === "unpack" && !targetCommit.action) {
+		return { handled: true, ok: false, message: "整包导入撤回后不能再恢复；需要的话请重新导入迁移包。" };
+	}
 
 	// 1. Compound full-bundle unpack undo (Scheme B: memories + briefs + config backup + recall.db sessions)
 	if (targetCommit.action === "unpack") {
@@ -250,9 +281,9 @@ function tryLogicalUndo(
 
 	// 2. Record-level logical undo on memories.jsonl (single record OR atomic dream batch; 100% conflict-free)
 	const targetIds =
-		targetCommit.action === "dream-apply" && targetCommit.ids && targetCommit.ids.length > 0
+		action === "dream-apply" && targetCommit.ids && targetCommit.ids.length > 0
 			? targetCommit.ids
-			: MEMORY_RECORD_ACTIONS.has(targetCommit.action) && targetCommit.id !== undefined
+			: MEMORY_RECORD_ACTIONS.has(action) && targetCommit.id !== undefined
 				? [targetCommit.id]
 				: [];
 
@@ -270,6 +301,11 @@ function tryLogicalUndo(
 
 		const parentRaw = readFileAtGitRef(memDir, parentRef, "memories.jsonl");
 		const parent = parentRaw !== null ? parseJsonlById(parentRaw) : { byId: new Map<number, string>(), corruptLine: null };
+
+		if (guardLater) {
+			const written = parseJsonlById(readFileAtGitRef(memDir, targetCommit.sha, "memories.jsonl") ?? "");
+			if (targetIds.some(id => current.byId.get(id) !== written.byId.get(id))) return { handled: true, ...CHANGED_SINCE };
+		}
 
 		const nextMap = new Map(current.byId);
 		let touched = 0;
@@ -292,7 +328,7 @@ function tryLogicalUndo(
 
 		const nextRaw = serializeJsonlById(nextMap);
 		atomicWriteFileSync(memPath, nextRaw, { readOnly });
-		const isBatch = targetIds.length > 1 || targetCommit.action === "dream-apply";
+		const isBatch = targetIds.length > 1 || action === "dream-apply";
 		const res = commitMemoryGitStrict(
 			memDir,
 			isBatch
@@ -320,7 +356,7 @@ function tryLogicalUndo(
 	}
 
 	// 3. Single-project logical undo on briefs.json
-	if (targetCommit.action === "brief" && targetCommit.scope && targetCommit.scope !== "global") {
+	if (action === "brief" && targetCommit.scope && targetCommit.scope !== "global") {
 		const briefsPath = join(memDir, "briefs.json");
 		const currentRaw = existsSync(briefsPath) ? readFileSync(briefsPath, "utf8") : "{}\n";
 		const currentObj = parseBriefObj(currentRaw);
@@ -328,6 +364,12 @@ function tryLogicalUndo(
 			return { handled: true, ok: false, message: "briefs.json 损坏，已中止撤回；请先运行 `clue restore`。" };
 		}
 		const parentObj = parseBriefObj(readFileAtGitRef(memDir, parentRef, "briefs.json")) ?? {};
+		if (guardLater) {
+			const written = parseBriefObj(readFileAtGitRef(memDir, targetCommit.sha, "briefs.json")) ?? {};
+			if (JSON.stringify(currentObj[targetCommit.scope]) !== JSON.stringify(written[targetCommit.scope])) {
+				return { handled: true, ...CHANGED_SINCE };
+			}
+		}
 		const hasParent = Object.prototype.hasOwnProperty.call(parentObj, targetCommit.scope);
 		const prevVal = hasParent ? parentObj[targetCommit.scope] : undefined;
 		if (JSON.stringify(currentObj[targetCommit.scope]) === JSON.stringify(prevVal)) {
@@ -366,8 +408,8 @@ function tryLogicalUndo(
 
 function undoCommitUnlocked(
 	memDir: string,
-	options?: { targetSha?: string; guardedFiles?: readonly string[]; restoreReadOnly?: boolean },
-): { ok: boolean; message: string; commit?: string } {
+	options?: { targetSha?: string; guardedFiles?: readonly string[]; restoreReadOnly?: boolean; guardLater?: boolean },
+): UndoResult {
 	const guarded =
 		options?.guardedFiles && options.guardedFiles.length > 0
 			? options.guardedFiles
@@ -389,13 +431,10 @@ function undoCommitUnlocked(
 			return { ok: false, message: "当前仅剩初始提交，为防止清空记忆，不允许继续 undo。" };
 		}
 
-		const raw = gitExec(memDir, ["log", "-1", "--format=%H%x1f%aI%x1f%s%x1f%B%x1e", target]);
-		const parsed = parseRawCommitRecord(raw.split("\x1e")[0] ?? "");
+		const parsed = readCommit(memDir, target);
 		if (parsed) {
-			const logical = tryLogicalUndo(memDir, parsed, readOnly);
-			if (logical.handled) {
-				return { ok: logical.ok, message: logical.message, commit: logical.commit };
-			}
+			const { handled, ...result } = tryLogicalUndo(memDir, parsed, readOnly, options?.guardLater === true);
+			if (handled) return result;
 		}
 
 		// Fallback to git revert for non-structured / manual commits
@@ -423,8 +462,10 @@ function undoCommitUnlocked(
 export function undoMemoryCommit(
 	memDir: string,
 	options?: { targetSha?: string; guardedFiles?: readonly string[]; restoreReadOnly?: boolean },
-): { ok: boolean; message: string; commit?: string } {
-	return withMemoryLock(join(memDir, ".clue.lock"), () => undoCommitUnlocked(memDir, options));
+): UndoResult {
+	return withMemoryLock(join(memDir, ".clue.lock"), () =>
+		undoCommitUnlocked(memDir, { ...options, guardLater: Boolean(options?.targetSha) }),
+	);
 }
 
 /** Revert every non-reverted memory commit belonging to a specific session (newest first, conflict-free). */

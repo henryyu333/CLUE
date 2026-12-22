@@ -15,8 +15,8 @@ command -v git >/dev/null 2>&1 || fail "Git is required: https://git-scm.com"
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 
 case "$(uname -s)" in
-	Darwin) os=darwin ;;
-	Linux) os=linux ;;
+	Darwin) os=darwin; archive=tar.xz; decompress=-J ;;
+	Linux) os=linux; archive=tar.gz; decompress=-z ;;
 	*) fail "unsupported operating system: $(uname -s)" ;;
 esac
 case "$(uname -m)" in
@@ -44,7 +44,7 @@ fi
 printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail "invalid release version: $version"
 
 version_number=${version#v}
-asset="clue_${version_number}_${os}_${arch}.tar.gz"
+asset="clue_${version_number}_${os}_${arch}.$archive"
 base="${CLUE_RELEASE_BASE_URL:-https://github.com/$REPO/releases/download/$version}"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/clue-install.XXXXXX") || fail "could not create a temporary directory"
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
@@ -64,7 +64,7 @@ fi
 
 staging="$tmp/package"
 mkdir -p "$staging"
-entries=$(tar -tzf "$tmp/$asset") || fail "archive listing failed"
+entries=$(tar "$decompress" -tf "$tmp/$asset") || fail "archive listing failed"
 printf '%s\n' "$entries" | while IFS= read -r entry; do
 	case "$entry" in
 		./|./clue|clue) ;;
@@ -72,7 +72,7 @@ printf '%s\n' "$entries" | while IFS= read -r entry; do
 	esac
 done
 [ "$(printf '%s\n' "$entries" | grep -Ec '^(\./)?clue$')" -eq 1 ] || fail "archive must contain exactly one clue executable"
-tar -xzf "$tmp/$asset" -C "$staging" || fail "archive extraction failed"
+tar "$decompress" -xf "$tmp/$asset" -C "$staging" || fail "archive extraction failed"
 [ -f "$staging/clue" ] || fail "archive does not contain the expected clue executable"
 [ ! -L "$staging/clue" ] || fail "archive executable must not be a symlink"
 

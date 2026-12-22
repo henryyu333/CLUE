@@ -45,7 +45,8 @@ export interface Memory {
 export type MemoryBatchOperation =
 	| { type: "rescope"; id: number; toScope: string; reason?: string }
 	| { type: "supersede"; id: number; supersededBy: number; reason?: string }
-	| { type: "archive"; id: number; reason?: string };
+	| { type: "archive"; id: number; reason?: string }
+	| { type: "retitle"; id: number; title: string; reason?: string };
 
 export interface MemoryBatchResult {
 	ok: boolean;
@@ -72,6 +73,8 @@ export interface RememberInput {
 	paths?: string[] | string;
 	evidence?: string;
 	expiresAt?: string;
+	/** Verbatim user words behind this memory; kept with the commit so the conversation can be located later. */
+	quote?: string;
 }
 
 export interface UpdateMemoryInput {
@@ -88,12 +91,17 @@ export interface UpdateMemoryInput {
 	paths?: string[] | string;
 	evidence?: string;
 	expiresAt?: string;
+	quote?: string;
 	forcePin?: boolean;
+	/** Refuse the write unless the entry still has this `updated_at`. */
+	ifUpdatedAt?: string;
 }
 
 export interface MemoryWriteResult {
 	ok: boolean;
 	message: string;
+	/** Why the write was refused: changed since it was read, pinned without `forcePin`, or no room left for pinned text. */
+	code?: "stale" | "pinned" | "core_full";
 	memory?: Memory;
 	commit?: string | null;
 	conflicts?: Array<{ id: number; title: string; reason: string }>;
@@ -313,6 +321,19 @@ export function checkPinnedBudget(
 		return `置顶核心区预算已满（预计 ${nextCost}/${config.limits.bootCoreChars} 字），为防止核心铁律被静默挤出，请先精简或取消置顶旧条目（\`clue unpin <id>\`），或改存为普通记忆。`;
 	}
 	return null;
+}
+
+const QUOTE_CHARS = 200;
+
+/** Commit trailer value for a user quote. Unsafe text is dropped rather than failing the write. */
+export function quoteTrailer(raw?: string): string | undefined {
+	const quote = [...cleanLine(raw ?? "").replace(/^[「『“"]+|[」』”"]+$/g, "")].slice(0, QUOTE_CHARS).join("");
+	return quote && scanMemoryContent(quote).ok ? quote : undefined;
+}
+
+export function checkUnchanged(row: Memory, ifUpdatedAt?: string): MemoryWriteResult | null {
+	if (ifUpdatedAt === undefined || row.updated_at === ifUpdatedAt) return null;
+	return { ok: false, code: "stale", memory: row, message: `记忆 #${row.id} 在你打开之后被改过，没有写入；请重新读取后再改。` };
 }
 
 export function writeAndCommitMemories(

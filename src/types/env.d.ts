@@ -36,6 +36,7 @@ declare module "bun:test" {
 	export interface Matchers<T> {
 		toBe(expected: unknown): void;
 		toEqual(expected: unknown): void;
+		toMatchObject(expected: unknown): void;
 		toBeTruthy(): void;
 		toBeFalsy(): void;
 		toBeNull(): void;
@@ -91,6 +92,7 @@ declare const process: {
 	cwd(): string;
 	kill(pid: number, signal?: number | string): boolean;
 	exit(code?: number): never;
+	exitCode?: number;
 	stdin: AsyncIterable<Uint8Array | string> & {
 		isTTY?: boolean;
 		on(event: "data", listener: (chunk: string | Uint8Array) => void): unknown;

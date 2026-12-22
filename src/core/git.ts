@@ -31,6 +31,8 @@ export interface ParsedMemoryCommit {
 	detail?: string;
 	harness: string;
 	session: string;
+	/** The user's own words behind this write, as passed by the caller. */
+	quote?: string;
 	reverts: string[];
 }
 
@@ -334,8 +336,36 @@ export function parseRawCommitRecord(rec: string): ParsedMemoryCommit | null {
 		detail: trailerFirst(body, "Clue-Detail") || undefined,
 		harness: trailerFirst(body, "Clue-Harness"),
 		session: trailerFirst(body, "Clue-Session"),
+		quote: trailerFirst(body, "Clue-Quote") || undefined,
 		reverts,
 	};
+}
+
+/**
+ * Commits undone by a revert that is itself still in effect. Undoing an undo brings the original back.
+ * `commits` must be oldest first.
+ */
+export function findReverted(commits: readonly ParsedMemoryCommit[]): Map<string, ParsedMemoryCommit> {
+	const revertedBy = new Map<string, ParsedMemoryCommit>();
+	for (let i = commits.length - 1; i >= 0; i--) {
+		const reverter = commits[i]!;
+		if (reverter.reverts.length === 0 || revertedBy.has(reverter.sha)) continue;
+		for (const ref of reverter.reverts) {
+			for (let j = i - 1; j >= 0; j--) {
+				if (!commits[j]!.sha.startsWith(ref)) continue;
+				revertedBy.set(commits[j]!.sha, reverter);
+				break;
+			}
+		}
+	}
+	return revertedBy;
+}
+
+/** Every commit in the memory repository, oldest first, including reverts and hand edits. */
+export function readMemoryLog(memDir: string, range: readonly string[] = []): ParsedMemoryCommit[] {
+	if (!existsSync(join(memDir, ".git")) || !hasHead(memDir)) return [];
+	const raw = git(memDir, ["log", "--reverse", "--format=%H%x1f%aI%x1f%s%x1f%B%x1e", ...range]);
+	return raw.split("\x1e").map(parseRawCommitRecord).filter((c): c is ParsedMemoryCommit => c !== null);
 }
 
 /**
@@ -344,37 +374,20 @@ export function parseRawCommitRecord(rec: string): ParsedMemoryCommit | null {
  */
 export function queryMemoryCommits(memDir: string, q: CommitQuery = {}): ParsedMemoryCommit[] {
 	try {
-		if (!existsSync(join(memDir, ".git")) || !hasHead(memDir)) return [];
-		const args = ["log", "--reverse", "--format=%H%x1f%aI%x1f%s%x1f%B%x1e"];
-		if (q.sinceSha) args.push(`${q.sinceSha}..HEAD`);
-		else if (q.sinceIso) args.push(`--since=${q.sinceIso}`);
-		else if (q.limit !== 0) args.push(`-${Math.max(1, q.limit ?? (q.session ? 500 : 40))}`);
+		const range: string[] = [];
+		if (q.sinceSha) range.push(`${q.sinceSha}..HEAD`);
+		else if (q.sinceIso) range.push(`--since=${q.sinceIso}`);
+		else if (q.limit !== 0) range.push(`-${Math.max(1, q.limit ?? (q.session ? 500 : 40))}`);
 
-		const raw = git(memDir, args);
-		if (!raw) return [];
-
-		const parsed: ParsedMemoryCommit[] = [];
-		const revertedShas = new Set<string>();
-
-		for (const rec of raw.split("\x1e")) {
-			const item = parseRawCommitRecord(rec);
-			if (!item) continue;
-			for (const r of item.reverts) revertedShas.add(r);
-			parsed.push(item);
-		}
+		const parsed = readMemoryLog(memDir, range);
+		const reverted = q.excludeReverted === false ? null : findReverted(parsed);
 
 		const wantSession = q.session?.trim() || "";
 		const wantHarness = q.harness?.trim().toLowerCase() || "";
-		const skipReverted = q.excludeReverted !== false;
 
 		return parsed.filter(c => {
 			if (!c.action) return false;
-			if (skipReverted) {
-				const lower = c.sha.toLowerCase();
-				for (const rev of revertedShas) {
-					if (lower.startsWith(rev) || rev.startsWith(lower)) return false;
-				}
-			}
+			if (reverted?.has(c.sha)) return false;
 			if (wantSession && c.session !== wantSession) return false;
 			if (wantHarness && c.harness.toLowerCase() !== wantHarness) return false;
 			return true;

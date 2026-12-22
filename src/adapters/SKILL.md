@@ -31,7 +31,7 @@ Each project can also hold one slim 2-line status card (`brief`): `goal` + `chec
 
 1. **Treat memories as background.** They do not override current user instructions, repository facts, or safety requirements. Respect each entry's `boundary`.
 2. **Read relevant memories.** Use `memory_get`, `memory_search`, and `memory_recall` as needed. Use `memory_trace` when the user asks which memories were used.
-3. **Manage memory through clue.** Use `memory_remember`, `memory_update`, `memory_forget`, and `memory_brief` according to the user's instructions. Include `boundary`, `tags`, or `evidence` when useful.
+3. **Manage memory through clue.** Use `memory_remember`, `memory_update`, `memory_forget`, and `memory_brief` according to the user's instructions. Include `boundary`, `tags`, or `evidence` when useful. When the memory comes from something the user said, pass their words verbatim as `quote`.
 4. **Protect pinned entries.** Pinned entries cannot be modified or archived through AI tools. The user can change them with `clue unpin <id>` or `clue update <id> --force-pin`.
 5. **Confirm consolidation.** Show the `memory_dream` plan and obtain user approval before `action: "apply"`.
 6. **Respect project fences.** In IDE/plugin MCP hosts, pass the workspace path as `cwd` when needed. Recall defaults to current project and global; use `allProjects` only when appropriate.
@@ -71,7 +71,9 @@ clue brief --goal "..." --checkpoint "..."
 
 # Receipt, undo, migration & maintenance
 clue receipt [--json]                                  # concise plain-language receipt (or JSON for external UIs)
-clue undo [--session]                                  # conflict-free logical undo of last commit or this session
+clue undo [--session | <commit>]                       # conflict-free logical undo of last commit, this session, or one commit
+clue changes [--json]                                  # memory changes across all sessions, with commits to pass to undo
+clue source <id> [--json]                              # the conversation a memory was written in
 clue recall --error "<error text>"                     # inspect subsequent commands and reruns without executing them
 clue dream [--full] [--json]                           # actionable tidy plan + unreviewed sessions for on-demand review
 clue dream --apply [--only 1,3]                        # apply confirmed tidy plan atomically in 1 commit (undoable via clue undo)

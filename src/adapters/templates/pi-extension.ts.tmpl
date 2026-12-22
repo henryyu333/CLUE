@@ -33,6 +33,7 @@ import {
 	resolveClueMode,
 	resolveProjectIdentity,
 	resolveProjectKey,
+	resolveScope,
 	searchMemories,
 	setMemoryArchived,
 	skippedBriefSlots,
@@ -336,7 +337,8 @@ export default function clueMemory(pi: HostApi) {
 			_u: unknown,
 			ctx: HostContext,
 		) {
-			const scope = params.scope?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
+			const projectKey = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
+			const scope = params.scope?.trim() ? resolveScope(params.scope, projectKey) : projectKey;
 			const rows = searchMemories(paths, {
 				query: params.query,
 				kind: params.kind ?? "all",
@@ -491,7 +493,7 @@ export default function clueMemory(pi: HostApi) {
 		name: "memory_remember",
 		label: "Save memory (clue)",
 		description:
-			"Save a personal memory and commit it to Git. Use memory_undo to reverse a change.",
+			"Save a personal memory and commit it to Git. Use memory_undo to reverse a change. When the user said it, pass their own words verbatim as `quote`.",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({
@@ -504,6 +506,7 @@ export default function clueMemory(pi: HostApi) {
 			scope: z.string().optional(),
 			tags: z.array(z.string()).optional(),
 			source: z.string().optional(),
+			quote: z.string().optional(),
 		}),
 		async execute(
 			_id: string,
@@ -517,6 +520,7 @@ export default function clueMemory(pi: HostApi) {
 				scope?: string;
 				tags?: string[];
 				source?: string;
+				quote?: string;
 			},
 			_s: unknown,
 			_u: unknown,
@@ -552,6 +556,7 @@ export default function clueMemory(pi: HostApi) {
 			scope: z.string().optional(),
 			tags: z.array(z.string()).optional(),
 			source: z.string().optional(),
+			quote: z.string().optional(),
 		}),
 		async execute(
 			_id: string,
@@ -566,12 +571,16 @@ export default function clueMemory(pi: HostApi) {
 				scope?: string;
 				tags?: string[];
 				source?: string;
+				quote?: string;
 			},
 			_s: unknown,
 			_u: unknown,
 			ctx: HostContext,
 		) {
-			const res = updateMemory(config, paths, { ...params, forcePin: false }, { invoker: invokerOf(ctx) });
+			const res = updateMemory(config, paths, { ...params, forcePin: false }, {
+				defaultScope: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes),
+				invoker: invokerOf(ctx),
+			});
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},
 	});
@@ -684,8 +693,9 @@ export default function clueMemory(pi: HostApi) {
 			operations: z
 				.array(
 					z.object({
-						type: z.enum(["rescope", "supersede", "archive"]),
+						type: z.enum(["rescope", "supersede", "archive", "retitle"]),
 						id: z.number(),
+						title: z.string().optional(),
 						toScope: z.string().optional(),
 						supersededBy: z.number().optional(),
 						reason: z.string().optional(),

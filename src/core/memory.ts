@@ -5,9 +5,11 @@ import {
 	MEMORY_KIND_LABEL,
 	WORKER_REFUSAL,
 	checkPinnedBudget,
+	checkUnchanged,
 	checkWriteGuard,
 	isMemoryKind,
 	normalizeExpiresAt,
+	quoteTrailer,
 	readMemoriesStrict,
 	validateMemoryFields,
 	writeAndCommitMemories,
@@ -19,7 +21,16 @@ import {
 	type RememberInput,
 	type UpdateMemoryInput,
 } from "./memory-store.ts";
-import { cleanLine, normalizeForMatch, normalizePaths, normalizeScope, normalizeTags, textSimilarity } from "./text.ts";
+import {
+	UNKNOWN_PROJECT_SCOPE,
+	cleanLine,
+	normalizeForMatch,
+	normalizePaths,
+	normalizeScope,
+	normalizeTags,
+	resolveScope,
+	textSimilarity,
+} from "./text.ts";
 
 export * from "./memory-store.ts";
 export * from "./memory-query.ts";
@@ -55,7 +66,8 @@ export function rememberMemory(
 	const valErr = validateMemoryFields(config, { title, body, boundary, tags, aliases, paths: memPaths, source, evidence });
 	if (valErr) return { ok: false, message: valErr };
 
-	const scope = normalizeScope(input.scope, input.kind === "preference" ? "global" : (ctx.defaultScope ?? "global"));
+	const scope = resolveScope(input.scope, ctx.defaultScope, input.kind === "preference" ? "global" : (ctx.defaultScope ?? "global"));
+	if (!scope) return { ok: false, message: UNKNOWN_PROJECT_SCOPE };
 
 	return withMemoryLock(paths.lockPath, () => {
 		const guardErr = checkWriteGuard(paths);
@@ -101,7 +113,7 @@ export function rememberMemory(
 		};
 
 		const pinErr = checkPinnedBudget(config, rows, row);
-		if (pinErr) return { ok: false, message: pinErr };
+		if (pinErr) return { ok: false, code: "core_full", message: pinErr };
 
 		const conflicts = findPotentialConflicts(rows, row);
 
@@ -120,6 +132,7 @@ export function rememberMemory(
 				"Clue-Detail": row.body.slice(0, 96),
 				"Clue-Harness": ctx.invoker.harness,
 				"Clue-Session": ctx.invoker.session,
+				"Clue-Quote": quoteTrailer(input.quote),
 			},
 		);
 		if (!commitRes.ok) return { ok: false, message: commitRes.message };
@@ -154,9 +167,11 @@ export function updateMemory(
 	config: ClueConfig,
 	paths: CluePaths,
 	input: UpdateMemoryInput,
-	ctx: { invoker: InvokerInfo },
+	ctx: { defaultScope?: string | null; invoker: InvokerInfo },
 ): MemoryWriteResult {
 	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL };
+	const nextScope = input.scope === undefined ? undefined : resolveScope(input.scope, ctx.defaultScope, "");
+	if (nextScope === null) return { ok: false, message: UNKNOWN_PROJECT_SCOPE };
 
 	return withMemoryLock(paths.lockPath, () => {
 		const guardErr = checkWriteGuard(paths);
@@ -169,9 +184,12 @@ export function updateMemory(
 		const idx = rows.findIndex(r => r.id === input.id);
 		if (idx === -1) return { ok: false, message: `未找到记忆 #${input.id}。` };
 		const prev = rows[idx]!;
+		const stale = checkUnchanged(prev, input.ifUpdatedAt);
+		if (stale) return stale;
 		if (prev.pinned && !input.forcePin) {
 			return {
 				ok: false,
+				code: "pinned",
 				message: `记忆 #${prev.id}（${prev.title}）已置顶保护，AI 无权直接改动；仅用户本人在终端使用 \`clue update ${prev.id} --force-pin\` 或 \`clue unpin ${prev.id}\` 可修改。`,
 			};
 		}
@@ -194,7 +212,7 @@ export function updateMemory(
 		const next: Memory = {
 			...prev,
 			kind: input.kind && isMemoryKind(input.kind) ? input.kind : prev.kind,
-			scope: input.scope !== undefined ? normalizeScope(input.scope, prev.scope) : prev.scope,
+			scope: nextScope || prev.scope,
 			title: input.title !== undefined ? cleanLine(input.title) : prev.title,
 			body: input.body !== undefined ? cleanLine(input.body) : prev.body,
 			tags: input.tags !== undefined ? normalizeTags(input.tags) : prev.tags,
@@ -230,7 +248,7 @@ export function updateMemory(
 		// Enforce pinned budget when newly pinning or growing a pinned entry.
 		if (next.pinned && (!prev.pinned || next.body.length > prev.body.length || (next.boundary ?? "").length > (prev.boundary ?? "").length)) {
 			const pinErr = checkPinnedBudget(config, rows, next, prev.id);
-			if (pinErr) return { ok: false, message: pinErr };
+			if (pinErr) return { ok: false, code: "core_full", message: pinErr };
 		}
 
 		const changed =
@@ -264,6 +282,7 @@ export function updateMemory(
 				"Clue-Detail": prev.title !== next.title ? `原：${prev.title}` : next.body.slice(0, 96),
 				"Clue-Harness": ctx.invoker.harness,
 				"Clue-Session": ctx.invoker.session,
+				"Clue-Quote": quoteTrailer(input.quote),
 			},
 		);
 		if (!commitRes.ok) return { ok: false, message: commitRes.message };
@@ -283,7 +302,7 @@ export function setMemoryArchived(
 	paths: CluePaths,
 	id: number,
 	archived: boolean,
-	ctx: { invoker: InvokerInfo; forcePin?: boolean; reason?: string; supersededBy?: number },
+	ctx: { invoker: InvokerInfo; forcePin?: boolean; reason?: string; supersededBy?: number; ifUpdatedAt?: string },
 ): MemoryWriteResult {
 	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL };
 
@@ -298,9 +317,12 @@ export function setMemoryArchived(
 		const idx = rows.findIndex(r => r.id === id);
 		if (idx === -1) return { ok: false, message: `未找到记忆 #${id}。` };
 		const prev = rows[idx]!;
+		const stale = checkUnchanged(prev, ctx.ifUpdatedAt);
+		if (stale) return stale;
 		if (archived && prev.pinned && !ctx.forcePin) {
 			return {
 				ok: false,
+				code: "pinned",
 				message: `记忆 #${prev.id}（${prev.title}）已置顶保护，AI 不能直接归档；请用户本人在终端先 \`clue unpin ${prev.id}\` 或使用 \`--force-pin\`。`,
 			};
 		}
@@ -363,7 +385,7 @@ export function setMemoryArchived(
 }
 
 /**
- * Apply an approved batch of tidy operations (rescope / supersede / archive) in ONE atomic Git commit,
+ * Apply an approved batch of tidy operations (rescope / supersede / archive / retitle) in ONE atomic Git commit,
  * so `clue undo` / `memory_undo` can revert the entire batch cleanly without merge conflicts.
  */
 export function applyMemoryBatch(
@@ -439,6 +461,17 @@ export function applyMemoryBatch(
 				row.updated_at = now;
 				changedIds.add(row.id);
 				notes.push(`archive #${row.id}`);
+			} else if (op.type === "retitle") {
+				const title = cleanLine(op.title ?? "");
+				const invalid = title ? validateMemoryFields(config, { title }) : "标题为空";
+				if (invalid || title === row.title) {
+					skipped.push(`#${op.id}: ${invalid ?? "标题没有变化"}`);
+					continue;
+				}
+				notes.push(`retitle #${row.id}: ${row.title} -> ${title}`);
+				row.title = title;
+				row.updated_at = now;
+				changedIds.add(row.id);
 			}
 		}
 
@@ -490,7 +523,7 @@ export function setMemoryPinned(
 	paths: CluePaths,
 	id: number,
 	pinned: boolean,
-	ctx: { invoker: InvokerInfo },
+	ctx: { invoker: InvokerInfo; ifUpdatedAt?: string },
 ): MemoryWriteResult {
 	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL };
 
@@ -505,13 +538,15 @@ export function setMemoryPinned(
 		const idx = rows.findIndex(r => r.id === id);
 		if (idx === -1) return { ok: false, message: `未找到记忆 #${id}。` };
 		const prev = rows[idx]!;
+		const stale = checkUnchanged(prev, ctx.ifUpdatedAt);
+		if (stale) return stale;
 		if (prev.pinned === pinned) {
 			return { ok: true, memory: prev, message: `记忆 #${id} 已经是${pinned ? "置顶" : "普通"}状态。` };
 		}
 		const next: Memory = { ...prev, pinned, updated_at: new Date().toISOString() };
 		if (pinned) {
 			const pinErr = checkPinnedBudget(config, rows, next, prev.id);
-			if (pinErr) return { ok: false, message: pinErr };
+			if (pinErr) return { ok: false, code: "core_full", message: pinErr };
 		}
 		const commitRes = writeAndCommitMemories(
 			paths,

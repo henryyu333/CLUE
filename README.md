@@ -92,6 +92,10 @@ Sessions that ran with `CLUE_ROLE=worker` are labelled `派工任务` (delegated
 
 Run `clue dream` in a project to review memories that may be out of date: version numbers that no longer match the project's `package.json` (version mismatch), referenced project files changed by later Git commits (implementation changed), and entries that may turn an assistant's one-off steps into standing rules (procedure to review), distinguishing procedures the user explicitly asked for from steps the assistant adopted on its own, with recall evidence. `clue status` and the memory brief show how many of each were found. These findings list reasons and evidence for review only; Clue never rewrites or archives memories based on them, and they are not part of `clue dream --apply`. Only files inside the current project are read, path traversal and symlink escapes are rejected, and recognized secrets are redacted.
 
+The tidy plan also completes titles that an older import cut short, and files memories saved under the literal scope `project` into the project they were written in.
+
+`clue source <id>` jumps to the user's own words when the assistant saved them with the memory; otherwise it shows the messages just before the memory was written. Memories whose conversation is no longer indexed, or that came from a migration bundle, have no source. `clue undo <commit>` refuses when the same memory was changed again later.
+
 `clue dream` also lists recurring errors not covered by a saved pitfall. Run `clue index` to refresh session references. Use `clue recall --error "error text"` (or `memory_recall` with `errorHistory: true`) to inspect later commands, reruns and recurrences. A successful command alone does not prove a fix.
 
 Tool evidence comes from available local OMP, Pi, Claude Code, Codex, Antigravity, OpenCode and Hermes logs. While indexing, Clue redacts recognized secrets and stores the paths of modified files, plus the commands, exit codes and first error line of sessions that hit an error, in the local `recall.db`. These records stay out of Git, ordinary search and startup context. `clue show <id> --include-tools` reads full tool calls live from the log. Missing evidence stays unknown. This lookup covers the current project and global sessions; use `--all-projects` to explicitly include other projects.
@@ -102,7 +106,9 @@ Useful commands:
 clue setup --discover        # read-only scan of tools & recommended modes
 clue doctor --adapters       # verify store integrity and wiring status
 clue digest                  # opt-in read-only CORE.md summary of global pinned core
-clue undo                    # conflict-free logical undo of last write or unpack
+clue changes                 # memory changes across all tools and sessions
+clue undo [<commit>]         # undo the last write or unpack, or one change from the list
+clue source <id>             # show the conversation a memory was written in
 ```
 
 ## Data, privacy & portability

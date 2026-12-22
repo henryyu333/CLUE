@@ -459,6 +459,12 @@ export function searchMemories(paths: CluePaths, opts: SearchMemoriesOptions = {
 
 const OVERRIDE_CUE_RE = /(?:改用|不再|弃用|替换|废弃|改为|改为使用|切换为|instead\s+of|replaced|deprecated|migrated\s+to|no\s+longer)/i;
 
+/** Identifiers named in the same clause as a replacement phrase, e.g. `redis` in "不再依赖 Redis". */
+function replacedEntities(m: Pick<Memory, "title" | "body">): Set<string> {
+	const clauses = `${m.title}\n${m.body}`.split(/[，。；;！？\n]|, |\. /).filter(c => OVERRIDE_CUE_RE.test(c));
+	return new Set(tokenizeTextForIndex(clauses.join("\n")).exactTokens);
+}
+
 export interface ConflictCandidate {
 	id: number;
 	title: string;
@@ -478,23 +484,24 @@ export function findPotentialConflicts(
 	const activeSameScope = rows.filter(r => r.status === "active" && r.scope === candidate.scope && r.id !== excludeId);
 	if (activeSameScope.length === 0) return [];
 
-	// Compute document frequency of tokens across active same-scope entries to identify rare entities
+	// CJK bigrams are word fragments, so only identifiers and tags count as entities.
+	const entitiesOf = (m: Pick<Memory, "title" | "body" | "tags">): Set<string> =>
+		new Set([...tokenizeTextForIndex(`${m.title} ${m.body}`).exactTokens, ...m.tags.map(t => t.toLowerCase())]);
+
+	// Compute document frequency across active same-scope entries to identify rare entities
 	const docFreq = new Map<string, number>();
 	const rowTokens = new Map<number, Set<string>>();
 	for (const r of activeSameScope) {
-		const toks = new Set(tokenizeTextForIndex(`${r.title} ${r.tags.join(" ")} ${(r.paths ?? []).join(" ")} ${r.body}`).allTokens);
+		const toks = entitiesOf(r);
 		rowTokens.set(r.id, toks);
 		for (const t of toks) docFreq.set(t, (docFreq.get(t) ?? 0) + 1);
 	}
 
 	const candText = `${candidate.title} ${candidate.body}`;
-	const candToks = new Set(
-		tokenizeTextForIndex(`${candidate.title} ${candidate.tags.join(" ")} ${(candidate.paths ?? []).join(" ")} ${candidate.body}`)
-			.allTokens,
-	);
+	const candToks = entitiesOf(candidate);
 	const candPaths = new Set((candidate.paths ?? []).map(p => p.toLowerCase()));
-	const hasOverrideCue = OVERRIDE_CUE_RE.test(candText);
-	const rareCeiling = Math.max(2, Math.ceil(activeSameScope.length * 0.2));
+	const candReplaced = replacedEntities(candidate);
+	const rareCeiling = Math.max(2, Math.ceil(activeSameScope.length * 0.05));
 
 	const out: Array<ConflictCandidate & { score: number }> = [];
 	for (const r of activeSameScope) {
@@ -518,15 +525,17 @@ export function findPotentialConflicts(
 			score += 3 * sharedPaths.length;
 			reasons.push(`同路径 ${sharedPaths.slice(0, 2).join(", ")}`);
 		}
-		if (sharedRare.length >= 2) {
-			score += sharedRare.length;
-			reasons.push(`共享关键实体 ${sharedRare.slice(0, 3).join("/")}`);
-		} else if (sharedRare.length === 1 && hasOverrideCue && r.kind === candidate.kind) {
-			score += 2.5;
-			reasons.push(`含替代信号且共享 ${sharedRare[0]}`);
+		// Two entries about the same thing only conflict when one of them says that thing was replaced.
+		if (sharedRare.length > 0 && r.kind === candidate.kind) {
+			const replaced = replacedEntities(r);
+			const disputed = sharedRare.filter(t => candReplaced.has(t) || replaced.has(t));
+			if (disputed.length > 0) {
+				score += 2 + disputed.length;
+				reasons.push(`含替代信号且共享 ${disputed.slice(0, 3).join("/")}`);
+			}
 		}
 
-		if (score >= 3 || (sharedRare.length >= 3 && sim < 0.55)) {
+		if (score >= 3) {
 			out.push({ id: r.id, title: r.title, reason: reasons.join("；"), score });
 		}
 	}

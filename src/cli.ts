@@ -34,6 +34,7 @@ import {
 	inspectMemoriesFile,
 	isMemoryKind,
 	isWorkerRole,
+	listMemoryChanges,
 	listActiveMemories,
 	loadClueConfig,
 	lockFilesReadOnly,
@@ -53,6 +54,7 @@ import {
 	resolveClueMode,
 	resolveProjectIdentity,
 	resolveProjectKey,
+	resolveScope,
 	restoreTruthFiles,
 	searchMemories,
 	setMemoryArchived,
@@ -65,6 +67,7 @@ import {
 	unpackMemoryBundle,
 	updateMemory,
 	updateProjectBrief,
+	UNKNOWN_PROJECT_SCOPE,
 	type ClueMode,
 	type MemoryBatchOperation,
 	type MemoryKind,
@@ -72,13 +75,16 @@ import {
 import {
 	errorHistoryReport,
 	fileHistoryReport,
+	formatMemorySource,
 	formatRecallHit,
 	getRecallSources,
 	identifyPrompt,
+	listMemoryOrigins,
 	indexRecallSessions,
 	noteWorkerSession,
 	recallIndexOptions,
 	recallSessions,
+	readMemorySource,
 	showSessionWindow,
 	type RecallHarness,
 } from "./recall/index.ts";
@@ -109,6 +115,9 @@ import { runMcpStdioServer } from "./mcp/server.ts";
 
 const VERSION = packageJson.version;
 
+/** Capabilities other programs can check before calling newer commands. */
+const FEATURES = ["changes", "source", "undo-commit", "if-updated-at", "retitle"] as const;
+
 const PURE_BOOLEAN_FLAGS = new Set([
 	"version",
 	"help",
@@ -138,6 +147,7 @@ const PURE_BOOLEAN_FLAGS = new Set([
 	"yes",
 	"discover",
 	"type-stdio",
+	"origins",
 ]);
 
 function parseArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
@@ -285,6 +295,12 @@ function getFlagBool(flags: Record<string, string | boolean>, key: string): bool
 	return flags[key] === true || flags[key] === "true";
 }
 
+function scopeFlag(flags: Record<string, string | boolean>, projectKey: string | null): string | undefined {
+	const raw = getFlagStr(flags, "scope");
+	if (raw === undefined) return undefined;
+	return resolveScope(raw, projectKey) ?? fail(UNKNOWN_PROJECT_SCOPE);
+}
+
 function hasFlag(flags: Record<string, string | boolean>, key: string): boolean {
 	return flags[key] !== undefined && flags[key] !== false;
 }
@@ -294,16 +310,26 @@ function fail(message: string): never {
 	process.exit(1);
 }
 
+/** Print a write result and exit non-zero on failure. With `--json`, failures are JSON on stdout too. */
+function finishWrite(res: { ok: boolean; message: string }, json: boolean): void {
+	if (!res.ok && !json) fail(res.message);
+	console.log(json ? JSON.stringify(res, null, 2) : res.message);
+	if (!res.ok) process.exitCode = 1;
+}
+
 function printHelp(): void {
 	console.log(`clue v${VERSION} — local-first, unified personal memory & cross-harness recall
 
 Read:
   clue boot [--cwd <dir>] [--mode normal|core-only|clean] [--model <name>] [--refresh] [--format text|agy|claude|json] [--session <id>]
   clue status [--json]
-  clue list [--kind all|preference|decision|pitfall] [--scope <key>] [--all] [--json]
+  clue version [--json]   (JSON adds the memory directory and supported features)
+  clue list [--kind all|preference|decision|pitfall] [--scope <key>] [--all] [--origins] [--json]
   clue get <id...> [--json]
   clue search "<说法1 | 说法2>" [--kind ...] [--scope <key>] [--path-hint <path>] [--limit n] [--all] [--json]
   clue trace [--session <id>] [--json]
+  clue source <id> [--window 6] [--json]   (the conversation a memory was written in)
+  clue changes [--limit 50] [--before <commit>] [--json]   (memory changes across all sessions)
   clue brief [--project <key>] [--json]
   clue recall "<query>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--all]
   clue recall --file <path> [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--json]   (sessions that modified a file, and why)
@@ -315,14 +341,14 @@ Read:
   clue unpack <file.cluepack.gz> [--dry-run] [--import-config] [--json]
 
 Write (direct commit to Git; conflict-free logical undo):
-  clue remember --kind <preference|decision|pitfall> --title "..." --body "..." [--boundary "..."] [--paths "ui,*.tsx"] [--evidence "agy:id#seq"] [--scope <key>] [--tags "a,b"] [--pinned]
-  clue update <id> [--title "..."] [--body "..."] [--boundary "..."] [--paths "..."] [--evidence "..."] [--kind ...] [--scope ...] [--tags "..."] [--force-pin]
+  clue remember --kind <preference|decision|pitfall> --title "..." --body "..." [--boundary "..."] [--paths "ui,*.tsx"] [--evidence "agy:id#seq"] [--quote "<user's words>"] [--scope <key>] [--tags "a,b"] [--pinned]
+  clue update <id> [--title "..."] [--body "..."] [--boundary "..."] [--paths "..."] [--evidence "..."] [--kind ...] [--scope ...] [--tags "..."] [--quote "..."] [--force-pin] [--if-updated-at <time>]
   clue forget <id> [--reason "..."] [--force-pin]   (archive)
   clue unarchive <id>
   clue pin <id> | clue unpin <id>
   clue brief [--project <key>] --goal "..." --checkpoint "..." [--clear]
   clue receipt [--session <id>] [--since 2h] [--json]
-  clue undo [--session <id> | <sha>]
+  clue undo [--session <id> | <commit>] [--json]   (undoing an undo brings the change back)
 
 Server & Wiring:
   clue mcp [--home <dir>] [--cwd <dir>] [--profile full|compact]
@@ -479,6 +505,11 @@ async function main(): Promise<void> {
 	const cmd = positionals[0];
 
 	if (cmd === "version" || cmd === "--version" || (!cmd && getFlagBool(flags, "version"))) {
+		if (getFlagBool(flags, "json")) {
+			const { home, memoriesPath } = getCluePaths(resolveClueHome(getFlagStr(flags, "home")));
+			console.log(JSON.stringify({ version: VERSION, schemaVersion: 2, home, memoriesPath, features: FEATURES }, null, 2));
+			return;
+		}
 		console.log(`clue ${VERSION}`);
 		return;
 	}
@@ -932,9 +963,10 @@ async function main(): Promise<void> {
 		case "list": {
 			const kindRaw = (getFlagStr(flags, "kind") ?? getFlagStr(flags, "type") ?? "all").toLowerCase();
 			const kind = kindRaw === "all" || isMemoryKind(kindRaw) ? kindRaw : "all";
-			const scope = getFlagStr(flags, "scope")?.trim().toLowerCase() ?? null;
+			const scope = scopeFlag(flags, projectKey) ?? null;
 			const items = listActiveMemories(paths, { scope, kind, includeArchived: getFlagBool(flags, "all") });
 			if (json) {
+				const origins = getFlagBool(flags, "origins") ? listMemoryOrigins(paths) : null;
 				console.log(
 					JSON.stringify(
 						{
@@ -942,7 +974,7 @@ async function main(): Promise<void> {
 							projectKey,
 							remoteKey: identity.remoteKey,
 							briefs: readBriefStore(paths.briefsPath),
-							memories: items,
+							memories: origins ? items.map(m => ({ ...m, origin: origins.get(m.id) ?? null })) : items,
 						},
 						null,
 						2,
@@ -973,7 +1005,7 @@ async function main(): Promise<void> {
 			const query = positionals.slice(1).join(" ").trim();
 			const kindRaw = (getFlagStr(flags, "kind") ?? getFlagStr(flags, "type") ?? "all").toLowerCase();
 			const kind = kindRaw === "all" || isMemoryKind(kindRaw) ? kindRaw : "all";
-			const scope = getFlagStr(flags, "scope")?.trim().toLowerCase() ?? projectKey;
+			const scope = scopeFlag(flags, projectKey) ?? projectKey;
 			const limRaw = Number.parseInt(getFlagStr(flags, "limit") ?? "8", 10);
 			const items = searchMemories(paths, {
 				query,
@@ -1004,6 +1036,39 @@ async function main(): Promise<void> {
 			return;
 		}
 
+		case "source": {
+			const id = Number.parseInt((positionals[1] ?? "").replace(/^#/, ""), 10);
+			if (!Number.isInteger(id) || id <= 0) fail("用法：clue source <id> [--window 6] [--json]");
+			if (!getFlagBool(flags, "no-refresh")) {
+				const { warnings } = indexRecallSessions(paths.recallDbPath, recallIndexOptions(config, paths));
+				for (const w of warnings) console.error(`⚠️ ${w}`);
+			}
+			const windowFlag = Number.parseInt(getFlagStr(flags, "window") ?? "", 10);
+			const source = readMemorySource(paths, id, { window: Number.isFinite(windowFlag) ? windowFlag : undefined });
+			console.log(json ? JSON.stringify(source, null, 2) : formatMemorySource(source));
+			return;
+		}
+
+		case "changes": {
+			const limit = Number.parseInt(getFlagStr(flags, "limit") ?? "", 10);
+			const changes = listMemoryChanges(paths, {
+				limit: Number.isFinite(limit) ? limit : undefined,
+				before: getFlagStr(flags, "before")?.trim(),
+			});
+			if (json) {
+				console.log(JSON.stringify({ schemaVersion: 2, changes }, null, 2));
+				return;
+			}
+			const lines = changes.map(ch =>
+				[
+					ch.commit.slice(0, 7), ch.date.slice(0, 16).replace("T", " "), ch.action, ch.ids.map(i => `#${i}`).join(" "),
+					`[${ch.scope}]`, ch.title, ch.reverted ? "（已撤回）" : "",
+				].filter(Boolean).join(" "),
+			);
+			console.log(lines.length > 0 ? lines.join("\n") : "暂无记忆变更。");
+			return;
+		}
+
 		case "remember": {
 			const explicitStdin = getFlagBool(flags, "stdin");
 			const hasInlineContent = ["kind", "title", "body"].some(key => flags[key] !== undefined);
@@ -1031,11 +1096,11 @@ async function main(): Promise<void> {
 					expiresAt: getFlagStr(flags, "expires-at") ?? (typeof bodyObj.expires_at === "string" ? bodyObj.expires_at : typeof bodyObj.expiresAt === "string" ? bodyObj.expiresAt : undefined),
 					pinned: hasFlag(flags, "pinned") ? getFlagBool(flags, "pinned") : bodyObj.pinned === true,
 					source: getFlagStr(flags, "source") ?? (typeof bodyObj.source === "string" ? bodyObj.source : undefined),
+					quote: getFlagStr(flags, "quote") ?? (typeof bodyObj.quote === "string" ? bodyObj.quote : undefined),
 				},
 				{ defaultScope: projectKey, invoker },
 			);
-			if (!res.ok) fail(res.message);
-			console.log(json ? JSON.stringify(res, null, 2) : res.message);
+			finishWrite(res, json);
 			return;
 		}
 
@@ -1084,12 +1149,13 @@ async function main(): Promise<void> {
 							? bodyObj.pinned
 							: undefined,
 					source: getFlagStr(flags, "source") ?? (typeof bodyObj.source === "string" ? bodyObj.source : undefined),
+					quote: getFlagStr(flags, "quote") ?? (typeof bodyObj.quote === "string" ? bodyObj.quote : undefined),
 					forcePin: getFlagBool(flags, "force-pin") || bodyObj.forcePin === true,
+					ifUpdatedAt: getFlagStr(flags, "if-updated-at"),
 				},
-				{ invoker },
+				{ defaultScope: projectKey, invoker },
 			);
-			if (!res.ok) fail(res.message);
-			console.log(json ? JSON.stringify(res, null, 2) : res.message);
+			finishWrite(res, json);
 			return;
 		}
 
@@ -1107,9 +1173,9 @@ async function main(): Promise<void> {
 				forcePin: getFlagBool(flags, "force-pin"),
 				reason: getFlagStr(flags, "reason"),
 				supersededBy,
+				ifUpdatedAt: getFlagStr(flags, "if-updated-at"),
 			});
-			if (!res.ok) fail(res.message);
-			console.log(json ? JSON.stringify(res, null, 2) : res.message);
+			finishWrite(res, json);
 			return;
 		}
 
@@ -1117,9 +1183,8 @@ async function main(): Promise<void> {
 		case "unpin": {
 			const id = Number.parseInt((positionals[1] ?? "").replace(/^#/, ""), 10);
 			if (!Number.isInteger(id) || id <= 0) fail(`用法：clue ${cmd} <id>`);
-			const res = setMemoryPinned(config, paths, id, cmd === "pin", { invoker });
-			if (!res.ok) fail(res.message);
-			console.log(json ? JSON.stringify(res, null, 2) : res.message);
+			const res = setMemoryPinned(config, paths, id, cmd === "pin", { invoker, ifUpdatedAt: getFlagStr(flags, "if-updated-at") });
+			finishWrite(res, json);
 			return;
 		}
 
@@ -1379,9 +1444,8 @@ async function main(): Promise<void> {
 						console.log(json ? JSON.stringify(res, null, 2) : res.message);
 						return;
 					}
-					fail(res.message);
 				}
-				console.log(json ? JSON.stringify(res, null, 2) : res.message);
+				finishWrite(res, json);
 				return;
 			}
 			if (getFlagBool(flags, "mark-done")) {
@@ -1440,15 +1504,11 @@ async function main(): Promise<void> {
 			const opts = { guardedFiles: getReadOnlyGuardedFiles(paths), restoreReadOnly: config.readOnlyGuard };
 			if (hasFlag(flags, "session")) {
 				const sid = getFlagStr(flags, "session") ?? invoker.session;
-				const res = undoSessionCommits(paths.home, sid, opts);
-				if (!res.ok) fail(res.message);
-				console.log(res.message);
+				finishWrite(undoSessionCommits(paths.home, sid, opts), json);
 				return;
 			}
 			const targetSha = positionals[1]?.trim();
-			const res = undoMemoryCommit(paths.home, { targetSha, ...opts });
-			if (!res.ok) fail(res.message);
-			console.log(res.message);
+			finishWrite(undoMemoryCommit(paths.home, { targetSha, ...opts }), json);
 			return;
 		}
 

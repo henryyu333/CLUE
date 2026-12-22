@@ -1,19 +1,21 @@
 import { openSqlite } from "./sqlite.ts";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
-import type { CluePaths } from "./config.ts";
+import { DEFAULT_LIMITS, type CluePaths } from "./config.ts";
 import { commitMemoryGit } from "./git.ts";
 import { setFileWritable, withMemoryLock } from "./lock.ts";
 import { writeMemories, type Memory, type MemoryKind } from "./memory.ts";
-import { cleanLine, normalizeScope, normalizeTags } from "./text.ts";
+import { cleanLine, completeTitle, normalizeScope, normalizeTags } from "./text.ts";
 import { writeBriefStore, type BriefStore } from "./brief.ts";
 import { mergeLegacyHits, readHitStats, type HitStat } from "./stats.ts";
 
+const TITLE_CHARS = DEFAULT_LIMITS.titleChars;
+
 /**
- * Derive a clean short title (<= 32 chars) from a free-form bullet or sentence.
+ * Derive a clean short title from a free-form bullet or sentence.
  * Prefers the clause before `：` / `:` when it looks like a natural topic prefix.
  */
-function deriveShortTitle(raw: string, maxLen = 30): string {
+function deriveShortTitle(raw: string): string {
 	const flat = cleanLine(raw).replace(/^\[pin\]\s*/i, "");
 	if (!flat) return "未命名记忆";
 	// Split on Chinese fullwidth colon `：` or ASCII colon followed by space `: ` (never inside `$VAR:r` or URLs).
@@ -21,12 +23,10 @@ function deriveShortTitle(raw: string, maxLen = 30): string {
 	if (colonMatch) {
 		const head = colonMatch[1]!.trim();
 		const chars = [...head];
-		if (chars.length >= 2 && chars.length <= maxLen && !/[$/\\]/.test(head)) return head;
+		if (chars.length >= 2 && !/[$/\\]/.test(head)) return head;
 	}
-	const clause = flat.split(/[。！？；;\n]/)[0]?.trim() || flat;
-	const chars = [...clause];
-	if (chars.length <= maxLen) return clause;
-	return `${chars.slice(0, maxLen - 1).join("")}…`;
+	const title = completeTitle(flat, TITLE_CHARS);
+	return title ?? `${[...flat].slice(0, TITLE_CHARS - 1).join("")}…`;
 }
 
 function parseLegacyMarkdown(raw: string): Array<{ heading: string; entry: string; pinned: boolean }> {

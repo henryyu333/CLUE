@@ -52,6 +52,46 @@ export function normalizeScope(raw?: string | null, fallback = "global"): string
 	return cleaned || fallback;
 }
 
+const CURRENT_PROJECT_SCOPES = new Set(["project", "current", "current project", "this project", "当前项目", "本项目"]);
+
+/** Models often write the word "project" where a project key belongs. */
+export function isCurrentProjectAlias(scope: string): boolean {
+	return CURRENT_PROJECT_SCOPES.has(scope);
+}
+
+/** Normalize a caller-supplied scope, resolving "project" to the current project. Null when no project is known. */
+export function resolveScope(raw: string | null | undefined, projectKey: string | null | undefined, fallback = "global"): string | null {
+	const scope = normalizeScope(raw, fallback);
+	return isCurrentProjectAlias(scope) ? projectKey || null : scope;
+}
+
+export const UNKNOWN_PROJECT_SCOPE = 'scope 写的是「当前项目」，但这里识别不到项目；请写具体项目名或 "global"。';
+
+const TITLE_SENTENCE_END = /[。！？；;\n]/;
+
+function withoutParentheticals(text: string): string {
+	const cjk = "[\\u3000-\\u303f\\u4e00-\\u9fff\\uff00-\\uffef]";
+	return cleanLine(text.replace(/（[^（）]*）|\([^()]*\)/g, " "))
+		.replace(new RegExp(`(?<=${cjk}) (?=${cjk})`, "g"), "")
+		.replace(/ (?=[，、：])/g, "");
+}
+
+/**
+ * First sentence of `raw` as a title that reads complete within `maxLen`: as is, without its
+ * parentheticals, or up to its last comma. Null when only a mid-phrase cut would fit.
+ */
+export function completeTitle(raw: string, maxLen: number): string | null {
+	const flat = cleanLine(raw).replace(/^\d+[)）.、]\s*/, "");
+	const sentence = flat.split(TITLE_SENTENCE_END)[0]!.trim() || flat;
+	if (!sentence) return null;
+	if (charCount(sentence) <= maxLen) return sentence;
+	const plain = withoutParentheticals(sentence);
+	if (charCount(plain) <= maxLen) return plain;
+	const head = [...plain].slice(0, maxLen + 1).join("");
+	const cut = head.lastIndexOf("，");
+	return cut >= Math.max(6, Math.floor(maxLen * 0.3)) ? head.slice(0, cut) : null;
+}
+
 export function normalizeForMatch(text: string): string {
 	return text
 		.normalize("NFKC")

@@ -1,5 +1,6 @@
 import { observedSessions } from "../recall/evidence.ts";
 import { findRecurringProblems, formatRecurringProblems, type RecurringProblem } from "../recall/recurrence.ts";
+import { listMemoryOrigins } from "../recall/origin.ts";
 import { getRecentUnreviewedSessions, type RecentSessionAnchor } from "../recall/store.ts";
 import { formatProjectBrief, readBriefStore } from "./brief.ts";
 import type { ClueConfig, CluePaths, InvokerInfo } from "./config.ts";
@@ -20,13 +21,19 @@ import {
 	type MemoryBatchResult,
 	type MemoryWithStats,
 } from "./memory.ts";
+import { completeTitle, isCurrentProjectAlias, normalizeForMatch } from "./text.ts";
 import { REVIEW_SIGNAL_LABEL, type ReviewSignal } from "./review-signals.ts";
 
 export interface DreamPlanAction {
 	index: number;
-	type: "rescope" | "supersede" | "archive";
+	type: "rescope" | "supersede" | "archive" | "retitle";
 	id: number;
 	title: string;
+	/** True when the fix follows from recorded data alone; false when it is a guess to review. */
+	certain: boolean;
+	/** Pinned entries are skipped unless the user applies with `--force-pin`. */
+	pinned: boolean;
+	toTitle?: string;
 	fromScope?: string;
 	toScope?: string;
 	supersededBy?: number;
@@ -105,6 +112,8 @@ function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluat
 			type: "supersede",
 			id: drop.id,
 			title: drop.title,
+			certain: false,
+			pinned: false,
 			supersededBy: keep.id,
 			reason: `与 #${keep.id}（${keep.title}）相似度 ${d.similarity}`,
 		});
@@ -118,6 +127,8 @@ function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluat
 			type: "rescope",
 			id: ms.id,
 			title: ms.title,
+			certain: false,
+			pinned: false,
 			fromScope: ms.currentScope,
 			toScope: ms.suggestedScope,
 			reason: `${ms.matchedIn} 指向项目 ${ms.suggestedScope}`,
@@ -134,6 +145,8 @@ function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluat
 			type: "archive",
 			id: exp.id,
 			title: exp.title,
+			certain: false,
+			pinned: false,
 			reason: `已过复核/有效期（${exp.expiresAt.slice(0, 10)}）`,
 		});
 	}
@@ -146,9 +159,13 @@ function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluat
 			type: "archive",
 			id: c.id,
 			title: c.title,
+			certain: false,
+			pinned: false,
 			reason: `${c.ageDays} 天前更新，${c.daysSinceHit === null ? "从未命中" : `${c.daysSinceHit} 天未命中`}`,
 		});
 	}
+
+	actions.push(...planRepairs(config, paths, active, claimedIds, actions.length));
 
 	const unreviewedSessions = getRecentUnreviewedSessions(paths.recallDbPath, {
 		afterIso: meta.lastDreamAt ?? null,
@@ -163,6 +180,39 @@ function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluat
 		reviewSignals: m.reviewSignals,
 		unreviewedSessions,
 	};
+}
+
+/** Fixes for entries clue itself stored badly: a literal "project" scope, and titles cut by an old import. */
+function planRepairs(
+	config: ClueConfig,
+	paths: CluePaths,
+	active: readonly MemoryWithStats[],
+	claimedIds: ReadonlySet<number>,
+	offset: number,
+): DreamPlanAction[] {
+	const out: DreamPlanAction[] = [];
+	const add = (row: MemoryWithStats, fix: Omit<DreamPlanAction, "index" | "id" | "title" | "certain" | "pinned">): void => {
+		out.push({ index: offset + out.length + 1, id: row.id, title: row.title, certain: true, pinned: row.pinned, ...fix });
+	};
+
+	const misfiled = active.filter(m => isCurrentProjectAlias(m.scope) && !claimedIds.has(m.id));
+	if (misfiled.length > 0) {
+		const origins = listMemoryOrigins(paths);
+		for (const m of misfiled) {
+			const project = origins.get(m.id)?.project;
+			if (!project || project === m.scope || project === "global") continue;
+			add(m, { type: "rescope", fromScope: m.scope, toScope: project, reason: "写入时没有填项目名，按来源对话所在项目改正" });
+		}
+	}
+
+	for (const m of active) {
+		if (!m.title.endsWith("…") || claimedIds.has(m.id)) continue;
+		const toTitle = completeTitle(m.body, config.limits.titleChars);
+		const stem = normalizeForMatch(m.title.slice(0, -1));
+		if (!toTitle || !normalizeForMatch(m.body).startsWith(stem.slice(0, 4))) continue;
+		add(m, { type: "retitle", toTitle, reason: "旧版导入时截断了标题，按正文补全" });
+	}
+	return out;
 }
 
 export function executeDreamPlan(
@@ -190,6 +240,7 @@ export function executeDreamPlan(
 			if (a.type === "supersede") {
 				return { type: "supersede", id: a.id, supersededBy: a.supersededBy ?? 0, reason: a.reason };
 			}
+			if (a.type === "retitle") return { type: "retitle", id: a.id, title: a.toTitle ?? "", reason: a.reason };
 			return { type: "archive", id: a.id, reason: a.reason };
 		});
 	}
@@ -259,6 +310,8 @@ export function buildDreamPacket(
 				out.push(`${a.index}. [改范围] #${a.id}「${a.title}」：${a.fromScope} → ${a.toScope}（${a.reason}）`);
 			} else if (a.type === "supersede") {
 				out.push(`${a.index}. [合并取代] #${a.id}「${a.title}」→ 归档并指向 #${a.supersededBy}（${a.reason}）`);
+			} else if (a.type === "retitle") {
+				out.push(`${a.index}. [补全标题] ${a.pinned ? "📌 " : ""}#${a.id}「${a.title}」→「${a.toTitle}」`);
 			} else {
 				out.push(`${a.index}. [归档] #${a.id}「${a.title}」（${a.reason}）`);
 			}

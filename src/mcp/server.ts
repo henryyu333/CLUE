@@ -32,6 +32,7 @@ import {
 	renderReceiptText,
 	resolveClueMode,
 	resolveProjectIdentity,
+	resolveScope,
 	searchMemories,
 	setMemoryArchived,
 	skippedBriefSlots,
@@ -40,6 +41,7 @@ import {
 	unpackMemoryBundle,
 	updateMemory,
 	updateProjectBrief,
+	UNKNOWN_PROJECT_SCOPE,
 	type ClueConfig,
 	type CluePaths,
 	type MemoryBatchOperation,
@@ -281,6 +283,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 					aliases: { type: "array", items: { type: "string" } },
 					expiresAt: { type: "string" },
 					source: { type: "string", description: "Optional provenance (session id, commit, or file)" },
+					quote: { type: "string", description: "The user's own words behind this, copied verbatim from this conversation; omit if they did not say it" },
 					session: { type: "string", description: "Optional explicit session ID override for multi-session MCP hosts" },
 				},
 				required: ["kind", "title", "body"],
@@ -306,6 +309,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 					aliases: { type: "array", items: { type: "string" } },
 					expiresAt: { type: "string" },
 					source: { type: "string" },
+					quote: { type: "string" },
 					session: { type: "string" },
 				},
 				required: ["id"],
@@ -375,8 +379,9 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 						items: {
 							type: "object",
 							properties: {
-								type: { type: "string", enum: ["rescope", "supersede", "archive"] },
+								type: { type: "string", enum: ["rescope", "supersede", "archive", "retitle"] },
 								id: { type: "number" },
+								title: { type: "string" },
 								toScope: { type: "string" },
 								supersededBy: { type: "number" },
 								reason: { type: "string" },
@@ -532,7 +537,9 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const query = asStr(args.query) ?? "";
 			const kindRaw = asStr(args.kind)?.toLowerCase() ?? "all";
 			const kind = kindRaw === "all" || isMemoryKind(kindRaw) ? kindRaw : "all";
-			const scope = asStr(args.scope)?.toLowerCase() ?? projectKey;
+			const wantedScope = asStr(args.scope);
+			const scope = wantedScope ? resolveScope(wantedScope, projectKey) : projectKey;
+			if (wantedScope && !scope) return toolText(UNKNOWN_PROJECT_SCOPE, true);
 			const limit = Math.max(1, Math.min(20, Math.floor(asNum(args.limit) ?? 8)));
 			const hits = searchMemories(paths, {
 				query,
@@ -661,6 +668,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					expiresAt: asStr(args.expiresAt),
 					pinned: false,
 					source: asStr(args.source),
+					quote: asStr(args.quote),
 				},
 				{ defaultScope: projectKey, invoker },
 			);
@@ -689,9 +697,10 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					aliases: asStrArray(args.aliases) ?? (typeof args.aliases === "string" ? args.aliases : undefined),
 					expiresAt: args.expiresAt !== undefined ? String(args.expiresAt) : undefined,
 					source: args.source !== undefined ? String(args.source) : undefined,
+					quote: asStr(args.quote),
 					forcePin: false,
 				},
-				{ invoker },
+				{ defaultScope: projectKey, invoker },
 			);
 			return toolText(res.message, !res.ok);
 		}
