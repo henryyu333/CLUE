@@ -698,6 +698,7 @@ export default function clueMemory(pi: HostApi) {
 						title: z.string().optional(),
 						toScope: z.string().optional(),
 						supersededBy: z.number().optional(),
+						ifUpdatedAt: z.string().optional(),
 						reason: z.string().optional(),
 					}),
 				)
@@ -739,7 +740,7 @@ export default function clueMemory(pi: HostApi) {
 			const res = executeDreamPlan(config, paths, {
 				invoker: invokerOf(ctx),
 				indices: params.indices,
-				operations: params.operations,
+				operations: params.operations?.length ? params.operations : undefined,
 				markDone: params.markDone === true,
 				forcePin: false,
 			});

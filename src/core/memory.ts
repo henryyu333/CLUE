@@ -16,6 +16,7 @@ import {
 	type Memory,
 	type MemoryBatchOperation,
 	type MemoryBatchResult,
+	type MemoryBatchSkip,
 	type MemoryStatus,
 	type MemoryWriteResult,
 	type RememberInput,
@@ -394,43 +395,51 @@ export function applyMemoryBatch(
 	operations: readonly MemoryBatchOperation[],
 	ctx: { invoker: InvokerInfo; forcePin?: boolean; summary?: string },
 ): MemoryBatchResult {
-	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL, applied: 0, skipped: [], changedIds: [] };
-	if (operations.length === 0) {
-		return { ok: false, message: "没有需要执行的整理操作。", applied: 0, skipped: [], changedIds: [] };
-	}
+	const nothing = { applied: 0, skipped: [], skippedItems: [], changedIds: [] };
+	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL, ...nothing };
+	if (operations.length === 0) return { ok: true, message: "没有需要执行的整理操作。", ...nothing };
 
 	return withMemoryLock(paths.lockPath, () => {
 		const guardErr = checkWriteGuard(paths);
-		if (guardErr) return { ok: false, message: guardErr, applied: 0, skipped: [], changedIds: [] };
+		if (guardErr) return { ok: false, message: guardErr, ...nothing };
 
 		const strict = readMemoriesStrict(paths);
-		if (!strict.ok) return { ok: false, message: strict.message, applied: 0, skipped: [], changedIds: [] };
+		if (!strict.ok) return { ok: false, message: strict.message, ...nothing };
 
 		const rows = strict.rows.map(r => ({ ...r }));
 		const byId = new Map<number, Memory>(rows.map(r => [r.id, r]));
+		// Compared against the file as read, so several operations on one entry do not make each other stale.
+		const before = new Map<number, Memory>(strict.rows.map(r => [r.id, r]));
 		const now = new Date().toISOString();
 		const changedIds = new Set<number>();
-		const skipped: string[] = [];
+		const skippedItems: MemoryBatchSkip[] = [];
+		const skip = (id: number, code: MemoryBatchSkip["code"], message: string): void => {
+			skippedItems.push({ id, code, message });
+		};
 		const notes: string[] = [];
 
 		for (const op of operations) {
 			const row = byId.get(op.id);
 			if (!row) {
-				skipped.push(`#${op.id}: 不存在`);
+				skip(op.id, "missing", "不存在");
+				continue;
+			}
+			if (checkUnchanged(before.get(op.id)!, op.ifUpdatedAt)) {
+				skip(op.id, "stale", "已被改过");
 				continue;
 			}
 			if (row.pinned && !ctx.forcePin) {
-				skipped.push(`#${op.id}: 已置顶保护，跳过`);
+				skip(op.id, "pinned", "已置顶保护");
 				continue;
 			}
 			if (op.type === "rescope") {
 				const toScope = normalizeScope(op.toScope, "");
 				if (!toScope) {
-					skipped.push(`#${op.id}: 目标 scope 为空`);
+					skip(op.id, "invalid", "目标 scope 为空");
 					continue;
 				}
 				if (row.scope === toScope) {
-					skipped.push(`#${op.id}: 已在 ${toScope}`);
+					skip(op.id, "unchanged", `已在 ${toScope}`);
 					continue;
 				}
 				const prevScope = row.scope;
@@ -440,11 +449,11 @@ export function applyMemoryBatch(
 				notes.push(`rescope #${row.id}: ${prevScope} -> ${toScope}`);
 			} else if (op.type === "supersede") {
 				if (!Number.isInteger(op.supersededBy) || op.supersededBy <= 0 || op.supersededBy === row.id || !byId.has(op.supersededBy)) {
-					skipped.push(`#${op.id}: 取代目标 #${op.supersededBy} 无效`);
+					skip(op.id, "invalid", `取代目标 #${op.supersededBy} 无效`);
 					continue;
 				}
 				if (row.status === "archived" && row.superseded_by === op.supersededBy) {
-					skipped.push(`#${op.id}: 已归档并指向 #${op.supersededBy}`);
+					skip(op.id, "unchanged", `已归档并指向 #${op.supersededBy}`);
 					continue;
 				}
 				row.status = "archived";
@@ -454,7 +463,7 @@ export function applyMemoryBatch(
 				notes.push(`supersede #${row.id} -> #${op.supersededBy}`);
 			} else if (op.type === "archive") {
 				if (row.status === "archived") {
-					skipped.push(`#${op.id}: 已归档`);
+					skip(op.id, "unchanged", "已归档");
 					continue;
 				}
 				row.status = "archived";
@@ -464,8 +473,12 @@ export function applyMemoryBatch(
 			} else if (op.type === "retitle") {
 				const title = cleanLine(op.title ?? "");
 				const invalid = title ? validateMemoryFields(config, { title }) : "标题为空";
-				if (invalid || title === row.title) {
-					skipped.push(`#${op.id}: ${invalid ?? "标题没有变化"}`);
+				if (invalid) {
+					skip(op.id, "invalid", invalid);
+					continue;
+				}
+				if (title === row.title) {
+					skip(op.id, "unchanged", "标题没有变化");
 					continue;
 				}
 				notes.push(`retitle #${row.id}: ${row.title} -> ${title}`);
@@ -476,12 +489,15 @@ export function applyMemoryBatch(
 		}
 
 		const idList = [...changedIds].sort((a, b) => a - b);
+		const skipped = skippedItems.map(x => `#${x.id}: ${x.message}`);
+		const skipNote = skipped.length > 0 ? `跳过 ${skipped.length} 项：${skipped.slice(0, 5).join("；")}${skipped.length > 5 ? "等" : ""}` : "";
 		if (idList.length === 0) {
 			return {
-				ok: false,
-				message: `没有可执行的实质变更${skipped.length > 0 ? `（跳过：${skipped.join("；")}）` : ""}。`,
+				ok: true,
+				message: `没有可执行的实质变更${skipNote ? `（${skipNote}）` : ""}。`,
 				applied: 0,
 				skipped,
+				skippedItems,
 				changedIds: [],
 			};
 		}
@@ -504,16 +520,17 @@ export function applyMemoryBatch(
 			},
 		);
 		if (!commitRes.ok) {
-			return { ok: false, message: commitRes.message, applied: 0, skipped, changedIds: [] };
+			return { ok: false, message: commitRes.message, applied: 0, skipped, skippedItems, changedIds: [] };
 		}
 
 		return {
 			ok: true,
 			applied: idList.length,
 			skipped,
+			skippedItems,
 			commit: commitRes.sha,
 			changedIds: idList,
-			message: `已一次性整理 ${idList.length} 条记忆（#${idList.join(" #")}）${commitRes.sha ? ` (${commitRes.sha})` : ""}；随时可用 \`clue undo\` 一键撤回。`,
+			message: `已一次性整理 ${idList.length} 条记忆（#${idList.join(" #")}）${commitRes.sha ? ` (${commitRes.sha})` : ""}；随时可用 \`clue undo\` 一键撤回。${skipNote}`,
 		};
 	});
 }

@@ -245,6 +245,47 @@ describe("tidy repairs", () => {
 		expect(readMemories(paths)[1]!.scope).toBe("project");
 	});
 
+	test("a batch skips entries changed after the plan was read and commits only the rest", () => {
+		const a = remember({ title: "甲", body: "第一条完整标题。" });
+		const b = remember({ title: "乙", body: "第二条完整标题。" });
+		rewrite(row => { row.title = row.id === a.id ? "第一条完…" : "第二条完…"; });
+		const plan = buildDreamPlan(config, paths).actions;
+		expect(plan.map(x => x.updatedAt)).toEqual([a.updated_at, b.updated_at]);
+		const operations = plan.map(x => ({ type: "retitle" as const, id: x.id, title: x.toTitle!, ifUpdatedAt: x.updatedAt }));
+
+		while (new Date().toISOString() === a.updated_at) { /* the race needs a later timestamp */ }
+		updateMemory(config, paths, { id: a.id, title: "别处新改的" }, { invoker: B });
+		const res = executeDreamPlan(config, paths, { invoker: A, operations });
+		expect(res).toMatchObject({ ok: true, applied: 1, changedIds: [b.id], skippedItems: [{ id: a.id, code: "stale" }] });
+		expect(res.skipped).toEqual([`#${a.id}: 已被改过`]);
+		expect(readMemories(paths).map(m => m.title)).toEqual(["别处新改的", "第二条完整标题"]);
+		expect(listMemoryChanges(paths)[0]!.ids).toEqual([b.id]);
+
+		const head = listMemoryChanges(paths)[0]!.commit;
+		const again = executeDreamPlan(config, paths, { invoker: A, operations, markDone: true });
+		expect(again).toMatchObject({ ok: true, applied: 0, changedIds: [], skippedItems: [{ code: "stale" }, { code: "stale" }] });
+		expect(again.commit).toBe(undefined);
+		expect(listMemoryChanges(paths)[0]!.commit).toBe(head);
+	});
+
+	test("several operations on one entry share its precondition; other skips carry their reason", () => {
+		const m = remember({ title: "旧标题", scope: "global" });
+		const pinned = remember({ title: "置顶", body: "不能动。", pinned: true });
+		const res = executeDreamPlan(config, paths, {
+			invoker: A,
+			operations: [
+				{ type: "rescope", id: m.id, toScope: "beta", ifUpdatedAt: m.updated_at },
+				{ type: "retitle", id: m.id, title: "新标题", ifUpdatedAt: m.updated_at },
+				{ type: "retitle", id: m.id, title: "新标题" },
+				{ type: "retitle", id: m.id, title: "" },
+				{ type: "archive", id: pinned.id },
+				{ type: "archive", id: 99 },
+			],
+		});
+		expect(readMemories(paths)[0]).toMatchObject({ title: "新标题", scope: "beta" });
+		expect(res.skippedItems.map(x => x.code)).toEqual(["unchanged", "invalid", "pinned", "missing"]);
+	});
+
 	test("completeTitle never cuts mid-phrase", () => {
 		expect(completeTitle("1) 短句。后文", 20)).toBe("短句");
 		expect(completeTitle("前半句说完了，后半句非常非常非常非常长", 12)).toBe("前半句说完了");
@@ -263,8 +304,9 @@ test("shared Chinese wording alone is not a conflict; a replacement of the same 
 test("CLI reports failures as JSON and exposes the store location", () => {
 	const cli = join(import.meta.dir, "..", "src", "cli.ts");
 	const env = { ...process.env, CLUE_HOME: dir, CLUE_ROLE: "" };
+	const spawn = (args: string[], input?: string) => spawnSync(process.execPath, [cli, ...args], { env, cwd: dir, encoding: "utf8", input });
 	const run = (...args: string[]) => {
-		const p = spawnSync(process.execPath, [cli, ...args], { env, cwd: dir, encoding: "utf8" });
+		const p = spawn(args);
 		return { code: p.status, json: JSON.parse(p.stdout) as Record<string, unknown> };
 	};
 	expect(run("version", "--json").json).toMatchObject({ home: dir, memoriesPath: paths.memoriesPath });
@@ -274,4 +316,12 @@ test("CLI reports failures as JSON and exposes the store location", () => {
 	expect(run("list", "--origins", "--json").json).toMatchObject({ memories: [{ title: "命令行撤销", origin: null }] });
 	const { changes } = run("changes", "--json").json as { changes: Array<{ undo: string }> };
 	expect(run("undo", changes[0]!.undo, "--json")).toMatchObject({ code: 0, json: { ok: true } });
+
+	// A malformed selection must never fall through to applying the whole plan.
+	const cut = remember({ title: "会被补全的…", body: "会被补全的标题。" });
+	for (const input of ['[{"type":"archive","id":1}]', "{}"]) expect(spawn(["dream", "--apply", "--stdin"], input).status).toBe(1);
+	expect(spawn(["dream", "--apply", "--only", "x"]).status).toBe(1);
+	const none = spawn(["dream", "--apply", "--stdin", "--json"], '{"operations":[]}');
+	expect([none.status, JSON.parse(none.stdout).applied]).toEqual([0, 0]);
+	expect(titleOf(cut.id)).toBe("会被补全的…");
 });

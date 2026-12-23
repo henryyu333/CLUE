@@ -42,17 +42,32 @@ export interface Memory {
 	expires_at?: string;
 }
 
-export type MemoryBatchOperation =
-	| { type: "rescope"; id: number; toScope: string; reason?: string }
-	| { type: "supersede"; id: number; supersededBy: number; reason?: string }
-	| { type: "archive"; id: number; reason?: string }
-	| { type: "retitle"; id: number; title: string; reason?: string };
+export type MemoryBatchOperation = {
+	id: number;
+	reason?: string;
+	/** Skip this operation unless the entry still has this `updated_at`. */
+	ifUpdatedAt?: string;
+} & (
+	| { type: "rescope"; toScope: string }
+	| { type: "supersede"; supersededBy: number }
+	| { type: "archive" }
+	| { type: "retitle"; title: string }
+);
+
+export interface MemoryBatchSkip {
+	id: number;
+	/** stale: changed since it was read. pinned: needs `forcePin`. unchanged: already as requested. */
+	code: "stale" | "pinned" | "missing" | "unchanged" | "invalid";
+	message: string;
+}
 
 export interface MemoryBatchResult {
 	ok: boolean;
 	message: string;
 	applied: number;
+	/** Human-readable form of `skippedItems`. */
 	skipped: string[];
+	skippedItems: MemoryBatchSkip[];
 	commit?: string | null;
 	changedIds: number[];
 }

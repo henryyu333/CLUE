@@ -116,7 +116,7 @@ import { runMcpStdioServer } from "./mcp/server.ts";
 const VERSION = packageJson.version;
 
 /** Capabilities other programs can check before calling newer commands. */
-const FEATURES = ["changes", "source", "undo-commit", "if-updated-at", "retitle"] as const;
+const FEATURES = ["changes", "source", "undo-commit", "if-updated-at", "retitle", "dream-if-updated-at"] as const;
 
 const PURE_BOOLEAN_FLAGS = new Set([
 	"version",
@@ -336,6 +336,7 @@ Read:
   clue recall --error "<error text>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--json]
   clue show <id-prefix> [--around <seq>] [--window 4] [--full] [--include-tools]
   clue index [--harness <name>] [--rebuild] | clue sources
+  clue dream --apply [--only 1,3 | --stdin] [--force-pin] [--json]   (stdin: {"operations":[...]}, each may carry ifUpdatedAt)
   clue dream [--full] [--all-projects] [--mark-done] [--json] | clue export [--project <key>] | clue log [--limit n]
   clue pack [--out <file.cluepack.gz>] [--include-all-recall] [--no-config] [--json]
   clue unpack <file.cluepack.gz> [--dry-run] [--import-config] [--json]
@@ -1431,7 +1432,10 @@ async function main(): Promise<void> {
 							.map(s => Number.parseInt(s.trim(), 10))
 							.filter(n => Number.isInteger(n) && n > 0)
 					: undefined;
+				// Without these checks a malformed selection would fall through to applying the whole plan.
+				if (hasFlag(flags, "only") && !indices?.length) fail("用法：clue dream --apply --only 1,3");
 				const operations = Array.isArray(stdinObj?.operations) ? (stdinObj.operations as MemoryBatchOperation[]) : undefined;
+				if (explicitStdin && !operations) fail('`--stdin` 需要 JSON：{"operations":[{"type":"retitle","id":12,"title":"..."}]}');
 				const res = executeDreamPlan(config, paths, {
 					invoker,
 					indices,
@@ -1439,12 +1443,6 @@ async function main(): Promise<void> {
 					markDone: getFlagBool(flags, "mark-done"),
 					forcePin: getFlagBool(flags, "force-pin"),
 				});
-				if (!res.ok) {
-					if (res.message === "没有需要执行的整理操作。" || res.message.startsWith("没有可执行的实质变更")) {
-						console.log(json ? JSON.stringify(res, null, 2) : res.message);
-						return;
-					}
-				}
 				finishWrite(res, json);
 				return;
 			}

@@ -384,6 +384,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 								title: { type: "string" },
 								toScope: { type: "string" },
 								supersededBy: { type: "number" },
+								ifUpdatedAt: { type: "string" },
 								reason: { type: "string" },
 							},
 							required: ["type", "id"],
@@ -780,7 +781,8 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				const indices = Array.isArray(args.indices)
 					? args.indices.map(Number).filter(n => Number.isInteger(n) && n > 0)
 					: undefined;
-				const operations = Array.isArray(args.operations) ? (args.operations as MemoryBatchOperation[]) : undefined;
+				const operations =
+					Array.isArray(args.operations) && args.operations.length > 0 ? (args.operations as MemoryBatchOperation[]) : undefined;
 				const res = executeDreamPlan(config, paths, {
 					invoker,
 					indices,

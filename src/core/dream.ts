@@ -33,12 +33,16 @@ export interface DreamPlanAction {
 	certain: boolean;
 	/** Pinned entries are skipped unless the user applies with `--force-pin`. */
 	pinned: boolean;
+	/** The entry's `updated_at` when this plan was made; pass it back as an operation's `ifUpdatedAt`. */
+	updatedAt: string;
 	toTitle?: string;
 	fromScope?: string;
 	toScope?: string;
 	supersededBy?: number;
 	reason: string;
 }
+
+type DraftAction = Omit<DreamPlanAction, "updatedAt">;
 
 interface TidyPlan {
 	schemaVersion: 2;
@@ -86,7 +90,7 @@ function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluat
 	const m = health.metrics;
 	const meta = readClueMeta(paths);
 	const byId = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
-	const actions: DreamPlanAction[] = [];
+	const actions: DraftAction[] = [];
 	const claimedIds = new Set<number>();
 
 	for (const d of m.duplicateCandidates) {
@@ -176,7 +180,7 @@ function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluat
 	return {
 		schemaVersion: 2,
 		health,
-		actions,
+		actions: actions.map(a => ({ ...a, updatedAt: byId.get(a.id)!.updated_at })),
 		reviewSignals: m.reviewSignals,
 		unreviewedSessions,
 	};
@@ -189,9 +193,9 @@ function planRepairs(
 	active: readonly MemoryWithStats[],
 	claimedIds: ReadonlySet<number>,
 	offset: number,
-): DreamPlanAction[] {
-	const out: DreamPlanAction[] = [];
-	const add = (row: MemoryWithStats, fix: Omit<DreamPlanAction, "index" | "id" | "title" | "certain" | "pinned">): void => {
+): DraftAction[] {
+	const out: DraftAction[] = [];
+	const add = (row: MemoryWithStats, fix: Omit<DraftAction, "index" | "id" | "title" | "certain" | "pinned">): void => {
 		out.push({ index: offset + out.length + 1, id: row.id, title: row.title, certain: true, pinned: row.pinned, ...fix });
 	};
 
@@ -229,28 +233,26 @@ export function executeDreamPlan(
 	},
 ): MemoryBatchResult {
 	let ops: MemoryBatchOperation[];
-	if (opts.operations && opts.operations.length > 0) {
+	if (opts.operations) {
 		ops = [...opts.operations];
 	} else {
 		const plan = buildTidyPlan(config, paths, { cwd: opts.cwd, projectKey: opts.projectKey }, listActiveMemories(paths));
 		const wanted = opts.indices && opts.indices.length > 0 ? new Set(opts.indices) : null;
 		const selected = wanted ? plan.actions.filter(a => wanted.has(a.index)) : plan.actions;
 		ops = selected.map((a): MemoryBatchOperation => {
-			if (a.type === "rescope") return { type: "rescope", id: a.id, toScope: a.toScope ?? "global", reason: a.reason };
-			if (a.type === "supersede") {
-				return { type: "supersede", id: a.id, supersededBy: a.supersededBy ?? 0, reason: a.reason };
-			}
-			if (a.type === "retitle") return { type: "retitle", id: a.id, title: a.toTitle ?? "", reason: a.reason };
-			return { type: "archive", id: a.id, reason: a.reason };
+			const base = { id: a.id, reason: a.reason, ifUpdatedAt: a.updatedAt };
+			if (a.type === "rescope") return { ...base, type: "rescope", toScope: a.toScope ?? "global" };
+			if (a.type === "supersede") return { ...base, type: "supersede", supersededBy: a.supersededBy ?? 0 };
+			if (a.type === "retitle") return { ...base, type: "retitle", title: a.toTitle ?? "" };
+			return { ...base, type: "archive" };
 		});
 	}
 
 	const res = applyMemoryBatch(config, paths, ops, {
 		invoker: opts.invoker,
 		forcePin: opts.forcePin,
-		summary: `整理 ${ops.length} 项建议`,
 	});
-	if (res.ok && opts.markDone) {
+	if (res.applied > 0 && opts.markDone) {
 		markDreamDone(paths, res.message);
 	}
 	return res;
