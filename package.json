@@ -9,7 +9,7 @@
   },
   "scripts": {
 		"build:extension": "bun scripts/build-extension.ts",
-		"build": "bun run build:extension && bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --asset dist/generated/clue-extension.txt src/cli.ts --outfile dist/clue",
+		"build": "bun run build:extension && bun build --compile --bytecode --format=esm --no-compile-autoload-dotenv --no-compile-autoload-bunfig --asset dist/generated/clue-extension.txt src/cli.ts --outfile dist/clue",
 		"pretest": "bun run build:extension",
 		"test": "bun test",
 		"typecheck": "bun run build:extension && bun x tsc --noEmit"

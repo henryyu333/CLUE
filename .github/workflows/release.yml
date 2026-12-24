@@ -42,7 +42,7 @@ jobs:
       - name: Compile target
         shell: bash
         run: |
-          bun build --compile --target=${{ matrix.target }} \
+          bun build --compile --bytecode --format=esm --target=${{ matrix.target }} \
             --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
             --asset dist/generated/clue-extension.txt \
             src/cli.ts --outfile dist/clue
