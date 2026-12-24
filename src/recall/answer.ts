@@ -2,7 +2,15 @@ import type { ClueConfig, CluePaths } from "../core/config.ts";
 import { errorHistoryReport, fileHistoryReport } from "./evidence.ts";
 import { indexRecallSessions, recallIndexOptions } from "./indexer.ts";
 import type { RecallHarness } from "./parsers.ts";
-import { formatRecallHit, recallSessions, type RecallOptions } from "./search.ts";
+import {
+	formatRecallHit,
+	isSessionSourceStale,
+	recallSessions,
+	showSessionWindow,
+	type RecallOptions,
+	type ShowOptions,
+	type ShowResult,
+} from "./search.ts";
 
 export interface RecallRequest {
 	query?: string;
@@ -50,4 +58,18 @@ export function answerRecall(config: ClueConfig, paths: CluePaths, req: RecallRe
 		return finish(`未检索到匹配 "${query}" 的历史原话。${hint}`);
 	}
 	return finish(`命中 ${hits.length} 条历史原话（可用 memory_show 展开）：\n\n${hits.map(formatRecallHit).join("\n\n")}`);
+}
+
+/** Show a session, refreshing the index first only when the session is unknown or its log has grown. */
+export function showCurrentSession(config: ClueConfig, paths: CluePaths, opts: ShowOptions): ShowResult {
+	const shown = showSessionWindow(paths.recallDbPath, opts);
+	const indexOptions = recallIndexOptions(config, paths);
+	if (shown.ok) {
+		if (!shown.session || !isSessionSourceStale(paths.recallDbPath, shown.session)) return shown;
+		indexRecallSessions(paths.recallDbPath, { ...indexOptions, harness: String(shown.session.harness) });
+	} else {
+		if (shown.message.includes("属于其他项目")) return shown;
+		indexRecallSessions(paths.recallDbPath, indexOptions);
+	}
+	return showSessionWindow(paths.recallDbPath, opts);
 }

@@ -48,10 +48,8 @@ import {
 import {
 	answerRecall,
 	identifyPrompt,
-	indexRecallSessions,
 	noteWorkerSession,
-	recallIndexOptions,
-	showSessionWindow,
+	showCurrentSession,
 	type RecallHarness,
 } from __CLUE_RECALL__;
 import { homedir } from "node:os";
@@ -474,11 +472,8 @@ export default function clueMemory(pi: HostApi) {
 			_u: unknown,
 			ctx: HostContext,
 		) {
-			indexRecallSessions(paths.recallDbPath, {
-				...recallIndexOptions(config, paths),
-			});
 			const projectKey = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
-			const res = showSessionWindow(paths.recallDbPath, {
+			const res = showCurrentSession(config, paths, {
 				idPrefix: params.sessionId,
 				project: projectKey,
 				allProjects: params.allProjects === true,

@@ -47,13 +47,7 @@ import {
 	type MemoryBatchOperation,
 	type MemoryKind,
 } from "../core/index.ts";
-import {
-	answerRecall,
-	indexRecallSessions,
-	isSessionSourceStale,
-	recallIndexOptions,
-	showSessionWindow,
-} from "../recall/index.ts";
+import { answerRecall, showCurrentSession } from "../recall/index.ts";
 
 export interface McpRuntimeContext {
 	version: string;
@@ -613,32 +607,17 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		case "memory_show": {
 			const sessionId = asStr(args.sessionId);
 			if (!sessionId) return toolText("memory_show 需要 sessionId。", true);
-			const allProjects = asBool(args.allProjects);
-			const showOpts = {
+			const res = showCurrentSession(config, paths, {
 				idPrefix: sessionId,
 				project: projectKey ?? (internalHostDir ? "__global_only__" : null),
-				allProjects,
+				allProjects: asBool(args.allProjects),
 				around: asNum(args.around),
 				window: asNum(args.window),
 				offset: asNum(args.offset),
 				limit: asNum(args.limit),
 				full: asBool(args.full),
 				includeTools: asBool(args.includeTools),
-			};
-			let res = showSessionWindow(paths.recallDbPath, showOpts);
-			const crossProjectDenied = !res.ok && res.message.includes("属于其他项目");
-			if (!res.ok && !crossProjectDenied) {
-				indexRecallSessions(paths.recallDbPath, {
-					...recallIndexOptions(config, paths),
-				});
-				res = showSessionWindow(paths.recallDbPath, showOpts);
-			} else if (res.ok && res.session && isSessionSourceStale(paths.recallDbPath, res.session)) {
-				indexRecallSessions(paths.recallDbPath, {
-					harness: String(res.session.harness),
-					...recallIndexOptions(config, paths),
-				});
-				res = showSessionWindow(paths.recallDbPath, showOpts);
-			}
+			});
 			return toolText(res.message, !res.ok);
 		}
 

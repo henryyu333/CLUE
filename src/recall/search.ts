@@ -881,13 +881,15 @@ function formatToolTraceBlock(trace: ToolTraceEntry, index: number): string {
 	return lines.join("\n");
 }
 
-export function showSessionWindow(dbPath: string, opts: ShowOptions): {
+export interface ShowResult {
 	ok: boolean;
 	message: string;
 	session?: Record<string, unknown>;
 	messages?: Array<{ seq: number; role: string; ts: string; content: string }>;
 	tools?: ToolTraceEntry[];
-} {
+}
+
+export function showSessionWindow(dbPath: string, opts: ShowOptions): ShowResult {
 	const db = openRecallDbForRead(dbPath);
 	if (!db) {
 		return { ok: false, message: "尚未建立会话索引，请先运行 `clue index`。" };
