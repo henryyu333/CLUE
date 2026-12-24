@@ -121,6 +121,39 @@ describe("writes from another clue version", () => {
 		check.close();
 	});
 
+	test("ranking follows sessions written before the chunk lookup existed and by hosts that do not know it", () => {
+		writeOmp("one", "/Users/sample/workspace/alpha", [{ ask: "keep the zebra parser" }, { ask: "zebra stripes later" }]);
+		writeOmp("two", "/Users/sample/workspace/beta", [{ ask: "zebra parser elsewhere" }]);
+		indexRecallSessions(db, { homeDir: root });
+		const ids = (query: string, opts = {}) =>
+			recallSessions(db, { query, project: "alpha", ...opts }).map(h => `${h.sessionId}#${h.seq}`);
+		const expected = ids("zebra parser");
+		expect(expected).toEqual(["omp:one#1"]);
+
+		// An index last written by v0.2.6 has neither the table nor its triggers.
+		const raw = new Database(db);
+		raw.exec("DROP TRIGGER chunk_refs_ai; DROP TRIGGER chunk_refs_ad; DROP TABLE chunk_refs; DROP INDEX idx_sessions_filter;");
+		raw.close();
+		expect(ids("zebra parser")).toEqual(expected);
+		expect(ids("zebra", { since: at(2) })).toEqual(["omp:one#2"]);
+		expect(ids("zebra", { until: at(1) })).toEqual(["omp:one#1"]);
+		expect(ids("zebra", { role: "assistant" })).toEqual([]);
+		expect(ids("zebra parser", { allProjects: true }).sort()).toEqual(["omp:one#1", "omp:two#1"]);
+
+		// v0.2.6 writes rows directly and knows nothing about the lookup.
+		const old = new Database(db);
+		old.exec("PRAGMA foreign_keys = ON");
+		old.exec("DELETE FROM messages WHERE session_id = 'omp:one'");
+		old.exec(`INSERT INTO messages (session_id, seq, role, ts, content) VALUES ('omp:one', 7, 'user', '', 'giraffe parser')`);
+		old.exec(`INSERT INTO message_chunks (message_id, session_id, chunk_idx, char_offset, content, search_tokens)
+			VALUES (last_insert_rowid(), 'omp:one', 0, 0, 'giraffe parser', 'giraffe parser')`);
+		expect(old.query("SELECT count(*) AS n FROM chunk_refs WHERE chunk_id NOT IN (SELECT id FROM message_chunks)").get()).toEqual({ n: 0 });
+		old.close();
+		expect(ids("giraffe parser")).toEqual(["omp:one#7"]);
+		// "stripes" was only in the deleted text; "zebra" would still match the session title.
+		expect(ids("stripes")).toEqual([]);
+	});
+
 	test("an index from a newer clue stays searchable but is never written", () => {
 		writeOmp("one", "/Users/sample/workspace/alpha", [{ ask: "keep the zebra parser" }]);
 		indexRecallSessions(db, { homeDir: root });

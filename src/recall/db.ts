@@ -273,6 +273,43 @@ function dropLegacyFts(db: SqlDatabase): void {
 }
 
 /**
+ * Side table for ranking: which session and message each chunk belongs to. Ranking has to filter every full-text
+ * match, and doing that through `message_chunks` and `messages` loads the text of all of them from disk.
+ * Triggers keep it current even for hosts still running an older clue, so it needs no schema version bump.
+ */
+function ensureChunkRefs(db: SqlDatabase): void {
+	if (hasChunkRefs(db)) return;
+	db.transaction(() => {
+		if (hasChunkRefs(db)) return;
+		db.exec(`
+			CREATE TABLE chunk_refs (
+				chunk_id INTEGER PRIMARY KEY,
+				session_rowid INTEGER NOT NULL,
+				message_id INTEGER NOT NULL,
+				role TEXT NOT NULL,
+				ts TEXT NOT NULL
+			);
+			INSERT INTO chunk_refs (chunk_id, session_rowid, message_id, role, ts)
+				SELECT c.id, s.rowid, m.id, m.role, m.ts
+				FROM message_chunks c JOIN messages m ON m.id = c.message_id JOIN sessions s ON s.id = m.session_id;
+			CREATE TRIGGER chunk_refs_ai AFTER INSERT ON message_chunks BEGIN
+				INSERT INTO chunk_refs (chunk_id, session_rowid, message_id, role, ts)
+					SELECT new.id, s.rowid, m.id, m.role, m.ts
+					FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.id = new.message_id;
+			END;
+			CREATE TRIGGER chunk_refs_ad AFTER DELETE ON message_chunks BEGIN
+				DELETE FROM chunk_refs WHERE chunk_id = old.id;
+			END;
+			CREATE INDEX idx_sessions_filter ON sessions(project, is_noise, harness, updated_at);
+		`);
+	})();
+}
+
+function hasChunkRefs(db: SqlDatabase): boolean {
+	return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chunk_refs'").get() !== null;
+}
+
+/**
  * Open recall.db in read-write mode, applying pragmas and one-time schema migration if needed.
  * Fast-paths when `PRAGMA user_version` is already current (0 DDL statements executed).
  */
@@ -285,6 +322,7 @@ export function openRecallDb(dbPath: string): Database {
 			runSchemaMigration(db);
 		}
 		dropLegacyFts(db);
+		ensureChunkRefs(db);
 		return db;
 	} catch (err) {
 		db.close();
@@ -335,6 +373,15 @@ export function openRecallDbForRead(dbPath: string): Database | null {
 	const ro2 = openSqlite(dbPath, { readonly: true });
 	ro2.exec("PRAGMA busy_timeout = 5000;");
 	return ro2;
+}
+
+/** Read-only handle for ranking. Adds `chunk_refs` once to an index that no newer clue has written to yet. */
+export function openRecallDbForSearch(dbPath: string): Database | null {
+	const db = openRecallDbForRead(dbPath);
+	if (!db || hasChunkRefs(db)) return db;
+	db.close();
+	openRecallDb(dbPath).close();
+	return openRecallDbForRead(dbPath);
 }
 
 /** Insert a message and all of its indexed structural chunks inside the caller's transaction. */

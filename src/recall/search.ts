@@ -7,7 +7,7 @@ import {
 	sliceCodePoints,
 	type QueryTermUnit,
 } from "../core/text.ts";
-import { openRecallDbForRead } from "./db.ts";
+import { openRecallDbForRead, openRecallDbForSearch } from "./db.ts";
 import type { RecallHarness } from "./parsers.ts";
 import { loadDispatchCheck, ownSessionsFirst } from "./dispatch.ts";
 import { statAgyTranscriptTarget } from "./parsers/agy.ts";
@@ -414,7 +414,7 @@ interface RawTitleCandidate {
 }
 
 export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[] {
-	const db = openRecallDbForRead(dbPath);
+	const db = openRecallDbForSearch(dbPath);
 	if (!db) return [];
 	try {
 		const limit = Math.max(1, Math.min(30, opts.limit ?? 8));
@@ -469,8 +469,6 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 				"SELECT id, content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY seq DESC LIMIT 1",
 			).get(sessionId) as { id: number; content: string } | null;
 			if (latest && createHash("sha256").update(latest.content).digest("hex") === digest) {
-				whereParts.push("m.id <> ?");
-				filterParams.push(latest.id);
 				excludedPromptMsgId = latest.id;
 				excludedPromptSessionId = sessionId;
 			}
@@ -485,7 +483,8 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 
 		if (parsed.groups.length === 0) {
 			if (opts.role) {
-				const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+				const conds = [...whereParts, ...(excludedPromptMsgId !== null ? ["m.id <> ?"] : [])];
+				const whereSql = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
 				const rows = db
 					.query(
 						`SELECT m.session_id as sessionId, s.harness, s.project, s.title, s.first_user_msg as firstUserMsg, m.seq, m.role,
@@ -496,7 +495,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 						 ORDER BY s.is_noise ASC, s.updated_at DESC, m.seq DESC
 						 LIMIT ?`,
 					)
-					.all(...filterParams, limit * 4) as Array<{
+					.all(...filterParams, ...(excludedPromptMsgId !== null ? [excludedPromptMsgId] : []), limit * 4) as Array<{
 					sessionId: string;
 					harness: string;
 					project: string;
@@ -585,36 +584,54 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			}));
 		}
 
+		// Rank on ids only, then load text for the rows that made the cut. A common word matches tens of
+		// thousands of chunks, and reading each one's text just to filter it is what made a cold search slow.
+		const SESSION_FILTER_CTE =
+			"s AS MATERIALIZED (SELECT rowid AS session_rowid, project, is_noise, harness, updated_at FROM sessions INDEXED BY idx_sessions_filter)";
 		const runChunkFts = (expr: string, rowLimit: number): RawChunkCandidate[] => {
 			if (!expr.trim()) return [];
-			const conds = ["chunks_fts MATCH ?", ...whereParts];
+			const conds = ["chunks_fts MATCH ?", ...whereParts, ...(excludedPromptMsgId !== null ? ["m.message_id <> ?"] : [])];
 			const sql = `
+				WITH ${SESSION_FILTER_CTE},
+				top AS MATERIALIZED (
+					SELECT m.chunk_id, m.session_rowid, m.message_id, bm25(chunks_fts) AS score, s.is_noise, s.updated_at
+					FROM chunks_fts f
+					CROSS JOIN chunk_refs m ON m.chunk_id = f.rowid
+					CROSS JOIN s ON s.session_rowid = m.session_rowid
+					WHERE ${conds.join(" AND ")}
+					ORDER BY s.is_noise ASC, bm25(chunks_fts) ASC, s.updated_at DESC
+					LIMIT ?
+				)
 				SELECT m.session_id as sessionId, s.harness, s.project, s.title, s.first_user_msg as firstUserMsg, m.seq, m.role,
 				       COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise,
-				       c.content as chunkContent, bm25(chunks_fts) as bm25Score
-				FROM chunks_fts f
-				JOIN message_chunks c ON c.id = f.rowid
-				JOIN messages m ON m.id = c.message_id
-				JOIN sessions s ON s.id = m.session_id
-				WHERE ${conds.join(" AND ")}
-				ORDER BY s.is_noise ASC, bm25(chunks_fts) ASC, s.updated_at DESC
-				LIMIT ?
+				       c.content as chunkContent, top.score as bm25Score
+				FROM top
+				CROSS JOIN message_chunks c ON c.id = top.chunk_id
+				CROSS JOIN messages m ON m.id = top.message_id
+				CROSS JOIN sessions s ON s.rowid = top.session_rowid
+				ORDER BY top.is_noise ASC, top.score ASC, top.updated_at DESC
 			`;
-			return db.query(sql).all(expr, ...filterParams, rowLimit) as RawChunkCandidate[];
+			const params = [expr, ...filterParams, ...(excludedPromptMsgId !== null ? [excludedPromptMsgId] : []), rowLimit];
+			return db.query(sql).all(...params) as RawChunkCandidate[];
 		};
 
 		const runTitleFts = (expr: string, rowLimit: number): RawTitleCandidate[] => {
 			if (!expr.trim()) return [];
 			const conds = ["sessions_fts MATCH ?", ...titleWhereParts];
 			const sql = `
+				WITH ${SESSION_FILTER_CTE},
+				top AS MATERIALIZED (
+					SELECT s.session_rowid, bm25(sessions_fts) AS score, s.is_noise, s.updated_at
+					FROM sessions_fts f CROSS JOIN s ON s.session_rowid = f.rowid
+					WHERE ${conds.join(" AND ")}
+					ORDER BY s.is_noise ASC, bm25(sessions_fts) ASC, s.updated_at DESC
+					LIMIT ?
+				)
 				SELECT s.id as sessionId, s.harness, s.project, s.title,
 				       s.first_user_msg as firstUserMsg, s.updated_at as updatedAt,
-				       s.is_noise as isNoise, bm25(sessions_fts) as bm25Score
-				FROM sessions_fts f
-				JOIN sessions s ON s.rowid = f.rowid
-				WHERE ${conds.join(" AND ")}
-				ORDER BY s.is_noise ASC, bm25(sessions_fts) ASC, s.updated_at DESC
-				LIMIT ?
+				       s.is_noise as isNoise, top.score as bm25Score
+				FROM top CROSS JOIN sessions s ON s.rowid = top.session_rowid
+				ORDER BY top.is_noise ASC, top.score ASC, top.updated_at DESC
 			`;
 			return db.query(sql).all(expr, ...titleFilterParams, rowLimit) as RawTitleCandidate[];
 		};
