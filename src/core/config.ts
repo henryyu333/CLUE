@@ -15,6 +15,8 @@ export interface ClueLimits {
 	bootCoreChars: number;
 	/** Max non-core memory titles listed in the boot TOC. */
 	bootIndexItems: number;
+	/** Ceiling for the whole title index, so a growing store never enlarges the session-start block. */
+	bootIndexChars: number;
 	/** Days since last dream before surfacing a gentle health reminder. */
 	dreamMaxDays: number;
 	/** Commits since last dream before surfacing a gentle health reminder. */
@@ -108,7 +110,8 @@ export const DEFAULT_LIMITS: ClueLimits = {
 	boundaryChars: 140,
 	briefChars: 240,
 	bootCoreChars: 1400,
-	bootIndexItems: 40,
+	bootIndexItems: 80,
+	bootIndexChars: 2000,
 	dreamMaxDays: 14,
 	dreamMaxWrites: 15,
 	coldDays: 60,

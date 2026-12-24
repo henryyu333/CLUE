@@ -57,7 +57,7 @@ clue setup
 | 接入方式 | 工作机制 | 适用场景 |
 | :--- | :--- | :--- |
 | **原生集成（`native`）** | 进程内扩展或 Hook + MCP | 支持扩展/Hook 的工具；开场自动注入核心记忆与索引，体验最完整 |
-| **MCP + 通用技能（`mcp` / `mcp-compact`）** | 写入工具的 MCP 配置 + 安装 `~/.agents/skills/clue/SKILL.md` | 任意支持 MCP 的 IDE / CLI；工具数受限的客户端可选 8 工具 `mcp-compact` 档 |
+| **MCP + 通用技能（`mcp` / `mcp-compact`）** | 写入工具的 MCP 配置 + 安装 `~/.agents/skills/clue/SKILL.md` | 任意支持 MCP 的 IDE / CLI；工具数受限的客户端可选 9 工具 `mcp-compact` 档 |
 | **纯 CLI + 通用技能（`cli`）** | 仅安装通用 Skill（可选 `clue digest` 导出只读摘要） | 零侵入改配置，或暂不支持 MCP 但能跑终端命令的任意工具 |
 
 如果本机使用的是较新的或未被自动识别的 MCP 工具，也可以直接指定其配置文件路径写入（保留原文件注释与其他配置）：

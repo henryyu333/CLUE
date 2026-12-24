@@ -600,11 +600,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 				ORDER BY s.is_noise ASC, bm25(chunks_fts) ASC, s.updated_at DESC
 				LIMIT ?
 			`;
-			try {
-				return db.query(sql).all(expr, ...filterParams, rowLimit) as RawChunkCandidate[];
-			} catch {
-				return [];
-			}
+			return db.query(sql).all(expr, ...filterParams, rowLimit) as RawChunkCandidate[];
 		};
 
 		const runTitleFts = (expr: string, rowLimit: number): RawTitleCandidate[] => {
@@ -620,11 +616,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 				ORDER BY s.is_noise ASC, bm25(sessions_fts) ASC, s.updated_at DESC
 				LIMIT ?
 			`;
-			try {
-				return db.query(sql).all(expr, ...titleFilterParams, rowLimit) as RawTitleCandidate[];
-			} catch {
-				return [];
-			}
+			return db.query(sql).all(expr, ...titleFilterParams, rowLimit) as RawTitleCandidate[];
 		};
 
 		// Pass A: Strict FTS5 query (exact CJK bigram phrases + AND within each OR group)

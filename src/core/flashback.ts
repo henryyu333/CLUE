@@ -1,4 +1,4 @@
-import { recallSessions } from "../recall/store.ts";
+import { recallSessions, type RecallHit } from "../recall/store.ts";
 import { resolveClueMode, type ClueConfig, type CluePaths } from "./config.ts";
 import { MEMORY_KIND_LABEL, listActiveMemories, partitionBootMemories } from "./memory.ts";
 import { tokenizeQuery } from "./text.ts";
@@ -121,14 +121,19 @@ export function buildProactiveFlashback(
 
 	// 2. Explicit retrospective look-back -> surface 1 matching past conversation from recall.db
 	if (picked.length < 2 && isRetro && allTokens.length >= 2) {
-		const hits = recallSessions(paths.recallDbPath, {
-			query: allTokens.slice(0, 4).join(" "),
-			project: projectKey,
-			allProjects: false,
-			limit: 4,
-			includeNoise: false,
-			dispatchedMarkers: config.recall.dispatchedMarkers,
-		});
+		let hits: RecallHit[] = [];
+		try {
+			hits = recallSessions(paths.recallDbPath, {
+				query: allTokens.slice(0, 4).join(" "),
+				project: projectKey,
+				allProjects: false,
+				limit: 4,
+				includeNoise: false,
+				dispatchedMarkers: config.recall.dispatchedMarkers,
+			});
+		} catch {
+			// An unprompted hint must not block the user's message; an explicit recall reports a broken index.
+		}
 		for (const h of hits) {
 			if (currentConversationId && h.sessionId.includes(currentConversationId)) continue;
 			const key = `session:${h.sessionId}`;

@@ -468,21 +468,66 @@ export function undoMemoryCommit(
 	);
 }
 
-/** Revert every non-reverted memory commit belonging to a specific session (newest first, conflict-free). */
+/**
+ * Entries of this session that someone else edited in between or afterwards. Replays the undo on paper,
+ * newest commit first: every commit must find exactly the content it wrote.
+ */
+function findForeignEdits(memDir: string, newestFirst: readonly ParsedMemoryCommit[]): string[] {
+	const readLines = (ref: string) => parseJsonlById(readFileAtGitRef(memDir, ref, "memories.jsonl") ?? "").byId;
+	const readBriefs = (ref: string) => parseBriefObj(readFileAtGitRef(memDir, ref, "briefs.json")) ?? {};
+	const lines = readLines("HEAD");
+	const briefs = readBriefs("HEAD");
+	const out = new Set<string>();
+	for (const c of newestFirst) {
+		const ids = c.ids ?? (c.id !== undefined ? [c.id] : []);
+		if (ids.length > 0) {
+			const written = readLines(c.sha);
+			const before = readLines(`${c.sha}^`);
+			for (const id of ids) {
+				if (lines.get(id) !== written.get(id)) out.add(`#${id}`);
+				const prev = before.get(id);
+				if (prev === undefined) lines.delete(id);
+				else lines.set(id, prev);
+			}
+		}
+		const scopes = c.briefScopes ?? (c.action === "brief" ? [c.scope] : []);
+		if (scopes.length > 0) {
+			const written = readBriefs(c.sha);
+			const before = readBriefs(`${c.sha}^`);
+			for (const scope of scopes) {
+				if (JSON.stringify(briefs[scope]) !== JSON.stringify(written[scope])) out.add(`[${scope}] 现状卡`);
+				briefs[scope] = before[scope];
+			}
+		}
+	}
+	return [...out];
+}
+
+/** Revert every non-reverted memory commit of one session, or nothing when another session edited the same entries. */
 export function undoSessionCommits(
 	memDir: string,
 	session: string,
 	options?: { guardedFiles?: readonly string[]; restoreReadOnly?: boolean },
-): { ok: boolean; message: string; reverted: number } {
+): { ok: boolean; message: string; reverted: number; code?: "changed_since" } {
 	if (!session.trim()) return { ok: false, message: "未检测到当前会话 ID，请使用 `clue undo` 撤回最近一条提交。", reverted: 0 };
 	return withMemoryLock(join(memDir, ".clue.lock"), () => {
 		const commits = queryMemoryCommits(memDir, { session, excludeReverted: true, limit: 0 });
 		if (commits.length === 0) {
 			return { ok: false, message: "本次对话没有可撤回的记忆提交。", reverted: 0 };
 		}
+		const newestFirst = [...commits].reverse();
+		const foreign = findForeignEdits(memDir, newestFirst);
+		if (foreign.length > 0) {
+			return {
+				ok: false,
+				code: "changed_since",
+				message: `${foreign.join("、")} 还被其他对话改过，整批撤回会覆盖那些改动，所以没有撤回任何内容；请用 \`clue changes\` 查看后逐条撤回。`,
+				reverted: 0,
+			};
+		}
 		const guarded = options?.guardedFiles ?? [];
 		let count = 0;
-		for (const c of [...commits].reverse()) {
+		for (const c of newestFirst) {
 			const res = undoCommitUnlocked(memDir, { targetSha: c.sha, guardedFiles: guarded, restoreReadOnly: false });
 			if (!res.ok) {
 				if (options?.restoreReadOnly && guarded.length > 0) lockFilesReadOnly(guarded);

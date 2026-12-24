@@ -36,6 +36,25 @@ export function formatMemoryIndexLine(m: Memory): string {
 	return `- #${m.id} [${pin}${MEMORY_KIND_LABEL[m.kind]}${scopeTag}${pathTag}] ${m.title}`;
 }
 
+/** Title line inside the grouped boot index; kind and scope are stated once by the group heading. */
+export function formatGroupedIndexLine(m: Memory): string {
+	const pin = m.pinned ? "📌 " : "";
+	const pathTag = m.paths && m.paths.length > 0 ? `（${m.paths.slice(0, 2).join("/")}）` : "";
+	return `- #${m.id} ${pin}${m.title}${pathTag}`;
+}
+
+/** Boot title index, grouped by kind and scope in the order the entries were selected. */
+export function formatMemoryIndex(rows: readonly Memory[]): string[] {
+	const groups = new Map<string, string[]>();
+	for (const m of rows) {
+		const heading = `${MEMORY_KIND_LABEL[m.kind]}（${m.scope === "global" ? "全局" : "本项目"}）`;
+		const lines = groups.get(heading);
+		if (lines) lines.push(formatGroupedIndexLine(m));
+		else groups.set(heading, [formatGroupedIndexLine(m)]);
+	}
+	return [...groups].flatMap(([heading, lines]) => [`${heading}：`, ...lines]);
+}
+
 export function summarizeMemoryCounts(rows: readonly Memory[]): {
 	totalActive: number;
 	byKind: Record<MemoryKind, number>;

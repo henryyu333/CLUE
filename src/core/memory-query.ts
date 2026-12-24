@@ -1,7 +1,7 @@
 import type { ClueConfig, CluePaths } from "./config.ts";
 import { formatCoreLine, visibleHash, type BootRecord } from "./boot-record.ts";
 import { readFileAtGitRef } from "./git.ts";
-import { formatMemoryIndexLine, type SessionMemoryTrace } from "./memory-format.ts";
+import { formatGroupedIndexLine, formatMemoryIndexLine, type SessionMemoryTrace } from "./memory-format.ts";
 import { redactSecrets } from "./security.ts";
 import {
 	attachStats,
@@ -15,6 +15,7 @@ import {
 } from "./memory-store.ts";
 import { readHitStats, readSessionBoot, readSessionUsage, recordLookupUsage, resolveTraceSession } from "./stats.ts";
 import {
+	charCount,
 	normalizeScope,
 	normalizeSearchText,
 	parseSearchQuery,
@@ -32,7 +33,7 @@ export interface BootMemoryPartition {
 	pinnedOverflow: number;
 	/** Total chars used by all pinned memories in scope vs `bootCoreChars`. */
 	pinnedCharsUsed: number;
-	/** Active memories in scope that exceeded `bootIndexItems` and stay searchable on demand. */
+	/** Active memories in scope beyond the index budget; they stay searchable on demand. */
 	overflowCount: number;
 	/** IDs already visible in boot (core + index), so flashback skips them cleanly. */
 	visibleIds: Set<number>;
@@ -81,10 +82,36 @@ export function listActiveMemories(
 	return rows;
 }
 
+/** Preferences may use this share of the index before pitfalls and decisions get their turn. */
+const PREFERENCE_SHARE = 0.6;
+
+/**
+ * Pick the titles shown at boot within an item and a character budget. Preferences go first: a model can
+ * search for a pitfall once it hits one, but it cannot look up a preference it does not know exists.
+ */
+function selectIndex(ranked: readonly MemoryWithStats[], maxItems: number, maxChars: number): MemoryWithStats[] {
+	const picked = new Set<MemoryWithStats>();
+	let chars = 0;
+	const take = (rows: readonly MemoryWithStats[], items: number, budget: number) => {
+		for (const m of rows) {
+			if (picked.has(m)) continue;
+			const cost = charCount(formatGroupedIndexLine(m)) + 1;
+			if (picked.size >= items || chars + cost > budget) return;
+			picked.add(m);
+			chars += cost;
+		}
+	};
+	const preferences = ranked.filter(m => m.kind === "preference");
+	take(preferences, Math.ceil(maxItems * PREFERENCE_SHARE), maxChars * PREFERENCE_SHARE);
+	take(ranked.filter(m => m.kind !== "preference"), maxItems, maxChars);
+	take(preferences, maxItems, maxChars);
+	return [...picked].sort((a, b) => Number(b.kind === "preference") - Number(a.kind === "preference"));
+}
+
 /**
  * Partition active memories in `[project + global]` into:
  * 1. Compact pinned core (within `bootCoreChars`) — immediate taste & constraints.
- * 2. Crisp 1-line Title Index (up to `bootIndexItems`) — full visibility at tiny token cost.
+ * 2. Title index within `bootIndexItems` and `bootIndexChars`, preferences first.
  */
 export function partitionBootMemories(
 	config: ClueConfig,
@@ -129,8 +156,7 @@ export function partitionBootMemories(
 		if (!m.pinned) rest.push(m);
 	}
 
-	// Keep current-project items first, then pinned overflow, then pitfall/decision before general preference,
-	// then proven high-utility entries (hit_count) ahead of never-used items, then recency.
+	// Keep current-project items first, then pinned overflow, then pitfall/decision/preference, then proven high-utility entries (hit_count) ahead of never-used items, then recency.
 	const kindWeight: Record<MemoryKind, number> = { pitfall: 0, decision: 1, preference: 2 };
 	const utilityTier = (m: MemoryWithStats) => (m.hit_count >= 3 ? 2 : m.hit_count >= 1 ? 1 : 0);
 	rest.sort((a, b) => {
@@ -145,8 +171,7 @@ export function partitionBootMemories(
 		return recencyKey(b).localeCompare(recencyKey(a));
 	});
 
-	const maxIndex = Math.max(5, config.limits.bootIndexItems);
-	const index = rest.slice(0, maxIndex);
+	const index = selectIndex(rest, Math.max(5, config.limits.bootIndexItems), config.limits.bootIndexChars);
 	const overflowCount = Math.max(0, rest.length - index.length);
 	const visibleIds = new Set<number>([...core.map(m => m.id), ...index.map(m => m.id)]);
 	return { core, index, pinnedOverflow, pinnedCharsUsed, overflowCount, visibleIds };

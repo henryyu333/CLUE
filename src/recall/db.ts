@@ -298,17 +298,37 @@ export function openRecallDb(dbPath: string): Database {
  */
 export function openRecallDbForRead(dbPath: string): Database | null {
 	if (!existsSync(dbPath)) return null;
-	const ro = openSqlite(dbPath, { readonly: true });
-	try {
-		ro.exec("PRAGMA busy_timeout = 5000;");
-		if (getUserVersion(ro) >= RECALL_SCHEMA_VERSION) {
-			return ro;
+	const openCurrent = (): Database | null => {
+		const ro = openSqlite(dbPath, { readonly: true });
+		try {
+			ro.exec("PRAGMA busy_timeout = 5000;");
+			if (getUserVersion(ro) >= RECALL_SCHEMA_VERSION) return ro;
+		} catch (err) {
+			ro.close();
+			throw err;
 		}
-	} catch {
 		ro.close();
-		throw new Error(`无法以只读方式打开会话索引库：${dbPath}`);
+		return null;
+	};
+	let current: Database | null;
+	try {
+		current = openCurrent();
+	} catch {
+		// macOS SQLite cannot open a WAL database read-only when its -shm file is missing, as after restoring
+		// recall.db from a backup. One writable open recreates it.
+		try {
+			const rw = openSqlite(dbPath);
+			try {
+				getUserVersion(rw);
+				current = openCurrent();
+			} finally {
+				rw.close();
+			}
+		} catch (err) {
+			throw new Error(`无法打开会话索引库：${dbPath}（${err instanceof Error ? err.message : String(err)}）`);
+		}
 	}
-	ro.close();
+	if (current) return current;
 	// One-time schema upgrade from legacy DB, then reopen read-only.
 	const rw = openRecallDb(dbPath);
 	rw.close();

@@ -391,7 +391,7 @@ describe("21-host registry, detection collision rules, and status inspection", (
 		]);
 		expect(INTEGRATION_MODE_DESCRIPTIONS.native.label).toBe("原生集成（扩展/Hook + MCP）");
 		expect(INTEGRATION_MODE_DESCRIPTIONS.mcp.summary).toContain("MCP");
-		expect(INTEGRATION_MODE_DESCRIPTIONS["mcp-compact"].label).toContain("8 工具");
+		expect(INTEGRATION_MODE_DESCRIPTIONS["mcp-compact"].label).toContain("9 工具");
 		expect(INTEGRATION_MODE_DESCRIPTIONS.cli.summary).toContain("不改动宿主任何配置文件");
 		expect(getRecommendedIntegrationMode(getAdapterSpec("cursor")).mode).toBe("mcp");
 		expect(getRecommendedIntegrationMode(getAdapterSpec("claude")).mode).toBe("native");

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -48,6 +48,38 @@ describe("cross-harness recall & redaction", () => {
 		const mismatch = identifyPrompt(sessionId, "not yet indexed");
 		expect(recallSessions(recallDb, { ...opts, query: "nowmarker", currentPrompt: mismatch }).some(h => h.sessionId === sessionId)).toBe(true);
 		expect(showSessionWindow(recallDb, { idPrefix: sessionId, around: 2 }).messages?.[1]?.content).toBe(prompt);
+	});
+
+	test("reports a broken full-text index instead of returning fewer hits", () => {
+		const dir = join(fakeHome, ".claude", "projects", "demo");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "a.jsonl"), JSON.stringify({ type: "user", message: { role: "user", content: "brokenindexmarker 正文" } }));
+		indexRecallSessions(recallDb, { homeDir: fakeHome });
+		// Operators and punctuation must stay harmless: a query is never allowed to look like a broken index.
+		for (const query of ["AND OR NOT", 'a" NEAR(b, 2)', "* ^ : ( )", "-x -- | ||", "foo*bar 'x' {y}", "\u0000 \ud83d"]) {
+			expect(() => recallSessions(recallDb, { query, includeNoise: true })).not.toThrow();
+		}
+		const db = new Database(recallDb);
+		db.exec("DROP TABLE chunks_fts");
+		db.close();
+		expect(() => recallSessions(recallDb, { query: "brokenindexmarker", includeNoise: true })).toThrow("chunks_fts");
+	});
+
+	test("reads an index restored from a backup without its WAL side files", () => {
+		const dir = join(fakeHome, ".claude", "projects", "demo");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "a.jsonl"), JSON.stringify({ type: "user", message: { role: "user", content: "restoredmarker 正文" } }));
+		indexRecallSessions(recallDb, { homeDir: fakeHome });
+		const checkpoint = new Database(recallDb);
+		checkpoint.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+		checkpoint.close();
+		const restored = join(fakeHome, "restored", "recall.db");
+		mkdirSync(join(fakeHome, "restored"));
+		copyFileSync(recallDb, restored);
+		expect(recallSessions(restored, { query: "restoredmarker", includeNoise: true })).toHaveLength(1);
+
+		writeFileSync(join(fakeHome, "garbage.db"), "not a database".repeat(400));
+		expect(() => recallSessions(join(fakeHome, "garbage.db"), { query: "x1" })).toThrow("无法打开会话索引库");
 	});
 
 	test("redacts secrets before indexing", () => {

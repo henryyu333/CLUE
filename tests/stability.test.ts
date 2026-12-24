@@ -410,6 +410,7 @@ describe("engineering stability: locks, SAVEPOINT, WAL sync, Scheme-B full unpac
 		for (const args of [
 			["remember", "--kind", "decision", "--title", "test", "--body", "blocked"],
 			["brief", "--project", "demo", "--goal", "blocked"],
+			["setup", "--yes"], ["install", "cursor"], ["uninstall", "--all"],
 			["dream", "--mark-done"], ["unlock"], ["migrate"], ["digest", "--out", paths.briefsPath],
 		]) {
 			const result = spawnSync(process.execPath, [CLI_PATH, ...args], { encoding: "utf8", env });

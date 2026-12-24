@@ -101,6 +101,7 @@ function scrubMemoryForExport(m: Memory): Memory {
 	if (m.boundary) scrubbed.boundary = redactSecrets(m.boundary);
 	if (m.paths) scrubbed.paths = m.paths.map(redactSecrets);
 	if (m.evidence) scrubbed.evidence = redactSecrets(m.evidence);
+	if (m.aliases) scrubbed.aliases = m.aliases.map(redactSecrets);
 	return scrubbed;
 }
 
@@ -169,16 +170,29 @@ export function packMemoryBundle(
 	};
 
 	const stamp = new Date().toISOString().slice(0, 10);
-	const defaultName = `clue-backup-${stamp}.cluepack.gz`;
-	const outputPath = resolve(opts.outputPath?.trim() || join(opts.cwd ?? process.cwd(), defaultName));
+	const requested = opts.outputPath?.trim();
+	let outputPath = resolve(requested || join(opts.cwd ?? process.cwd(), `clue-backup-${stamp}.cluepack.gz`));
+	if (requested && existsSync(outputPath)) {
+		return {
+			ok: false,
+			message: `目标文件已存在，没有覆盖：${outputPath}；请换一个文件名。`,
+			memoryCount: 0,
+			briefCount: 0,
+			sessionCount: 0,
+			messageCount: 0,
+		};
+	}
+	for (let n = 2; existsSync(outputPath); n++) {
+		outputPath = resolve(opts.cwd ?? process.cwd(), `clue-backup-${stamp}-${n}.cluepack.gz`);
+	}
 	mkdirSync(dirname(outputPath), { recursive: true });
 
 	const payload = `${JSON.stringify(bundle, null, 2)}\n`;
 	const isPlainJson = outputPath.toLowerCase().endsWith(".json");
 	if (isPlainJson) {
-		writeFileSync(outputPath, payload, "utf8");
+		writeFileSync(outputPath, payload, { encoding: "utf8", flag: "wx" });
 	} else {
-		writeFileSync(outputPath, gzipSync(Buffer.from(payload, "utf8"), { level: 9 }));
+		writeFileSync(outputPath, gzipSync(Buffer.from(payload, "utf8"), { level: 9 }), { flag: "wx" });
 	}
 
 	const bytes = statSync(outputPath).size;
@@ -247,7 +261,7 @@ function readMigrationBundle(bundlePath: string): { ok: true; bundle: ClueMigrat
 }
 
 function isSafeMemoryRow(m: Memory): boolean {
-	for (const val of [m.title, m.body, m.boundary, m.tags.join(" "), (m.paths ?? []).join(" "), m.source, m.evidence]) {
+	for (const val of [m.title, m.body, m.boundary, m.tags.join(" "), (m.paths ?? []).join(" "), (m.aliases ?? []).join(" "), m.source, m.evidence]) {
 		if (val && !scanMemoryContent(val).ok) return false;
 	}
 	return Boolean(m.title && m.body);

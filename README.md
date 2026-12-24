@@ -57,7 +57,7 @@ After installing a new version, run `clue setup --yes` once and restart the AI t
 | Mode | How it connects | Best for |
 | :--- | :--- | :--- |
 | **Native (`native`)** | In-process extension or Hook + MCP | Tools with hook/extension APIs; automatic session-start memory & index injection |
-| **MCP + Skill (`mcp` / `mcp-compact`)** | Comment-safe MCP config + `~/.agents/skills/clue/SKILL.md` | Any MCP-capable IDE/CLI; use 8-tool `mcp-compact` for tool-budget-constrained hosts |
+| **MCP + Skill (`mcp` / `mcp-compact`)** | Comment-safe MCP config + `~/.agents/skills/clue/SKILL.md` | Any MCP-capable IDE/CLI; use 9-tool `mcp-compact` for tool-budget-constrained hosts |
 | **CLI + Skill (`cli`)** | Universal Skill only (optional `clue digest` summary) | Zero config edits, or any shell-capable agent without MCP support |
 
 To wire any unlisted or newly released MCP client without losing comments or existing servers:

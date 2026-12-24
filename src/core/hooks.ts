@@ -6,7 +6,7 @@ import { isWorkerRole, resolveClueMode, type ClueConfig, type ClueMode, type Clu
 import { detectUnauthorizedChanges, getHeadSha } from "./git.ts";
 import { evaluateBootHealthQuick } from "./health.ts";
 import { classifyPromptIntent } from "./intent.ts";
-import { formatMemoryIndexLine, partitionBootMemories } from "./memory.ts";
+import { formatMemoryIndex, formatMemoryIndexLine, partitionBootMemories } from "./memory.ts";
 import { matchProjectWorkflows, resolveProjectKey, skippedBriefSlots } from "./project.ts";
 import { readHarnessSeen } from "./stats.ts";
 
@@ -141,7 +141,7 @@ export function buildBootSnapshot(
 	if (core.length) sections.push(`## CORE\n${core.map(row => row.line).join("\n")}`);
 
 	if (index.length) {
-		const idxLines = index.map(row => row.line);
+		const idxLines = formatMemoryIndex(part.index);
 		if (part.overflowCount > 0) {
 			idxLines.push(`- …另有 ${part.overflowCount} 条较早记忆，可按需 \`memory_search\``);
 		}

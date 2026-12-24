@@ -473,6 +473,7 @@ describe("v0.1.3 MCP protocol upgrades", () => {
 				"memory_update",
 				"memory_forget",
 				"memory_brief",
+				"memory_undo",
 			];
 			expect(list({ ...ctx, profile: "compact" }).map(tool => tool.name)).toEqual(compactExpected);
 
@@ -951,6 +952,7 @@ main().catch(err => {
 				"memory_update",
 				"memory_forget",
 				"memory_brief",
+				"memory_undo",
 			];
 			expect(toolNames(["--profile", "compact"])).toEqual(compactExpected);
 			expect(toolNames([], { CLUE_MCP_TOOLS: "compact" })).toEqual(compactExpected);

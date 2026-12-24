@@ -206,7 +206,7 @@ declare module "node:fs" {
 	export function utimesSync(path: string, atime: number | Date, mtime: number | Date): void;
 	export function readFileSync(path: string, encoding: "utf8"): string;
 	export function readFileSync(path: string): Buffer;
-	export function writeFileSync(path: string, data: string | Uint8Array, encoding?: "utf8"): void;
+	export function writeFileSync(path: string, data: string | Uint8Array, options?: "utf8" | { encoding?: "utf8"; flag?: "wx" }): void;
 	export function copyFileSync(src: string, dest: string): void;
 	export function mkdirSync(path: string, options?: { recursive?: boolean }): void;
 	export function mkdtempSync(prefix: string): string;

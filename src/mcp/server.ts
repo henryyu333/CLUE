@@ -108,6 +108,7 @@ const COMPACT_TOOL_NAMES: Record<string, true> = {
 	memory_update: true,
 	memory_forget: true,
 	memory_brief: true,
+	memory_undo: true,
 };
 const COMPACT_WORKER_TOOL_NAMES: Record<string, true> = {
 	memory_get: true,

@@ -368,7 +368,7 @@ Environment:
   CLUE_ROLE    "worker" makes this process read-only
   CLUE_MODE    "normal" (default) | "core-only" | "clean" (blank-slate testing mode)
   CLUE_MODEL   optional current model name for flagship dream gating
-  CLUE_MCP_TOOLS  "compact" exposes the 8-tool compact MCP profile (default: full)`);
+  CLUE_MCP_TOOLS  "compact" exposes the 9-tool compact MCP profile (default: full)`);
 }
 
 async function runHookCommand(sub: string, flags: Record<string, string | boolean>): Promise<void> {
@@ -513,6 +513,10 @@ async function main(): Promise<void> {
 		}
 		console.log(`clue ${VERSION}`);
 		return;
+	}
+	const previewOnly = getFlagBool(flags, "dry-run") || (cmd === "setup" && getFlagBool(flags, "discover"));
+	if (isWorkerRole() && ["setup", "install", "uninstall"].includes(cmd ?? "") && !previewOnly && !getFlagBool(flags, "help")) {
+		fail("只读执行窗格不能修改工具接入配置。");
 	}
 	if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h" || getFlagBool(flags, "help")) {
 		printHelp();

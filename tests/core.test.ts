@@ -317,6 +317,41 @@ describe("slim 2-slot project brief (2.A)", () => {
 });
 
 describe("progressive disclosure boot index, search & slim flashback", () => {
+	test("boot index lists preferences first and stays within its budget however large the store grows", () => {
+		const { config, paths, cleanup } = makeTempStore();
+		try {
+			const row = (id: number, kind: string, scope: string, title: string) => JSON.stringify({
+				id, kind, scope, title, body: "正文", tags: [], pinned: false, status: "active", source: "",
+				created_at: "2026-01-01T00:00:00.000Z", updated_at: `2026-01-01T00:00:00.${String(id).padStart(3, "0")}Z`,
+			});
+			const write = (rows: string[]) => {
+				unlockFilesWritable([paths.memoriesPath]);
+				writeFileSync(paths.memoriesPath, `${rows.join("\n")}\n`);
+				commitMemoryGit(paths.home, "test: seed");
+			};
+			const pitfalls = Array.from({ length: 60 }, (_, i) => row(100 + i, "pitfall", "clue", `项目踩坑的标题写到比较长的长度用来占满预算 ${i}`));
+			write([...Array.from({ length: 20 }, (_, i) => row(1 + i, "preference", "global", `全局偏好的标题 ${i}`)), ...pitfalls]);
+
+			let part = partitionBootMemories(config, paths, "clue");
+			expect(part.index.filter(m => m.kind === "preference")).toHaveLength(20);
+			expect(part.index[0]!.kind).toBe("preference");
+			expect(part.index.some(m => m.kind === "pitfall")).toBe(true);
+			const block = buildBootSnapshot(config, paths, "/tmp/workspace/clue").block;
+			expect(block).toContain("偏好（全局）：");
+			expect(block).toContain("踩坑（本项目）：");
+
+			// Neither kind may crowd the other out, and the block must not grow with the store.
+			write([...Array.from({ length: 90 }, (_, i) => row(1 + i, "preference", "global", `数量很多的全局偏好标题也写得比较长一些 ${i}`)), ...pitfalls]);
+			part = partitionBootMemories(config, paths, "clue");
+			expect(part.index.some(m => m.kind === "pitfall")).toBe(true);
+			expect(part.index.length + part.overflowCount).toBe(150);
+			const index = buildBootSnapshot(config, paths, "/tmp/workspace/clue").block.split("## MEMORY INDEX")[1]!.split("\n\n")[0]!;
+			expect([...index].length).toBeLessThanOrEqual(config.limits.bootIndexChars + 120);
+		} finally {
+			cleanup();
+		}
+	});
+
 	test("boot exposes pinned core + full title index without bloating, and flashback skips boot-visible items", () => {
 		const { config, paths, cleanup } = makeTempStore({ limits: { bootIndexItems: 5 } });
 		try {
@@ -668,6 +703,70 @@ describe("v0.10 hardening: conflict-free undo, corruption guard, pinned budget, 
 			cleanup();
 		}
 	}, 15_000);
+
+	test("session undo changes nothing when another session edited the same entry", () => {
+		const { config, paths, cleanup } = makeTempStore();
+		try {
+			const invA = { harness: "omp", session: "pane-A" };
+			const invB = { harness: "omp", session: "pane-B" };
+			const kept = rememberMemory(config, paths, { kind: "decision", scope: "demo", title: "只属于 A", body: "没有其他人改过。" }, { invoker: invA });
+			const shared = rememberMemory(config, paths, { kind: "decision", scope: "demo", title: "发布窗口", body: "周三发布。" }, { invoker: invA });
+			const id = shared.memory!.id;
+
+			// B edits last.
+			updateMemory(config, paths, { id, body: "改成周一发布。" }, { invoker: invB });
+			let before = readFileSync(paths.memoriesPath, "utf8");
+			let res = undoSessionCommits(paths.home, "pane-A", { restoreReadOnly: config.readOnlyGuard });
+			expect(res).toMatchObject({ ok: false, code: "changed_since", reverted: 0 });
+			expect(res.message).toContain(`#${id}`);
+			expect(res.message).not.toContain(`#${kept.memory!.id}`);
+			expect(readFileSync(paths.memoriesPath, "utf8")).toBe(before);
+
+			// B's edit sits between two edits by A.
+			updateMemory(config, paths, { id, body: "又改成周五发布。" }, { invoker: invA });
+			before = readFileSync(paths.memoriesPath, "utf8");
+			res = undoSessionCommits(paths.home, "pane-A", { restoreReadOnly: config.readOnlyGuard });
+			expect(res.code).toBe("changed_since");
+			expect(readFileSync(paths.memoriesPath, "utf8")).toBe(before);
+
+			// Repeated edits by one session still undo as a whole, briefs included.
+			const solo = { harness: "omp", session: "pane-C" };
+			const own = rememberMemory(config, paths, { kind: "pitfall", scope: "demo", title: "C 的踩坑", body: "第一版。" }, { invoker: solo });
+			updateMemory(config, paths, { id: own.memory!.id, body: "第二版。" }, { invoker: solo });
+			updateProjectBrief(config, paths, { project: "demo", goal: "C 写的目标" }, { defaultProject: "demo", invoker: solo });
+			res = undoSessionCommits(paths.home, "pane-C", { restoreReadOnly: config.readOnlyGuard });
+			expect(res).toMatchObject({ ok: true, reverted: 3 });
+			expect(readFileSync(paths.memoriesPath, "utf8")).toBe(before);
+		} finally {
+			cleanup();
+		}
+	}, 30_000);
+
+	test("pack never overwrites an existing file and scrubs aliases", () => {
+		const { config, paths, dir, cleanup } = makeTempStore();
+		try {
+			const secret = `ghp_${"a1B2".repeat(9)}`;
+			rememberMemory(config, paths, { kind: "decision", title: "别名脱敏", body: "导出检查。", aliases: ["安全别名"] }, { invoker: INV });
+			unlockFilesWritable([paths.memoriesPath]);
+			writeFileSync(paths.memoriesPath, readFileSync(paths.memoriesPath, "utf8").replace("安全别名", secret), "utf8");
+
+			const target = join(dir, "notes.json");
+			writeFileSync(target, "用户原有内容");
+			expect(packMemoryBundle(config, paths, { outputPath: target }).ok).toBe(false);
+			expect(readFileSync(target, "utf8")).toBe("用户原有内容");
+
+			const out = join(dir, "bundle.json");
+			expect(packMemoryBundle(config, paths, { outputPath: out }).ok).toBe(true);
+			expect(readFileSync(out, "utf8")).not.toContain(secret);
+
+			const first = packMemoryBundle(config, paths, { cwd: dir });
+			const second = packMemoryBundle(config, paths, { cwd: dir });
+			expect(first.ok && second.ok).toBe(true);
+			expect(second.outputPath).not.toBe(first.outputPath);
+		} finally {
+			cleanup();
+		}
+	});
 
 	test("corrupt memories.jsonl refuses writes instead of silently erasing data, and boot alerts", () => {
 		const { config, paths, cleanup } = makeTempStore();

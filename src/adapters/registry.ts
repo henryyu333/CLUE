@@ -14,8 +14,8 @@ export const INTEGRATION_MODE_DESCRIPTIONS: Record<IntegrationMode, { label: str
 		summary: "写入工具的 MCP 配置并安装通用 Skill，通过 MCP 工具按需读写记忆与召回原话。",
 	},
 	"mcp-compact": {
-		label: "精简 MCP（8 工具）+ 通用技能",
-		summary: "只暴露 8 个高频核心 MCP 工具，减少约一半上下文占用，适合工具数受限的客户端。",
+		label: "精简 MCP（9 工具）+ 通用技能",
+		summary: "只暴露 9 个高频核心 MCP 工具，减少约三分之一上下文占用，适合工具数受限的客户端。",
 	},
 	cli: {
 		label: "纯 CLI + 通用技能（零配置改动）",
