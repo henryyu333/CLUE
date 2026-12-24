@@ -114,7 +114,7 @@ declare class Buffer extends Uint8Array {
 	static isBuffer(obj: unknown): obj is Buffer;
 	indexOf(value: string | number | Uint8Array, byteOffset?: number): number;
 	subarray(start?: number, end?: number): Buffer;
-	toString(encoding?: string): string;
+	toString(encoding?: string, start?: number, end?: number): string;
 }
 
 declare namespace NodeJS {
@@ -191,6 +191,7 @@ declare module "node:fs" {
 		isDirectory(): boolean;
 		mtimeMs: number;
 		size: number;
+		ino: number;
 		mode: number;
 	}
 	export interface Dirent {
@@ -203,10 +204,13 @@ declare module "node:fs" {
 	export function writeSync(fd: number, data: string, position?: number | null, encoding?: "utf8"): number;
 	export function fsyncSync(fd: number): void;
 	export function closeSync(fd: number): void;
+	export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number;
+	export function fstatSync(fd: number): Stats;
 	export function utimesSync(path: string, atime: number | Date, mtime: number | Date): void;
 	export function readFileSync(path: string, encoding: "utf8"): string;
 	export function readFileSync(path: string): Buffer;
 	export function writeFileSync(path: string, data: string | Uint8Array, options?: "utf8" | { encoding?: "utf8"; flag?: "wx" }): void;
+	export function appendFileSync(path: string, data: string | Uint8Array): void;
 	export function copyFileSync(src: string, dest: string): void;
 	export function mkdirSync(path: string, options?: { recursive?: boolean }): void;
 	export function mkdtempSync(prefix: string): string;

@@ -5,6 +5,7 @@ import { withMemoryLock } from "../core/lock.ts";
 import { tokenizeTextForIndex } from "../core/text.ts";
 import { chunkMessageContent } from "./chunker.ts";
 import {
+	appendToolEvents,
 	insertMessageWithChunks,
 	NewerRecallSchemaError,
 	openRecallDb,
@@ -14,7 +15,8 @@ import {
 } from "./db.ts";
 import { getRecallParsers } from "./parsers.ts";
 import { cleanMessageText, extractAgyUserText, makeAnchorExcerpt } from "./parsers/common.ts";
-import type { ParsedSession, ProjectDerivationOptions, RecallHarness, SourceUnit } from "./parsers.ts";
+import type { TranscriptTail } from "./parsers/pi-transcript.ts";
+import type { HarnessLogParser, ParsedSession, ProjectDerivationOptions, RecallHarness, SourceUnit } from "./parsers.ts";
 import { createToolReader, type ToolEventRow } from "./tool-records.ts";
 
 export interface IndexSummary {
@@ -148,12 +150,31 @@ export function indexRecallSessions(
 
 		try {
 			const firstAgyPass = db.query("SELECT 1 FROM index_sources WHERE harness = 'agy' LIMIT 1").get() === null;
-			const getSource = db.query("SELECT mtime_ms, size_bytes FROM index_sources WHERE source_key = ?");
+			interface SourceStat { mtimeMs: number; sizeBytes: number }
+			const sources = new Map<string, SourceStat>();
+			for (const row of db.query<{ k: string; m: number; s: number }>("SELECT source_key AS k, mtime_ms AS m, size_bytes AS s FROM index_sources").all()) {
+				sources.set(row.k, { mtimeMs: row.m, sizeBytes: row.s });
+			}
 			const upsertSource = db.query(
 				`INSERT INTO index_sources (source_key, harness, path, mtime_ms, size_bytes, indexed_at)
 				 VALUES (?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(source_key) DO UPDATE SET mtime_ms=excluded.mtime_ms, size_bytes=excluded.size_bytes, indexed_at=excluded.indexed_at`,
 			);
+			const markSource = (key: string, harness: string, path: string, mtimeMs: number, sizeBytes: number) => {
+				upsertSource.run(key, harness, path, mtimeMs, sizeBytes, new Date().toISOString());
+				sources.set(key, { mtimeMs, sizeBytes });
+			};
+			const getTail = db.query<{ session_id: string; mtime_ms: number; size_bytes: number; had_error: number; tail: string; msg_count: number }>(
+				`SELECT t.session_id, t.mtime_ms, t.size_bytes, t.had_error, t.tail, s.msg_count
+				 FROM transcript_tails t JOIN sessions s ON s.id = t.session_id AND s.source_key = t.source_key
+				 WHERE t.source_key = ?`,
+			);
+			const saveTail = db.query(
+				`INSERT INTO transcript_tails (source_key, session_id, mtime_ms, size_bytes, had_error, tail) VALUES (?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(source_key) DO UPDATE SET session_id=excluded.session_id, mtime_ms=excluded.mtime_ms,
+				   size_bytes=excluded.size_bytes, had_error=excluded.had_error, tail=excluded.tail`,
+			);
+			const deleteTail = db.query("DELETE FROM transcript_tails WHERE source_key = ?");
 			const deleteOldMsgs = db.query("DELETE FROM messages WHERE session_id = ?");
 			const upsertSession = db.query(
 				`INSERT INTO sessions (id, source_key, harness, project, cwd, title, first_user_msg, last_user_msg, source_path, started_at, updated_at, is_noise, msg_count, title_search_tokens)
@@ -168,36 +189,51 @@ export function indexRecallSessions(
 			);
 
 			const reindexedSessionIds = new Set<string>();
+			const writeSession = (s: ParsedSession, msgCount: number) =>
+				upsertSession.run(
+					s.id,
+					stampSourceKey(s.sourceKey),
+					s.harness,
+					s.project,
+					s.cwd,
+					s.title,
+					s.firstUserMsg,
+					s.lastUserMsg,
+					s.sourcePath,
+					s.startedAt,
+					s.updatedAt,
+					s.isNoise ? 1 : 0,
+					msgCount,
+					tokenizeTextForIndex(s.title).tokenStream,
+				);
+			/** Shared by full and resumed writes: store the messages, the source state and where to continue. */
+			const finishSession = (s: ParsedSession, hadError: boolean | null) => {
+				for (const m of s.messages) insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content);
+				const sourceKey = stampSourceKey(s.sourceKey);
+				markSource(sourceKey, s.harness, s.sourcePath, s.mtimeMs, s.sizeBytes);
+				if (s.tail && hadError !== null) {
+					saveTail.run(sourceKey, s.id, s.mtimeMs, s.sizeBytes, hadError ? 1 : 0, JSON.stringify(s.tail));
+				} else {
+					deleteTail.run(sourceKey);
+				}
+				indexedSessions++;
+				indexedMessages += s.messages.length;
+			};
 			const writeSessionBatch = db.transaction((sessions: ParsedSession[], events: ReadonlyMap<string, ToolEventRow[] | null>) => {
-				const now = new Date().toISOString();
 				for (const s of sessions) {
 					reindexedSessionIds.add(s.id);
 					// ON DELETE CASCADE + chunks_ad trigger clean up chunks & FTS rows automatically.
 					deleteOldMsgs.run(s.id);
-					upsertSession.run(
-						s.id,
-						stampSourceKey(s.sourceKey),
-						s.harness,
-						s.project,
-						s.cwd,
-						s.title,
-						s.firstUserMsg,
-						s.lastUserMsg,
-						s.sourcePath,
-						s.startedAt,
-						s.updatedAt,
-						s.isNoise ? 1 : 0,
-						s.messages.length,
-						tokenizeTextForIndex(s.title).tokenStream,
-					);
-					for (const m of s.messages) {
-						insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content);
-					}
-					replaceToolEvents(db, s.id, events.get(s.id) ?? null);
-					upsertSource.run(stampSourceKey(s.sourceKey), s.harness, s.sourcePath, s.mtimeMs, s.sizeBytes, now);
-					indexedSessions++;
-					indexedMessages += s.messages.length;
+					writeSession(s, s.messages.length);
+					const rows = events.get(s.id) ?? null;
+					replaceToolEvents(db, s.id, rows);
+					finishSession(s, rows && rows.some(row => row.error));
 				}
+			});
+			const appendToSession = db.transaction((s: ParsedSession, rows: ToolEventRow[], msgCount: number, hadError: boolean) => {
+				writeSession(s, msgCount);
+				appendToolEvents(db, s.id, rows);
+				finishSession(s, hadError);
 			});
 
 			const parseOpts: ProjectDerivationOptions = {
@@ -223,6 +259,27 @@ export function indexRecallSessions(
 				return map;
 			};
 
+			/** Index only what a growing transcript gained. False when it has to be parsed from the start. */
+			const resumeUnit = (parser: HarnessLogParser, unit: SourceUnit, sourceKey: string, existing: SourceStat): boolean => {
+				const row = parser.resumeUnit ? getTail.get(sourceKey) : null;
+				// An older clue rewrites sessions without updating this position, so every trace of the last pass must agree.
+				if (!row || row.mtime_ms !== existing.mtimeMs || row.size_bytes !== existing.sizeBytes) return false;
+				const tail = JSON.parse(row.tail) as TranscriptTail;
+				if (tail.state.msgCount !== row.msg_count) return false;
+				let session: ParsedSession | null;
+				let rows: ToolEventRow[] | null;
+				try {
+					session = parser.resumeUnit!(unit, tail, parseOpts);
+					rows = session && tools.readAppended(session, row.had_error === 1);
+				} catch {
+					// The full parse that follows reports whatever is wrong with this file.
+					return false;
+				}
+				if (!session || !rows || session.id !== row.session_id) return false;
+				appendToSession(session, rows, row.msg_count + session.messages.length, row.had_error === 1);
+				return true;
+			};
+
 			const parsers = getRecallParsers(options.customSources).filter(
 				parser => !options.harness || parser.name === options.harness,
 			);
@@ -238,11 +295,12 @@ export function indexRecallSessions(
 					if (options.harness && unit.harness !== options.harness) continue;
 					scannedFiles++;
 					const sourceKey = stampSourceKey(unit.sourceKey);
-					const existing = getSource.get(sourceKey) as { mtime_ms: number; size_bytes: number } | null;
-					if (existing && existing.mtime_ms === unit.mtimeMs && existing.size_bytes === unit.sizeBytes) {
+					const existing = sources.get(sourceKey);
+					if (existing && existing.mtimeMs === unit.mtimeMs && existing.sizeBytes === unit.sizeBytes) {
 						skippedUnchanged++;
 						continue;
 					}
+					if (existing && resumeUnit(parser, unit, sourceKey, existing)) continue;
 					let parsed: { sessions: ParsedSession[]; skippedSessions: number };
 					try {
 						parsed = parser.parseUnit(unit, getExistingUpdatedMap(unit.harness), parseOpts);
@@ -266,7 +324,7 @@ export function indexRecallSessions(
 						}
 					}
 					skippedUnchanged += parsed.skippedSessions;
-					upsertSource.run(sourceKey, unit.harness, unit.path, unit.mtimeMs, unit.sizeBytes, new Date().toISOString());
+					markSource(sourceKey, unit.harness, unit.path, unit.mtimeMs, unit.sizeBytes);
 				}
 			}
 

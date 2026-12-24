@@ -213,22 +213,3 @@ export const opencodeParser: HarnessLogParser = {
 		return parseUnit(unit, existingUpdatedMap, parseOpts);
 	},
 };
-
-export function loadOpenCodeSessions(
-	homeDir = homedir(),
-	existingUpdated?: Map<string, string>,
-	opts?: ProjectDerivationOptions,
-): {
-	dbPath: string;
-	mtimeMs: number;
-	sizeBytes: number;
-	sessions: ParsedSession[];
-	skippedSessions: number;
-} | null {
-	const dbPath = opencodeDbPath(homeDir);
-	if (!existsSync(dbPath)) return null;
-	const st = statSqliteWithWal(dbPath);
-	const unit: SourceUnit = { sourceKey: "db:opencode", harness: "opencode", path: dbPath, mtimeMs: st.mtimeMs, sizeBytes: st.sizeBytes };
-	const res = parseUnit(unit, existingUpdated ?? new Map(), { ...opts, homeDir: opts?.homeDir ?? homeDir });
-	return { dbPath, mtimeMs: st.mtimeMs, sizeBytes: st.sizeBytes, sessions: res.sessions, skippedSessions: res.skippedSessions };
-}

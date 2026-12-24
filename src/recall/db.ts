@@ -278,9 +278,9 @@ function dropLegacyFts(db: SqlDatabase): void {
  * Triggers keep it current even for hosts still running an older clue, so it needs no schema version bump.
  */
 function ensureChunkRefs(db: SqlDatabase): void {
-	if (hasChunkRefs(db)) return;
+	if (hasTable(db, "chunk_refs")) return;
 	db.transaction(() => {
-		if (hasChunkRefs(db)) return;
+		if (hasTable(db, "chunk_refs")) return;
 		db.exec(`
 			CREATE TABLE chunk_refs (
 				chunk_id INTEGER PRIMARY KEY,
@@ -305,8 +305,23 @@ function ensureChunkRefs(db: SqlDatabase): void {
 	})();
 }
 
-function hasChunkRefs(db: SqlDatabase): boolean {
-	return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chunk_refs'").get() !== null;
+/** Read positions in growing transcripts. Only a cache: without a row, the transcript is parsed from the start. */
+function ensureTranscriptTails(db: SqlDatabase): void {
+	if (hasTable(db, "transcript_tails")) return;
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS transcript_tails (
+			source_key TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			mtime_ms INTEGER NOT NULL,
+			size_bytes INTEGER NOT NULL,
+			had_error INTEGER NOT NULL,
+			tail TEXT NOT NULL
+		);
+	`);
+}
+
+function hasTable(db: SqlDatabase, name: string): boolean {
+	return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
 }
 
 /**
@@ -323,6 +338,7 @@ export function openRecallDb(dbPath: string): Database {
 		}
 		dropLegacyFts(db);
 		ensureChunkRefs(db);
+		ensureTranscriptTails(db);
 		return db;
 	} catch (err) {
 		db.close();
@@ -378,7 +394,7 @@ export function openRecallDbForRead(dbPath: string): Database | null {
 /** Read-only handle for ranking. Adds `chunk_refs` once to an index that no newer clue has written to yet. */
 export function openRecallDbForSearch(dbPath: string): Database | null {
 	const db = openRecallDbForRead(dbPath);
-	if (!db || hasChunkRefs(db)) return db;
+	if (!db || hasTable(db, "chunk_refs")) return db;
 	db.close();
 	openRecallDb(dbPath).close();
 	return openRecallDbForRead(dbPath);
@@ -411,7 +427,10 @@ export function insertMessageWithChunks(
 export function replaceToolEvents(db: SqlDatabase, sessionId: string, rows: readonly ToolEventRow[] | null): void {
 	db.query("DELETE FROM tool_events WHERE session_id = ?").run(sessionId);
 	db.query("UPDATE sessions SET tools_indexed = ? WHERE id = ?").run(rows ? 1 : 0, sessionId);
-	if (!rows) return;
+	if (rows) appendToolEvents(db, sessionId, rows);
+}
+
+export function appendToolEvents(db: SqlDatabase, sessionId: string, rows: readonly ToolEventRow[]): void {
 	const insert = db.query(
 		`INSERT INTO tool_events (session_id, seq, ts, tool, command, exit_code, error, event_id, path, file_name)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,

@@ -89,6 +89,7 @@ function editedPaths(call: RawToolCall, cwd: string): string[] {
 	return [...out];
 }
 
+/** Commands only serve as follow-up evidence for an error, so callers keep them just for sessions with one. */
 function toEventRows(calls: readonly RawToolCall[], cwd: string): ToolEventRow[] {
 	const rows: ToolEventRow[] = [];
 	for (const call of calls) {
@@ -102,8 +103,7 @@ function toEventRows(calls: readonly RawToolCall[], cwd: string): ToolEventRow[]
 			});
 		}
 	}
-	// Commands only serve as follow-up evidence for an error, so an error-free session needs just its edits.
-	return rows.some(row => row.error) ? rows : rows.filter(row => row.path);
+	return rows;
 }
 
 /** Reads tool records while indexing, sharing one read-only connection per SQLite store. */
@@ -124,8 +124,18 @@ export function createToolReader() {
 			if (!TOOL_HARNESSES.includes(session.harness)) return null;
 			const calls = SQL_HARNESSES.includes(session.harness)
 				? readSqlToolCalls(sqlConnection(session.sourcePath), session.harness, session.id)
-				: readFileToolCalls(session.harness, session.rawLines ?? []);
-			return toEventRows(calls, session.cwd);
+				: (session.toolCalls ?? readFileToolCalls(session.harness, session.rawLines ?? []));
+			const rows = toEventRows(calls, session.cwd);
+			return rows.some(row => row.error) ? rows : rows.filter(row => row.path);
+		},
+		/**
+		 * Rows for the calls a resumed session gained. Null when they contain the session's first error:
+		 * its earlier commands were not stored, so the whole log has to be read again.
+		 */
+		readAppended(session: ParsedSession, hadError: boolean): ToolEventRow[] | null {
+			const rows = toEventRows(session.toolCalls ?? [], session.cwd);
+			if (hadError) return rows;
+			return rows.some(row => row.error) ? null : rows.filter(row => row.path);
 		},
 		close(): void {
 			for (const db of connections.values()) db.close();

@@ -12,6 +12,7 @@ import {
 	readLinesFlexible,
 	walkFiles,
 } from "./common.ts";
+import { readPiTranscript, type PiTranscriptRead, type TranscriptTail } from "./pi-transcript.ts";
 import type {
 	DiscoveredFile,
 	HarnessLogParser,
@@ -89,6 +90,15 @@ export function parseFileSession(
 	if (file.harness === "agy") {
 		return parseAgyUnit(file, opts).sessions[0] ?? null;
 	}
+	if (file.harness === "omp" || file.harness === "pi") {
+		let read: PiTranscriptRead | null;
+		try {
+			read = readPiTranscript(file.path, `${file.harness}:${basename(file.path, ".jsonl")}`);
+		} catch {
+			return null;
+		}
+		return read && piSession(file, read, opts);
+	}
 	let lines: string[];
 	try {
 		lines = readLinesFlexible(file.path);
@@ -165,35 +175,6 @@ export function parseFileSession(
 				recordMsg(role, text, ts);
 			}
 		}
-	} else if (file.harness === "omp" || file.harness === "pi") {
-		const baseId = basename(file.path, ".jsonl");
-		sessionId = `${file.harness}:${baseId}`;
-		if (file.harness === "omp" && !/^\d{4}-\d{2}-\d{2}T/.test(baseId)) {
-			isNoise = true;
-		}
-		for (const line of lines) {
-			if (!line.trim()) continue;
-			let obj: Record<string, unknown>;
-			try {
-				obj = JSON.parse(line) as Record<string, unknown>;
-			} catch {
-				continue;
-			}
-			const type = String(obj.type ?? "");
-			if (type === "session") {
-				if (typeof obj.id === "string" && obj.id) sessionId = `${file.harness}:${obj.id}`;
-				if (typeof obj.cwd === "string" && obj.cwd) cwd = obj.cwd;
-				if (typeof obj.timestamp === "string" && obj.timestamp && !startedAt) startedAt = obj.timestamp;
-			} else if (type === "title" && typeof obj.title === "string" && obj.title.trim()) {
-				title = obj.title.trim();
-			} else if (type === "message") {
-				const msg = (obj.message ?? {}) as Record<string, unknown>;
-				const role = msg.role;
-				if (role !== "user" && role !== "assistant") continue;
-				const text = extractTextFromContent(msg.content);
-				recordMsg(role, text, String(obj.timestamp ?? ""));
-			}
-		}
 	}
 
 	if (messages.length === 0) return null;
@@ -204,8 +185,22 @@ export function parseFileSession(
 
 	const fallbackIso = new Date(file.mtimeMs).toISOString();
 	return {
-		sourceKey: file.sourceKey,
+		...fileSessionBase(file, cwd, opts),
 		id: sessionId,
+		title: title || basename(file.path),
+		firstUserMsg,
+		lastUserMsg,
+		startedAt: startedAt || fallbackIso,
+		updatedAt: updatedAt || fallbackIso,
+		isNoise,
+		messages,
+		rawLines: lines,
+	};
+}
+
+function fileSessionBase(file: DiscoveredFile, cwd: string, opts?: ProjectDerivationOptions) {
+	return {
+		sourceKey: file.sourceKey,
 		harness: file.harness,
 		project: deriveProjectFromPath(
 			cwd || basename(join(file.path, "..")),
@@ -216,17 +211,29 @@ export function parseFileSession(
 			opts?.homeDir,
 		),
 		cwd,
-		title: title || basename(file.path),
-		firstUserMsg,
-		lastUserMsg,
 		sourcePath: file.path,
-		startedAt: startedAt || fallbackIso,
-		updatedAt: updatedAt || fallbackIso,
-		isNoise,
 		mtimeMs: file.mtimeMs,
 		sizeBytes: file.sizeBytes,
-		messages,
-		rawLines: lines,
+	};
+}
+
+function piSession(file: DiscoveredFile, read: PiTranscriptRead, opts?: ProjectDerivationOptions): ParsedSession | null {
+	const { state } = read;
+	if (state.msgCount === 0) return null;
+	const fallbackIso = new Date(file.mtimeMs).toISOString();
+	return {
+		...fileSessionBase(file, state.cwd, opts),
+		id: state.sessionId,
+		title: state.title || state.fallbackTitle || basename(file.path),
+		firstUserMsg: state.firstUserMsg,
+		lastUserMsg: state.lastUserMsg,
+		startedAt: state.startedAt || fallbackIso,
+		updatedAt: state.updatedAt || fallbackIso,
+		// OMP names its own conversations by timestamp; other files belong to subagents.
+		isNoise: (file.harness === "omp" && !/^\d{4}-\d{2}-\d{2}T/.test(basename(file.path))) || isTempDirectory(state.cwd),
+		messages: read.messages,
+		toolCalls: read.calls,
+		...(read.tail ? { tail: read.tail } : {}),
 	};
 }
 
@@ -240,6 +247,14 @@ function legacyFileParser(harness: "claude" | "codex" | "omp" | "pi"): HarnessLo
 			const parsed = parseFileSession(unit, parseOpts);
 			return { sessions: parsed ? [parsed] : [], skippedSessions: 0 };
 		},
+		...(harness === "omp" || harness === "pi"
+			? {
+					resumeUnit(unit: DiscoveredFile, tail: TranscriptTail, parseOpts?: ProjectDerivationOptions) {
+						const read = readPiTranscript(unit.path, `${harness}:${basename(unit.path, ".jsonl")}`, tail);
+						return read && piSession(unit, read, parseOpts);
+					},
+				}
+			: {}),
 	};
 }
 

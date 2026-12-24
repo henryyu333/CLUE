@@ -1,3 +1,6 @@
+import type { RawToolCall } from "../observations.ts";
+import type { TranscriptTail } from "./pi-transcript.ts";
+
 export type RecallHarness = string;
 
 export interface ProjectDerivationOptions {
@@ -33,6 +36,10 @@ export interface ParsedSession {
 	messages: ParsedMessage[];
 	/** Transcript lines already in memory, reused to extract tool records without a second read. Never stored. */
 	rawLines?: readonly (string | Record<string, unknown>)[];
+	/** Tool calls, when the parser already paired them while reading messages. Never stored in this form. */
+	toolCalls?: readonly RawToolCall[];
+	/** Where to continue next time, for transcripts that only grow. */
+	tail?: TranscriptTail;
 }
 
 /** One tool call as shown by `clue show --include-tools`. */
@@ -73,4 +80,9 @@ export interface HarnessLogParser {
 		existingUpdatedMap: Map<string, string>,
 		parseOpts?: ProjectDerivationOptions,
 	): { sessions: ParsedSession[]; skippedSessions: number };
+	/**
+	 * Read only what was appended since `tail`; `messages` and `toolCalls` then hold just the new ones.
+	 * Null when the part already read has changed and the unit must be parsed from the start.
+	 */
+	resumeUnit?(unit: SourceUnit, tail: TranscriptTail, parseOpts?: ProjectDerivationOptions): ParsedSession | null;
 }

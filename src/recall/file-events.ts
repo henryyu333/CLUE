@@ -141,20 +141,20 @@ function agyCommand(rawArgs: unknown): string {
 	return "";
 }
 
-function createPendingCalls() {
-	const pending: PendingCall[] = [];
+function createPendingCalls<T extends PendingCall = PendingCall>() {
+	const pending: T[] = [];
 	return {
-		add(call: PendingCall): void {
+		add(call: T): void {
 			pending.push({ ...call });
 		},
-		take(id?: string): PendingCall | undefined {
+		take(id?: string): T | undefined {
 			if (id) {
 				const index = pending.findIndex(call => call.eventId === id);
 				return index < 0 ? undefined : pending.splice(index, 1)[0];
 			}
 			return pending.length === 1 ? pending.pop() : undefined;
 		},
-		rest(): readonly PendingCall[] {
+		rest(): readonly T[] {
 			return pending;
 		},
 	};
@@ -178,70 +178,121 @@ function unresolvedCall(call: PendingCall): RawToolCall {
 	return { ...call, output: "", exitCode: null, failed: false, resolved: false };
 }
 
-function readPiCalls(lines: readonly LogLine[]): RawToolCall[] {
+/** Position of one log line with tool calls still waiting for a result. */
+export interface PendingCallRef {
+	offset: number;
+	length: number;
+	seq: number;
+	ids: string[];
+}
+
+/** More open calls than this means the log is unusual; reading it from the start is the safe choice. */
+const MAX_PENDING_REFS = 100;
+
+/** Pairs OMP and Pi tool calls with their results, one log record at a time. */
+export function createPiCallReader() {
 	const calls: RawToolCall[] = [];
+	const pending = createPendingCalls<PendingCall & { at?: { offset: number; length: number } }>();
+
+	const started = (obj: JsonObject, seq: number): PendingCall[] => {
+		const msg = asObject(obj.message) ?? {};
+		if (msg.role !== "assistant" || !Array.isArray(msg.content)) return [];
+		const ts = isoTime(obj.timestamp) || isoTime(msg.timestamp);
+		const out: PendingCall[] = [];
+		for (const raw of msg.content) {
+			const block = asObject(raw);
+			if (!block || block.type !== "toolCall") continue;
+			const tool = typeof block.name === "string" ? block.name : "";
+			const args = parseArgs(block.arguments);
+			const command = PI_SHELL_TOOLS[tool] === true ? pickCommand(args, ["command", "cmd"]) : "";
+			if (!tool || (PI_SHELL_TOOLS[tool] === true && !command)) continue;
+			out.push({ tool, args, command, ts, seq, eventId: typeof block.id === "string" ? block.id : "" });
+		}
+		return out;
+	};
+
+	return {
+		/** `seq` is the number of indexed messages up to and including this record. */
+		push(obj: JsonObject, seq: number, at?: { offset: number; length: number }): void {
+			const msg = asObject(obj.message) ?? {};
+			const role = msg.role;
+			const ts = isoTime(obj.timestamp) || isoTime(msg.timestamp);
+			if (role === "assistant") {
+				for (const call of started(obj, seq)) pending.add({ ...call, at });
+			} else if (role === "toolResult") {
+				const toolId =
+					typeof msg.toolCallId === "string" ? msg.toolCallId : typeof msg.tool_call_id === "string" ? msg.tool_call_id : "";
+				const found = pending.take(toolId);
+				if (!found) return;
+				const { at: _at, ...call } = found;
+				const isError = msg.isError === true;
+				const output = extractTextFromContent(msg.content) || (typeof msg.error === "string" ? msg.error : "");
+				const exitCode =
+					intField(msg.details, ["exit_code", "exitCode"]) ??
+					intField(msg.structuredContent, ["exit_code", "exitCode"]) ??
+					intField(asObject(msg.details)?.trace, ["status"]) ??
+					(isError ? trailingExitCode(output) : null);
+				calls.push({
+					...call,
+					seq: seq || call.seq,
+					ts: ts || call.ts,
+					output,
+					exitCode,
+					failed: isError || (exitCode !== null && exitCode !== 0),
+					resolved: true,
+				});
+			} else if (role === "bashExecution") {
+				const command = typeof msg.command === "string" ? msg.command.trim() : "";
+				if (!command) return;
+				const exitCode = typeof msg.exitCode === "number" && Number.isInteger(msg.exitCode) ? msg.exitCode : null;
+				calls.push({
+					seq,
+					ts,
+					tool: "bash",
+					args: { command },
+					command,
+					output: typeof msg.output === "string" ? msg.output : "",
+					exitCode,
+					failed: msg.cancelled === true || (exitCode !== null && exitCode !== 0),
+					resolved: true,
+					eventId: "",
+				});
+			}
+		},
+		/** Put back calls an earlier pass left open. False when the record no longer contains them. */
+		restore(obj: JsonObject, ref: PendingCallRef): boolean {
+			const open = started(obj, ref.seq).filter(call => ref.ids.includes(call.eventId));
+			for (const call of open) pending.add({ ...call, at: { offset: ref.offset, length: ref.length } });
+			return open.length === ref.ids.length;
+		},
+		/** Null when the open calls cannot be found again by position and id. */
+		pendingRefs(): PendingCallRef[] | null {
+			const refs = new Map<number, PendingCallRef>();
+			for (const call of pending.rest()) {
+				if (!call.at || !call.eventId) return null;
+				const ref = refs.get(call.at.offset);
+				if (ref) ref.ids.push(call.eventId);
+				else refs.set(call.at.offset, { ...call.at, seq: call.seq, ids: [call.eventId] });
+			}
+			return refs.size <= MAX_PENDING_REFS ? [...refs.values()] : null;
+		},
+		finish(): RawToolCall[] {
+			return [...calls, ...pending.rest().map(({ at: _at, ...call }) => unresolvedCall(call))];
+		},
+	};
+}
+
+function readPiCalls(lines: readonly LogLine[]): RawToolCall[] {
+	const reader = createPiCallReader();
 	let msgCount = 0;
-	const pending = createPendingCalls();
 	for (const line of lines) {
 		const obj = parseJsonObject(line);
 		if (!obj || String(obj.type ?? "") !== "message") continue;
 		const msg = asObject(obj.message) ?? {};
-		const role = msg.role;
-		const ts = isoTime(obj.timestamp) || isoTime(msg.timestamp);
-		if (role === "user" || role === "assistant") {
-			if (cleanMessageText(extractTextFromContent(msg.content))) msgCount++;
-		}
-		if (role === "assistant" && Array.isArray(msg.content)) {
-			for (const raw of msg.content) {
-				const block = asObject(raw);
-				if (!block || block.type !== "toolCall") continue;
-				const tool = typeof block.name === "string" ? block.name : "";
-				const args = parseArgs(block.arguments);
-				const command = PI_SHELL_TOOLS[tool] === true ? pickCommand(args, ["command", "cmd"]) : "";
-				if (!tool || (PI_SHELL_TOOLS[tool] === true && !command)) continue;
-				pending.add({ tool, args, command, ts, seq: msgCount, eventId: typeof block.id === "string" ? block.id : "" });
-			}
-		} else if (role === "toolResult") {
-			const toolId =
-				typeof msg.toolCallId === "string" ? msg.toolCallId : typeof msg.tool_call_id === "string" ? msg.tool_call_id : "";
-			const call = pending.take(toolId);
-			if (!call) continue;
-			const isError = msg.isError === true;
-			const output = extractTextFromContent(msg.content) || (typeof msg.error === "string" ? msg.error : "");
-			const exitCode =
-				intField(msg.details, ["exit_code", "exitCode"]) ??
-				intField(msg.structuredContent, ["exit_code", "exitCode"]) ??
-				intField(asObject(msg.details)?.trace, ["status"]) ??
-				(isError ? trailingExitCode(output) : null);
-			calls.push({
-				...call,
-				seq: msgCount || call.seq,
-				ts: ts || call.ts,
-				output,
-				exitCode,
-				failed: isError || (exitCode !== null && exitCode !== 0),
-				resolved: true,
-			});
-		} else if (role === "bashExecution") {
-			const command = typeof msg.command === "string" ? msg.command.trim() : "";
-			if (!command) continue;
-			const exitCode = typeof msg.exitCode === "number" && Number.isInteger(msg.exitCode) ? msg.exitCode : null;
-			calls.push({
-				seq: msgCount,
-				ts,
-				tool: "bash",
-				args: { command },
-				command,
-				output: typeof msg.output === "string" ? msg.output : "",
-				exitCode,
-				failed: msg.cancelled === true || (exitCode !== null && exitCode !== 0),
-				resolved: true,
-				eventId: "",
-			});
-		}
+		if ((msg.role === "user" || msg.role === "assistant") && cleanMessageText(extractTextFromContent(msg.content))) msgCount++;
+		reader.push(obj, msgCount);
 	}
-	for (const call of pending.rest()) calls.push(unresolvedCall(call));
-	return calls;
+	return reader.finish();
 }
 
 function readClaudeCalls(lines: readonly LogLine[]): RawToolCall[] {

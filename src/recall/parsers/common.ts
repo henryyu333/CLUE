@@ -347,8 +347,8 @@ export function extractTextFromContent(content: unknown): string {
 }
 
 export function walkFiles(dir: string, matcher: (name: string) => boolean, maxDepth = 5, depth = 0): string[] {
-	if (depth > maxDepth || !existsSync(dir)) return [];
 	const out: string[] = [];
+	if (depth > maxDepth) return out;
 	let entries;
 	try {
 		entries = readdirSync(dir, { withFileTypes: true });
@@ -356,11 +356,11 @@ export function walkFiles(dir: string, matcher: (name: string) => boolean, maxDe
 		return out;
 	}
 	for (const ent of entries) {
-		const full = join(dir, ent.name);
+		// Session folders hold thousands of other artifacts; build a path only for entries that are used.
 		if (ent.isDirectory()) {
-			out.push(...walkFiles(full, matcher, maxDepth, depth + 1));
-		} else if (ent.isFile() && matcher(ent.name)) {
-			out.push(full);
+			if (depth < maxDepth) out.push(...walkFiles(join(dir, ent.name), matcher, maxDepth, depth + 1));
+		} else if (matcher(ent.name) && ent.isFile()) {
+			out.push(join(dir, ent.name));
 		}
 	}
 	return out;
