@@ -63,6 +63,8 @@ const INSTALL_HOME = __CLUE_HOME__;
 /** The subset of the OMP / pi extension API this adapter uses (both hosts share it). */
 interface HostContext {
 	cwd: string;
+	/** OMP run mode; "tui" is the interactive terminal. */
+	mode?: string;
 	agent?: { kind?: string };
 	model?: string | { id?: string; name?: string };
 	sessionManager?: { getSessionId?: () => string };
@@ -245,7 +247,13 @@ export default function clueMemory(pi: HostApi) {
 		if (!receipt) return;
 		const content = `✦ clue 本轮已记下（说「撤掉 #编号」或「撤回记忆」可撤回）\n${receipt}`;
 		if (HARNESS === "omp") {
-			pi.sendMessage({ customType: "clue-receipt", content, display: true, excludeFromContext: true, attribution: "agent" });
+			// In the TUI, omp paints an idle default send twice: its queued message_start lands after the
+			// transcript rebuild that already drew the row. "nextTurn" emits no event, so only one path draws it.
+			// ACP/RPC clients learn of the row from that event, so they keep the default.
+			pi.sendMessage(
+				{ customType: "clue-receipt", content, display: true, excludeFromContext: true, attribution: "agent" },
+				ctx.mode === "tui" ? { deliverAs: "nextTurn" } : undefined,
+			);
 		} else if (pi.appendEntry) {
 			pi.appendEntry("clue-receipt", { content });
 		}

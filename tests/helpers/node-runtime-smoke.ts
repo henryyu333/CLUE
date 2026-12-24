@@ -58,12 +58,12 @@ const extension = await load(process.argv[4] || join(home, ".pi", "agent", "exte
 const tools = new Map<string, ToolDefinition>();
 const events = new Map<string, EventHandler>();
 const appendedEntries: Array<{ customType: string; data: unknown }> = [];
-const sentMessages: Array<Record<string, unknown>> = [];
+const sentMessages: Array<{ message: Record<string, unknown>; options?: Record<string, unknown> }> = [];
 const host = {
 	on(name: string, handler: EventHandler) { events.set(name, handler); },
 	registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); },
 	registerCommand() {},
-	sendMessage(message: Record<string, unknown>) { sentMessages.push(message); },
+	sendMessage(message: Record<string, unknown>, options?: Record<string, unknown>) { sentMessages.push({ message, options }); },
 	appendEntry(customType: string, data?: unknown) { appendedEntries.push({ customType, data }); },
 	setLabel() {},
 };
@@ -101,6 +101,32 @@ const recalled = await tools.get("memory_recall")!.execute("test", { query: "nod
 if (!recalled.content[0]!.text.includes("nodezstduniquemarker")) throw new Error("memory_recall failed");
 
 const mainToolCount = tools.size;
+const piSendMessageCalls = sentMessages.length;
+
+// OMP draws a default idle send twice in its TUI; ACP/RPC clients still need the default's display event.
+delete process.env.CLUE_HARNESS;
+const omp = await load(join(repoRoot, "dist", "generated", "clue-extension-omp.js"));
+tools.clear();
+events.clear();
+omp.default(host);
+for (const [mode, title, body, deliverAs] of [
+	["tui", "Terminal receipt", "Keep release archives compressed with xz.", "nextTurn"],
+	["rpc", "Remote receipt", "Quarterly reports use the blue template.", undefined],
+] as const) {
+	const ompCtx = { ...ctx, mode, sessionManager: { getSessionId: () => `omp-${mode}` } };
+	sentMessages.length = 0;
+	events.get("session_start")?.({}, ompCtx);
+	events.get("before_agent_start")?.({ prompt: "hello", systemPrompt: "base" }, ompCtx);
+	const saved = await tools.get("memory_remember")!.execute("test", { kind: "decision", title, body }, undefined, undefined, ompCtx);
+	if (!saved.content[0]!.text.includes("已记住")) throw new Error(`omp ${mode}: ${saved.content[0]!.text}`);
+	events.get("agent_end")?.({}, ompCtx);
+	events.get("agent_end")?.({}, ompCtx);
+	const [sent] = sentMessages;
+	if (sentMessages.length !== 1 || !String(sent!.message.content).includes(title)) throw new Error(`omp ${mode}: expected one receipt, got ${JSON.stringify(sentMessages)}`);
+	if (sent!.options?.deliverAs !== deliverAs) throw new Error(`omp ${mode}: wrong delivery ${JSON.stringify(sent!.options)}`);
+	if (sent!.message.display !== true || sent!.message.excludeFromContext !== true) throw new Error(`omp ${mode}: receipt must be visible and stay out of context`);
+}
+
 for (const harness of ["pi", "omp"]) {
 	const bundled = await load(join(repoRoot, "dist", "generated", `clue-extension-${harness}.js`));
 	const folder = join(home, `.${harness}`, "agent", "sessions", "sandbox");
@@ -132,6 +158,6 @@ console.log(JSON.stringify({
 	bootInjected: true,
 	receiptEntries: receiptEntries.length,
 	receiptContent,
-	sendMessageCalls: sentMessages.length,
+	sendMessageCalls: piSendMessageCalls,
 	searchFound: true,
 }));
