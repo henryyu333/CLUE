@@ -305,19 +305,25 @@ function ensureChunkRefs(db: SqlDatabase): void {
 	})();
 }
 
-/** Read positions in growing transcripts. Only a cache: without a row, the transcript is parsed from the start. */
-function ensureTranscriptTails(db: SqlDatabase): void {
+/** What an index refresh needs on top of the v5 schema. Created once; safe for hosts still running an older clue. */
+function ensureRefreshTables(db: SqlDatabase): void {
 	if (hasTable(db, "transcript_tails")) return;
-	db.exec(`
-		CREATE TABLE IF NOT EXISTS transcript_tails (
-			source_key TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			mtime_ms INTEGER NOT NULL,
-			size_bytes INTEGER NOT NULL,
-			had_error INTEGER NOT NULL,
-			tail TEXT NOT NULL
-		);
-	`);
+	db.transaction(() => {
+		// `transcript_tails` holds read positions in growing transcripts. It is only a cache: without a row, the
+		// transcript is parsed from the start. The index answers per-harness counts, which every refresh reports,
+		// without reading the sessions themselves.
+		db.exec(`
+			CREATE INDEX IF NOT EXISTS idx_sessions_counts ON sessions(harness, is_noise, updated_at, msg_count);
+			CREATE TABLE IF NOT EXISTS transcript_tails (
+				source_key TEXT PRIMARY KEY,
+				session_id TEXT NOT NULL,
+				mtime_ms INTEGER NOT NULL,
+				size_bytes INTEGER NOT NULL,
+				had_error INTEGER NOT NULL,
+				tail TEXT NOT NULL
+			);
+		`);
+	})();
 }
 
 function hasTable(db: SqlDatabase, name: string): boolean {
@@ -338,7 +344,7 @@ export function openRecallDb(dbPath: string): Database {
 		}
 		dropLegacyFts(db);
 		ensureChunkRefs(db);
-		ensureTranscriptTails(db);
+		ensureRefreshTables(db);
 		return db;
 	} catch (err) {
 		db.close();
