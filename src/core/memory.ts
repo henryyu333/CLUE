@@ -1,6 +1,6 @@
 import { isWorkerRole, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
 import { withMemoryLock } from "./lock.ts";
-import { findPotentialConflicts } from "./memory-query.ts";
+import { createConflictFinder } from "./memory-query.ts";
 import {
 	MEMORY_KIND_LABEL,
 	WORKER_REFUSAL,
@@ -116,7 +116,7 @@ export function rememberMemory(
 		const pinErr = checkPinnedBudget(config, rows, row);
 		if (pinErr) return { ok: false, code: "core_full", message: pinErr };
 
-		const conflicts = findPotentialConflicts(rows, row);
+		const conflicts = createConflictFinder(rows)(row);
 
 		const commitRes = writeAndCommitMemories(
 			paths,

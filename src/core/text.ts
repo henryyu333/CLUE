@@ -100,26 +100,34 @@ export function normalizeForMatch(text: string): string {
 		.trim();
 }
 
-export function charBigrams(text: string): Set<string> {
+/** Text reduced to what similarity compares. Build it once per text when comparing many pairs. */
+export interface TextFingerprint {
+	norm: string;
+	/** Distinct pairs of neighbouring characters. */
+	bigrams: Set<string>;
+}
+
+export function fingerprintText(text: string): TextFingerprint {
 	const norm = normalizeForMatch(text);
 	const chars = [...norm];
-	const set = new Set<string>();
-	for (let i = 0; i < chars.length - 1; i++) set.add(chars[i]! + chars[i + 1]!);
-	return set;
+	const bigrams = new Set<string>();
+	for (let i = 0; i < chars.length - 1; i++) bigrams.add(chars[i]! + chars[i + 1]!);
+	return { norm, bigrams };
+}
+
+/** Jaccard similarity of character pairs, 0 to 1. */
+export function fingerprintSimilarity(a: TextFingerprint, b: TextFingerprint): number {
+	if (!a.norm || !b.norm) return 0;
+	if (a.norm === b.norm) return 1;
+	const [small, large] = a.bigrams.size < b.bigrams.size ? [a.bigrams, b.bigrams] : [b.bigrams, a.bigrams];
+	if (small.size < 3) return 0;
+	let hit = 0;
+	for (const pair of small) if (large.has(pair)) hit++;
+	return hit / (small.size + large.size - hit);
 }
 
 export function textSimilarity(a: string, b: string): number {
-	const na = normalizeForMatch(a);
-	const nb = normalizeForMatch(b);
-	if (!na || !nb) return 0;
-	if (na === nb) return 1;
-	const sa = charBigrams(na);
-	const sb = charBigrams(nb);
-	if (sa.size < 3 || sb.size < 3) return 0;
-	let hit = 0;
-	for (const g of sa) if (sb.has(g)) hit++;
-	const union = sa.size + sb.size - hit;
-	return union === 0 ? 0 : hit / union;
+	return fingerprintSimilarity(fingerprintText(a), fingerprintText(b));
 }
 
 /** NFKC + lowercase normalization preserving CJK and code punctuation. */

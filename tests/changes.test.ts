@@ -8,9 +8,9 @@ import {
 	buildDreamPlan,
 	buildReceiptData,
 	completeTitle,
+	createConflictFinder,
 	ensureClueStorage,
 	executeDreamPlan,
-	findPotentialConflicts,
 	listMemoryChanges,
 	loadClueConfig,
 	readMemories,
@@ -297,8 +297,8 @@ test("shared Chinese wording alone is not a conflict; a replacement of the same 
 	const row = (id: number, title: string, body: string): Memory =>
 		({ id, scope: "alpha", kind: "decision", title, body, tags: [], pinned: false, status: "active", source: "", created_at: "", updated_at: "" });
 	const rows = [row(1, "界面内容要完整展示", "界面认知负担要低，内容完整展示。"), row(2, "会话存储用 Redis", "登录会话写进 Redis。")];
-	expect(findPotentialConflicts(rows, row(3, "界面文案保持精简", "界面认知负担要低，不再加说明内容。"))).toEqual([]);
-	expect(findPotentialConflicts(rows, row(4, "会话改用本地文件", "不再依赖 Redis。")).map(c => c.id)).toEqual([2]);
+	expect(createConflictFinder(rows)(row(3, "界面文案保持精简", "界面认知负担要低，不再加说明内容。"))).toEqual([]);
+	expect(createConflictFinder(rows)(row(4, "会话改用本地文件", "不再依赖 Redis。")).map(c => c.id)).toEqual([2]);
 });
 
 test("CLI reports failures as JSON and exposes the store location", () => {

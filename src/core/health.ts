@@ -7,7 +7,7 @@ import { countCommitsSince } from "./git.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import {
 	computeMemoryActivation,
-	findPotentialConflicts,
+	createConflictFinder,
 	inspectMemoriesFile,
 	listActiveMemories,
 	summarizeMemoryCounts,
@@ -16,7 +16,7 @@ import {
 	type MemoryWithStats,
 } from "./memory.ts";
 import { collectReviewSignals, type ReviewSignal } from "./review-signals.ts";
-import { textSimilarity } from "./text.ts";
+import { fingerprintSimilarity, fingerprintText, textSimilarity } from "./text.ts";
 
 export * from "./dream.ts";
 export * from "./review-signals.ts";
@@ -277,12 +277,13 @@ export function evaluateMemoryHealth(
 
 	const duplicateCandidates: DuplicateCandidate[] = [];
 	const dupPairKeys = new Set<string>();
+	const fingerprints = active.map(m => fingerprintText(`${m.title} ${m.body}`));
 	for (let i = 0; i < active.length; i++) {
 		const a = active[i]!;
 		for (let j = i + 1; j < active.length; j++) {
 			const b = active[j]!;
 			if (a.scope !== b.scope) continue;
-			const sim = textSimilarity(`${a.title} ${a.body}`, `${b.title} ${b.body}`);
+			const sim = fingerprintSimilarity(fingerprints[i]!, fingerprints[j]!);
 			if (sim >= 0.52) {
 				const lo = Math.min(a.id, b.id);
 				const hi = Math.max(a.id, b.id);
@@ -303,8 +304,9 @@ export function evaluateMemoryHealth(
 	const conflictCandidates: ConflictPairCandidate[] = [];
 	const conflictPairKeys = new Set<string>();
 	const activeById = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
+	const findConflicts = createConflictFinder(active);
 	for (const row of active) {
-		const hits = findPotentialConflicts(active, row, row.id);
+		const hits = findConflicts(row, row.id);
 		for (const h of hits) {
 			const lo = Math.min(row.id, h.id);
 			const hi = Math.max(row.id, h.id);
