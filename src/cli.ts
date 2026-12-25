@@ -43,6 +43,7 @@ import {
 	migrateToUnifiedStore,
 	noteHarnessSeen,
 	recordSessionBoot,
+	takeTidyReminder,
 	traceSessionKey,
 	packMemoryBundle,
 	readBriefStore,
@@ -437,6 +438,7 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 	const promptText = String(payload.lastUserInput ?? payload.prompt ?? payload.userPrompt ?? extra.user_message ?? "");
 
 	const blocks: string[] = [];
+	let userMessage: string | null = null;
 	if (scope) {
 		const startKey = `${paths.home}\0${scope}`;
 		const st = readHookState<{ ts: string }>("start", startKey);
@@ -448,6 +450,10 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 				recordSessionBoot(paths, scope, snap.record);
 			}
 		}
+		const reminder = st?.ts ? null : takeTidyReminder(config, paths, { modelName: rawModel });
+		if (reminder && (harness === "claude" || harness === "codex")) userMessage = reminder;
+		// Other hosts have no hook field that reaches the user, so the model has to pass it on.
+		else if (reminder) blocks.push(`【clue】请在本次回复末尾另起一行，原样告诉用户：${reminder}`);
 	}
 
 	let duplicate = false;
@@ -489,7 +495,7 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 	const combined = blocks.length > 0 ? blocks.join("\n\n") : null;
 	if (harness === "agy") console.log(JSON.stringify(formatAgyPreInvocation(combined)));
 	else if (harness === "hermes" || harness === "opencode") console.log(JSON.stringify(combined ? { context: combined } : {}));
-	else console.log(JSON.stringify(formatClaudeHookOutput("UserPromptSubmit", combined)));
+	else console.log(JSON.stringify(formatClaudeHookOutput("UserPromptSubmit", combined, userMessage)));
 }
 
 function parseJsonOrNull(raw: string): Record<string, unknown> | null {

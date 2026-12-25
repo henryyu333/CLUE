@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getRecallSources, hasRecallSession } from "../recall/store.ts";
 import { readBriefStore } from "./brief.ts";
-import { evaluateDreamModelGate, type ClueConfig, type CluePaths } from "./config.ts";
+import { evaluateDreamModelGate, isWorkerRole, resolveClueMode, type ClueConfig, type CluePaths } from "./config.ts";
 import { countCommitsSince } from "./git.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import {
@@ -24,6 +24,8 @@ export * from "./review-signals.ts";
 export interface ClueMeta {
 	lastDreamAt?: string | null;
 	lastDreamSummary?: string | null;
+	/** Local date (YYYY-MM-DD) the tidy reminder was last shown to the user. */
+	lastTidyNoticeOn?: string | null;
 }
 
 export interface DuplicateCandidate {
@@ -175,9 +177,37 @@ export function evaluateBootHealthQuick(
 
 	const hint =
 		reasons.length > 0
-			? `💡 记忆整理提醒：${reasons.join("；")}。可使用「记忆体检」查看整理方案。`
+			? tidyHint(reasons)
 			: null;
 	return { corruptLines, daysSinceDream, writesSinceDream, hint };
+}
+
+function tidyHint(reasons: readonly string[]): string {
+	return `💡 记忆整理提醒：${reasons.join("；")}。说「整理记忆」可先看方案，确认后才会改。`;
+}
+
+/**
+ * The tidy reminder to put in front of the user, at most once per local day across all tools and sessions.
+ * A returned reminder counts as shown, so call this only where the user will see it.
+ */
+export function takeTidyReminder(config: ClueConfig, paths: CluePaths, opts: { modelName?: string | null } = {}): string | null {
+	if (isWorkerRole() || resolveClueMode() !== "normal") return null;
+	const now = new Date();
+	const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+	if (readClueMeta(paths).lastTidyNoticeOn === today) return null;
+	const { hint } = evaluateBootHealthQuick(config, paths, opts);
+	if (!hint) return null;
+	try {
+		return withMemoryLock(paths.statsLockPath, () => {
+			const meta = readClueMeta(paths);
+			if (meta.lastTidyNoticeOn === today) return null;
+			atomicWriteFileSync(paths.metaPath, `${JSON.stringify({ ...meta, lastTidyNoticeOn: today }, null, 2)}\n`);
+			return hint;
+		}, 1000);
+	} catch {
+		// The next session can remind instead; a busy lock must not cost this one its memory injection.
+		return null;
+	}
 }
 
 function isConcreteRepoPath(p: string): boolean {
@@ -428,7 +458,7 @@ export function evaluateMemoryHealth(
 	const status = reasons.length > 0 ? "attention" : "healthy";
 	const hint =
 		status === "attention"
-			? `💡 记忆整理提醒：${reasons.slice(0, 2).join("；")}。可使用「记忆体检」查看整理方案。`
+			? tidyHint(reasons.slice(0, 2))
 			: null;
 
 	return {

@@ -25,6 +25,7 @@ import {
 	markDreamDone,
 	noteHarnessSeen,
 	recordSessionBoot,
+	takeTidyReminder,
 	traceSessionKey,
 	packMemoryBundle,
 	partitionBootMemories,
@@ -61,7 +62,7 @@ const INSTALL_HOME = __CLUE_HOME__;
 /** The subset of the OMP / pi extension API this adapter uses (both hosts share it). */
 interface HostContext {
 	cwd: string;
-	/** OMP run mode; "tui" is the interactive terminal. */
+	/** Run mode; "tui" is the interactive terminal, "print" and "json" are one-shot runs. */
 	mode?: string;
 	agent?: { kind?: string };
 	model?: string | { id?: string; name?: string };
@@ -150,6 +151,7 @@ export default function clueMemory(pi: HostApi) {
 	let currentPrompt: ReturnType<typeof identifyPrompt>;
 	const viewed = new Set<string>();
 	let workerNoted = false;
+	let tidyChecked = false;
 
 	const isMain = (ctx: HostContext) => !ctx.agent?.kind || ctx.agent.kind === "main";
 	const sessionId = (ctx: HostContext) => ctx.sessionManager?.getSessionId?.() ?? "";
@@ -166,6 +168,7 @@ export default function clueMemory(pi: HostApi) {
 		currentPrompt = undefined;
 		viewed.clear();
 		workerNoted = false;
+		tidyChecked = false;
 		noteHarnessSeen(paths, HARNESS);
 	};
 	pi.on("session_start", (_e, ctx) => reset(ctx));
@@ -242,8 +245,13 @@ export default function clueMemory(pi: HostApi) {
 		currentPrompt = undefined;
 		const receipt = describeCommitsSince(paths.home, turnStartSha, { harness: HARNESS, session: sid || undefined });
 		turnStartSha = "";
-		if (!receipt) return;
-		const content = `✦ clue 本轮已记下（说「撤掉 #编号」或「撤回记忆」可撤回）\n${receipt}`;
+		const oneShot = ctx.mode === "print" || ctx.mode === "json";
+		const reminder = tidyChecked || oneShot ? null : takeTidyReminder(config, paths, { modelName: modelNameOf(ctx) });
+		tidyChecked = true;
+		const content = [receipt && `✦ clue 本轮已记下（说「撤掉 #编号」或「撤回记忆」可撤回）\n${receipt}`, reminder]
+			.filter(Boolean)
+			.join("\n\n");
+		if (!content) return;
 		if (HARNESS === "omp") {
 			// In the TUI, omp paints an idle default send twice: its queued message_start lands after the
 			// transcript rebuild that already drew the row. "nextTurn" emits no event, so only one path draws it.

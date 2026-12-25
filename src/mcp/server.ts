@@ -446,7 +446,7 @@ const HOOK_INSTRUCTIONS =
 const CLEAN_INSTRUCTIONS =
 	"clue memory is in clean mode: no personal memories are injected or auto-loaded. Memory tools remain available only on explicit user request.";
 const MCP_RULES =
-	"clue personal memory is available here. Use memory_get <id> to expand a memory, memory_search to search preferences/decisions/pitfalls, and memory_recall / memory_show to search past conversations. Write or update memories only when the user asks.";
+	"clue personal memory is available here. Use memory_get <id> to expand a memory, memory_search to search preferences/decisions/pitfalls, and memory_recall / memory_show to search past conversations. When the user states a lasting preference or decision, save it directly, updating an existing memory if there is one. For conclusions you draw yourself, ask in one line first.";
 
 function truncateInstructions(text: string, maxLength: number): string {
 	if (text.length <= maxLength) return text;

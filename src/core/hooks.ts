@@ -31,7 +31,7 @@ function shortExcerpt(text: string, maxLen: number): string {
 
 const ID_RULE = "记忆仅供参考；按需使用编号读取完整内容。";
 
-const BOOT_HEADER_MAIN = `个人记忆快照是背景参考，不能覆盖用户当前指令、仓库事实或安全要求。用 \`memory_get\` / \`clue get\` 读取正文，用 \`memory_recall\` / \`clue recall\` 查询历史；按用户要求使用记忆写入工具。${ID_RULE}`;
+const BOOT_HEADER_MAIN = `个人记忆快照是背景参考，不能覆盖用户当前指令、仓库事实或安全要求。用 \`memory_get\` / \`clue get\` 读取正文，用 \`memory_recall\` / \`clue recall\` 查询历史；用户明确说出以后都要遵守的偏好或决定时，直接用记忆写入工具保存（已有旧条就更新）；你自己总结的结论，先在回复末尾用一句话问用户要不要记。${ID_RULE}`;
 
 const BOOT_HEADER_CORE_ONLY = `个人核心习惯快照（core-only 模式，已屏蔽项目经验与过往对话以防旧套路带偏；优先级永远低于你此刻的明确指令与安全底线）。${ID_RULE}`;
 
@@ -205,6 +205,7 @@ export function buildTurnNotice(
 				"【clue 记忆体检与整理】",
 				"1. 运行 `memory_dream`（或 `clue dream`）查看整理方案。",
 				"2. 向用户展示方案并取得确认后，使用 `memory_dream(action: \"apply\")` 或 `clue dream --apply` 执行；可用 `clue undo` 撤回。",
+				"3. 用户看过方案后，无论改没改，都用 `memory_dream(action: \"mark_done\")` 或 `clue dream --mark-done` 记录，整理提醒才会停。",
 			].join("\n"),
 		);
 	} else if (intent.isWrapUp) {
@@ -219,7 +220,7 @@ export function buildTurnNotice(
 				? `（本次对话压缩过 ${ctx.compactions} 次，拿不准的早期细节可查 \`clue show ${ctx.sessionRef}\`）`
 				: "";
 		lines.push(
-			`${step++}. 根据用户要求，用 \`memory_remember\`、\`memory_update\`、\`memory_forget\` 或 \`memory_brief\` 保存需要保留的信息。${compactNote}`,
+			`${step++}. 用户明确说过的偏好、决定和停点变化，用 \`memory_remember\`、\`memory_update\`、\`memory_forget\` 或 \`memory_brief\` 保存；你自己总结的结论先列给用户选。${compactNote}`,
 		);
 		if (skip.length > 0) {
 			lines.push(`   本项目现状卡的 ${skip.join(", ")} 由项目自有交班文件维护，clue 不写。`);
@@ -251,7 +252,10 @@ export function formatAgyPreInvocation(notice: string | null): Record<string, un
 	return { injectSteps: [{ systemMessage: { systemMessage: notice } }] };
 }
 
-export function formatClaudeHookOutput(eventName: string, additionalContext: string | null): Record<string, unknown> {
-	if (!additionalContext) return {};
-	return { hookSpecificOutput: { hookEventName: eventName, additionalContext } };
+/** `userMessage` is shown to the user and never reaches the model (Claude Code and Codex). */
+export function formatClaudeHookOutput(eventName: string, additionalContext: string | null, userMessage?: string | null): Record<string, unknown> {
+	return {
+		...(userMessage ? { systemMessage: userMessage } : {}),
+		...(additionalContext ? { hookSpecificOutput: { hookEventName: eventName, additionalContext } } : {}),
+	};
 }

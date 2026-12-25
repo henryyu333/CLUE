@@ -108,7 +108,16 @@ delete process.env.CLUE_HARNESS;
 const omp = await load(join(repoRoot, "dist", "generated", "clue-extension-omp.js"));
 tools.clear();
 events.clear();
+writeFileSync(join(clueHome, "clue.config.json"), JSON.stringify({ limits: { dreamMaxWrites: 1 } }));
 omp.default(host);
+for (const mode of ["print", "json"]) {
+	const oneShot = { ...ctx, mode, sessionManager: { getSessionId: () => `omp-${mode}` } };
+	sentMessages.length = 0;
+	events.get("session_start")?.({}, oneShot);
+	events.get("before_agent_start")?.({ prompt: "hello", systemPrompt: "base" }, oneShot);
+	events.get("agent_end")?.({}, oneShot);
+	if (sentMessages.length !== 0) throw new Error(`omp ${mode}: a one-shot run must not use up the daily reminder`);
+}
 for (const [mode, title, body, deliverAs] of [
 	["tui", "Terminal receipt", "Keep release archives compressed with xz.", "nextTurn"],
 	["rpc", "Remote receipt", "Quarterly reports use the blue template.", undefined],
@@ -123,6 +132,7 @@ for (const [mode, title, body, deliverAs] of [
 	events.get("agent_end")?.({}, ompCtx);
 	const [sent] = sentMessages;
 	if (sentMessages.length !== 1 || !String(sent!.message.content).includes(title)) throw new Error(`omp ${mode}: expected one receipt, got ${JSON.stringify(sentMessages)}`);
+	if (String(sent!.message.content).includes("记忆整理提醒") !== (mode === "tui")) throw new Error(`omp ${mode}: the tidy reminder must show once a day, in the first session that can display it`);
 	if (sent!.options?.deliverAs !== deliverAs) throw new Error(`omp ${mode}: wrong delivery ${JSON.stringify(sent!.options)}`);
 	if (sent!.message.display !== true || sent!.message.excludeFromContext !== true) throw new Error(`omp ${mode}: receipt must be visible and stay out of context`);
 }

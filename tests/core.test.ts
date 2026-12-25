@@ -37,6 +37,7 @@ import {
 	packMemoryBundle,
 	partitionBootMemories,
 	readBriefStore,
+	readClueMeta,
 	readHitStats,
 	readMemories,
 	redactSecrets,
@@ -1244,6 +1245,59 @@ describe("v0.13.0 clean mode, two-layer pitfalls, dream model gate, utility rank
 		} finally {
 			if (prevRole === undefined) delete process.env.CLUE_ROLE;
 			else process.env.CLUE_ROLE = prevRole;
+			cleanup();
+		}
+	});
+
+	test("the tidy reminder reaches the user once a day, and stops after a review", () => {
+		const { dir, config, paths, cleanup } = makeTempStore({ limits: { dreamMaxWrites: 1 } });
+		const base: Record<string, string | undefined> = { ...process.env, CLUE_HOME: dir, CLUE_MODE: "normal" };
+		for (const key of ["CLUE_ROLE", "CLUE_CLEAN", "CLUE_HARNESS", "CLUE_SESSION"]) delete base[key];
+		const prompt = (harness: string, session: string, env: Record<string, string> = {}) =>
+			JSON.parse(
+				execFileSync(process.execPath, ["src/cli.ts", "hook", "prompt", "--harness", harness], {
+					cwd: join(import.meta.dir, ".."),
+					env: { ...base, ...env },
+					input: JSON.stringify({ session_id: `${session}-${dir}`, cwd: dir, prompt: "看一下这个函数" }),
+					encoding: "utf8",
+				}),
+			) as { systemMessage?: string; context?: string; hookSpecificOutput?: unknown };
+		const forgetToday = () => {
+			const { lastTidyNoticeOn: _, ...meta } = readClueMeta(paths);
+			writeFileSync(paths.metaPath, JSON.stringify(meta));
+		};
+		try {
+			const saved = rememberMemory(
+				config,
+				paths,
+				{ kind: "decision", scope: "demo", title: "触发阈值写入", body: "写入一条以触发整理阈值。" },
+				{ defaultScope: "demo", invoker: INV },
+			);
+			expect(saved.ok).toBe(true);
+
+			// A delegated worker neither shows the reminder nor uses it up.
+			expect(prompt("claude", "worker", { CLUE_ROLE: "worker" })).toEqual({});
+			const first = prompt("claude", "a");
+			expect(first.systemMessage).toContain("记忆整理提醒");
+			expect(first.hookSpecificOutput).toBeUndefined();
+			expect(prompt("claude", "a")).toEqual({});
+			expect(prompt("codex", "b")).toEqual({});
+
+			// Hosts without a user-visible hook field have the model pass it on.
+			forgetToday();
+			const relayed = prompt("hermes", "c");
+			expect(relayed.systemMessage).toBeUndefined();
+			expect(relayed.context).toContain("告诉用户");
+			expect(relayed.context).toContain("记忆整理提醒");
+
+			writeFileSync(paths.metaPath, JSON.stringify({ ...readClueMeta(paths), lastTidyNoticeOn: "2020-01-01" }));
+			expect(prompt("codex", "d").systemMessage).toContain("记忆整理提醒");
+
+			forgetToday();
+			const lastDreamAt = new Date(Date.now() + 1000).toISOString();
+			writeFileSync(paths.metaPath, JSON.stringify({ ...readClueMeta(paths), lastDreamAt }));
+			expect(prompt("claude", "e")).toEqual({});
+		} finally {
 			cleanup();
 		}
 	});
