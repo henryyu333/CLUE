@@ -60,4 +60,4 @@ clue setup
 
 ## 开源协议
 
-Copyright (C) 2026 y3u。[GPL-3.0-only](./LICENSE)。
+Copyright (C) 2026 y3u。[MIT](./LICENSE)。

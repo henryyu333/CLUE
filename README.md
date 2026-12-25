@@ -60,4 +60,4 @@ Everything lives in `~/.clue` (Windows: `%USERPROFILE%\.clue`).
 
 ## License
 
-Copyright (C) 2026 y3u. [GPL-3.0-only](./LICENSE).
+Copyright (C) 2026 y3u. [MIT](./LICENSE).

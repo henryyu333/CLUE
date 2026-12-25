@@ -63,4 +63,5 @@ Please do not open a public issue.
 
 ## License
 
-Contributions are licensed under [GPL-3.0-only](LICENSE).
+By contributing, you agree that your contribution is licensed under the
+[MIT License](LICENSE).
