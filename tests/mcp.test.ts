@@ -297,6 +297,16 @@ describe("clue stdio MCP server (v0.9)", () => {
 			expect(parsedPlan.schemaVersion).toBe(2);
 			expect(parsedPlan.actions.some(a => a.type === "rescope" && a.id === 2 && a.toScope === "nebula")).toBe(true);
 
+			// An empty or malformed selection must never turn into "apply everything".
+			for (const bad of [{ operations: [] }, { operations: "merge" }, { indices: [] }, { indices: "1" }]) {
+				const refused = handleMcpRequest(
+					{ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "memory_dream", arguments: { action: "apply", ...bad } } },
+					agyCtx,
+				);
+				expect((refused?.result as { isError?: boolean }).isError).toBe(true);
+			}
+			expect(readMemories(paths).find(r => r.id === 2)?.scope).toBe("global");
+
 			const dreamApply = handleMcpRequest(
 				{ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "memory_dream", arguments: { action: "apply", indices: [1] } } },
 				agyCtx,

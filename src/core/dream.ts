@@ -1,10 +1,9 @@
 import { observedSessions } from "../recall/evidence.ts";
 import { findRecurringProblems, formatRecurringProblems, type RecurringProblem } from "../recall/recurrence.ts";
-import { listMemoryOrigins } from "../recall/origin.ts";
+import { listMemoryOrigins, listMemoryQuotes } from "../recall/origin.ts";
 import { getRecentUnreviewedSessions, type RecentSessionAnchor } from "../recall/store.ts";
 import { formatProjectBrief, readBriefStore } from "./brief.ts";
 import type { ClueConfig, CluePaths, InvokerInfo } from "./config.ts";
-import { getRecentMemoryCommits } from "./git.ts";
 import {
 	evaluateMemoryHealth,
 	markDreamDone,
@@ -21,6 +20,7 @@ import {
 	type MemoryBatchResult,
 	type MemoryWithStats,
 } from "./memory.ts";
+import { groupRelated, type RelatedGroup } from "./related.ts";
 import { completeTitle, isCurrentProjectAlias, localDay, normalizeForMatch } from "./text.ts";
 import { REVIEW_SIGNAL_LABEL, type ReviewSignal } from "./review-signals.ts";
 
@@ -56,7 +56,15 @@ interface TidyPlan {
 export interface DreamPlan extends TidyPlan {
 	recurringProblems: RecurringProblem[];
 	evidenceWarnings: string[];
+	/** Entries that may repeat or contradict each other, for the user to decide on; excluded from `actions`. */
+	relatedGroups: RelatedGroup[];
+	/** When the entries were read; pass it back as a merge's `asOf`. */
+	readAt: string;
 }
+
+/** Other projects' entries stay out of a conversation unless asked for. */
+const inReach = (opts: { projectKey?: string | null; allProjects?: boolean }) => (m: MemoryWithStats): boolean =>
+	opts.allProjects === true || !opts.projectKey || m.scope === "global" || m.scope === opts.projectKey;
 
 /** Only an explicit review examines tool evidence. Applying actions never replays that history. */
 export function buildDreamPlan(
@@ -64,13 +72,15 @@ export function buildDreamPlan(
 	paths: CluePaths,
 	opts: HealthEvaluateOptions & { allProjects?: boolean } = {},
 ): DreamPlan {
+	const readAt = new Date().toISOString();
 	const active = listActiveMemories(paths);
 	const plan = buildTidyPlan(config, paths, opts, active);
+	const relatedGroups = groupRelated(active.filter(inReach(opts)), readClueMeta(paths).leftAlone);
 	const evidenceWarnings: string[] = [];
 	const sessions = observedSessions(paths.recallDbPath, {
 		project: opts.projectKey ?? null, allProjects: opts.allProjects,
 	}, evidenceWarnings);
-	return { ...plan, recurringProblems: findRecurringProblems(sessions, active), evidenceWarnings };
+	return { ...plan, recurringProblems: findRecurringProblems(sessions, active), evidenceWarnings, relatedGroups, readAt };
 }
 
 export function formatDreamJson({ health, ...plan }: DreamPlan): string {
@@ -237,7 +247,8 @@ export function executeDreamPlan(
 		ops = [...opts.operations];
 	} else {
 		const plan = buildTidyPlan(config, paths, { cwd: opts.cwd, projectKey: opts.projectKey }, listActiveMemories(paths));
-		const wanted = opts.indices && opts.indices.length > 0 ? new Set(opts.indices) : null;
+		// Only an absent selection means everything; an empty one selects nothing.
+		const wanted = opts.indices ? new Set(opts.indices) : null;
 		const selected = wanted ? plan.actions.filter(a => wanted.has(a.index)) : plan.actions;
 		ops = selected.map((a): MemoryBatchOperation => {
 			const base = { id: a.id, reason: a.reason, ifUpdatedAt: a.updatedAt };
@@ -267,9 +278,8 @@ function shortExcerpt(text: string, maxLen: number): string {
 /**
  * Build a lean, incremental "Dream" verification packet (zero extra LLM calls — feeds high-signal
  * structural deltas directly to the active host model):
- * 1) Pinned core overflow, 2) Duplicate pairs, 3) Implicit-conflict pairs, 4) Expired/volatile items,
- * 5) Broken links (deleted paths / missing evidence / invalid superseded_by),
- * 6) Cross-project promotions, 7) Cold items, 8) Recent unreviewed sessions from `recall.db`.
+ * what needs the user's judgement first (related entries to merge or settle), then fixes that follow from recorded data,
+ * expired and cold items, broken links, cross-project promotions and recent unreviewed sessions from `recall.db`.
  */
 export function buildDreamPacket(
 	config: ClueConfig,
@@ -283,12 +293,11 @@ export function buildDreamPacket(
 	const active = listActiveMemories(paths);
 	const byId = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
 	const globalPart = partitionBootMemories(config, paths, null);
-	const commits = getRecentMemoryCommits(paths.home, 10);
 	const unreviewed = plan.unreviewedSessions;
 
 	const out: string[] = [
 		"=== CLUE 记忆增量体检包（含可执行整理方案） ===",
-		"整理方案应由用户确认后再执行。",
+		"整理方案应由用户确认后再执行。向用户汇报时先说需要他判断的（相关记忆里的合并与矛盾、偏好变化），再用一句话带过小修。",
 		`活跃记忆：${m.totalActive} 条（偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived}）`,
 		`置顶核心预算：${globalPart.pinnedCharsUsed}/${config.limits.bootCoreChars} 字${globalPart.pinnedOverflow > 0 ? `（⚠️ ${globalPart.pinnedOverflow} 条置顶被挤出 CORE，建议把工作流细节请出核心区，并列清单供用户手动 unpin/精简）` : "（正常）"}`,
 		`查阅权重计数（含旧记录）：${m.totalHits} | 距上次整理：${m.daysSinceDream === null ? "从未" : `${m.daysSinceDream} 天`} / ${m.writesSinceDream} 次提交`,
@@ -296,10 +305,47 @@ export function buildDreamPacket(
 		"【整理原则】",
 		"1. 置顶（📌）条目受系统锁死保护，AI 绝不直接改动；若核心区超额，只列精简/降级建议供用户手动放行。",
 		"2. 下方「可执行整理方案」需用户确认后再执行：`clue dream --apply`（全部）或 `clue dream --apply --only 1,3`（按序号），整批只生成 1 个提交，随时 `clue undo` 一键撤回。",
-		"3. 重点核查「潜在冲突对」「过期/易变条目」「断链/失效路径」，对照原话纠偏防腐烂。",
-		"4. 需要核实历史背景时，可使用 `memory_show` 查阅原话。",
-		"5. 整理后可使用 `clue receipt` 查看变更，并执行 `clue dream --mark-done`。",
+		`3. 合并：讲同一件事的几条合成一条。原来的每个事实都要保留，正文不超过 ${config.limits.bodyChars} 字，装不下就少合几条。先给用户看完整草稿和原来是哪几条，确认后再执行；原条目会归档，可整体撤回。`,
+		"4. 矛盾：两边说法不同时，列出各自的日期和依据请用户选，不替他选，也不合成折中说法。用户原话优先于 AI 自己总结的做法；没有用户原话的，用 `clue source <编号>` 核对是谁说的。",
+		"5. 偏好变化：默认没变。至少有两次不同时候的依据才提出，并让用户选「变了」「只是例外」「这不算偏好」。只对某次任务提的要求不算依据。",
+		"6. 只是题材相近的不用动，也不用逐条汇报。",
+		"7. 用户看过后执行 `clue dream --mark-done`；用户决定保持原样的相关记忆用 `--leave \"12,34;56,78\"`（`memory_dream` 的 `leave`）写明，改动前不再提。",
 	];
+
+	const shownGroups = plan.relatedGroups.slice(0, 6);
+	if (shownGroups.length > 0) {
+		const waiting = plan.relatedGroups.length - shownGroups.length;
+		const quotes = listMemoryQuotes(paths);
+		out.push(
+			"",
+			`--- 可能讲同一件事的记忆（${shownGroups.length} 组${waiting > 0 ? `，另有 ${waiting} 组等这些处理完再运行一次查看` : ""}；只按用词相近找出，请逐组读正文判断） ---`,
+			`合并用：memory_dream(action: "apply", operations: [{"type":"merge","ids":[编号],"title":"…","body":"…","asOf":"${plan.readAt}"}])，或把 {"operations":[…]} 传给 \`clue dream --apply --stdin\`。类型、范围不同或原来写了边界时，还要写 kind、scope、boundary。`,
+		);
+		shownGroups.forEach((group, i) => {
+			out.push(`第 ${i + 1} 组：`);
+			for (const id of group.ids) {
+				const r = byId.get(id)!;
+				const quote = quotes.get(id);
+				out.push(
+					`- ${r.pinned ? "📌 " : ""}#${id} [${MEMORY_KIND_LABEL[r.kind]} · ${r.scope} · ${localDay(r.updated_at)}] ${r.title}`,
+					`    ${r.body}${r.boundary ? `（边界：${r.boundary}）` : ""}`,
+					`    依据：${quote ? `用户原话「${quote}」` : [r.source, r.evidence].filter(Boolean).join("；") || "没有记录"}`,
+				);
+			}
+		});
+	}
+
+	const grouped = new Set(shownGroups.flatMap(g => g.ids));
+	const others = active.filter(
+		r => r.kind !== "pitfall" && !grouped.has(r.id) && inReach(opts)(r),
+	);
+	if (others.length > 0) {
+		out.push(
+			"",
+			"--- 其余偏好与决定（只有标题；看出互相矛盾或已经过时的，先展开正文再判断） ---",
+			...others.map(r => `- #${r.id} [${r.scope} · ${localDay(r.updated_at)}] ${r.title}`),
+		);
+	}
 
 	if (m.corruptLines.length > 0) {
 		out.push("", `⚠️ memories.jsonl 第 ${m.corruptLines.join(", ")} 行损坏，请先运行 \`clue restore\` 修复。`);
@@ -307,7 +353,14 @@ export function buildDreamPacket(
 
 	if (plan.actions.length > 0) {
 		out.push("", `--- 可执行整理方案（共 ${plan.actions.length} 项；确认后执行 \`clue dream --apply [--only 序号]\`） ---`);
+		const cutTitles = plan.actions.filter(a => a.type === "retitle");
+		const collapse = cutTitles.length > 3;
+		if (collapse) {
+			const [from, to] = [cutTitles[0]!.index, cutTitles.at(-1)!.index];
+			out.push(`${from}-${to}. [补全标题] ${cutTitles.length} 条旧标题在导入时被截断，按正文补全，例如「${cutTitles[0]!.title}」→「${cutTitles[0]!.toTitle}」；逐条清单见 \`clue dream --json\``);
+		}
 		for (const a of plan.actions) {
+			if (collapse && a.type === "retitle") continue;
 			if (a.type === "rescope") {
 				out.push(`${a.index}. [改范围] #${a.id}「${a.title}」：${a.fromScope} → ${a.toScope}（${a.reason}）`);
 			} else if (a.type === "supersede") {
@@ -373,28 +426,6 @@ export function buildDreamPacket(
 		}
 	}
 
-	if (m.conflictCandidates.length > 0) {
-		out.push("", "--- 疑似隐性冲突对（同范围共享实体/路径但结论不同，请对照核实） ---");
-		for (const c of m.conflictCandidates.slice(0, 8)) {
-			const a = byId.get(c.idA);
-			const b = byId.get(c.idB);
-			out.push(`- [${c.scope}] #${c.idA}「${c.titleA}」 ⚔ #${c.idB}「${c.titleB}」（${c.reason}）`);
-			if (a) out.push(`    #${a.id} (${localDay(a.updated_at)}): ${a.body}`);
-			if (b) out.push(`    #${b.id} (${localDay(b.updated_at)}): ${b.body}`);
-		}
-	}
-
-	if (m.duplicateCandidates.length > 0) {
-		out.push("", "--- 疑似重复条目（含正文对照） ---");
-		for (const d of m.duplicateCandidates.slice(0, 12)) {
-			const a = byId.get(d.idA);
-			const b = byId.get(d.idB);
-			out.push(`- [${d.scope}] #${d.idA}「${d.titleA}」 ↔ #${d.idB}「${d.titleB}」(相似度 ${d.similarity})`);
-			if (a) out.push(`    #${a.id}: ${a.body}`);
-			if (b) out.push(`    #${b.id}: ${b.body}`);
-		}
-	}
-
 	if (m.promotionCandidates.length > 0) {
 		out.push(
 			"",
@@ -405,7 +436,7 @@ export function buildDreamPacket(
 		);
 	}
 
-	const missingTags = active.filter(r => !r.pinned && r.tags.length === 0);
+	const missingTags = active.filter(r => !r.pinned && r.tags.length === 0 && inReach(opts)(r));
 	if (missingTags.length > 0) {
 		out.push(
 			"",
@@ -445,8 +476,5 @@ export function buildDreamPacket(
 		out.push("", `（为控制上下文开销，未全量倾倒全部 ${active.length} 条记忆；按需用 \`memory_get <id>\` 展开，或运行 \`clue dream --full\` 查看全量。）`);
 	}
 
-	if (commits.length > 0) {
-		out.push("", "--- 最近提交 ---", ...commits);
-	}
 	return out.join("\n");
 }

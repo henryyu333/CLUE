@@ -284,7 +284,7 @@ describe("engineering stability: locks, SAVEPOINT, WAL sync, Scheme-B full unpac
 		}
 	});
 
-	test("anti-rot core detects write-time conflicts, expired items, broken paths/evidence, and kind-aware coldness", () => {
+	test("anti-rot core points at related entries on save, detects expired items, broken paths/evidence, and kind-aware coldness", () => {
 		const memHome = join(tempRoot, "antirot-mem");
 		const projDir = join(tempRoot, "workspace-demo");
 		mkdirSync(join(projDir, "src"), { recursive: true });
@@ -309,7 +309,7 @@ describe("engineering stability: locks, SAVEPOINT, WAL sync, Scheme-B full unpac
 		);
 		expect(m1.ok).toBe(true);
 
-		// 2. Write conflicting decision on the same path -> surfaces implicit conflict warning without blocking
+		// 2. A decision that replaces the first is saved, and points at the one it may replace
 		const m2 = rememberMemory(
 			cfg,
 			paths,
@@ -323,8 +323,8 @@ describe("engineering stability: locks, SAVEPOINT, WAL sync, Scheme-B full unpac
 			{ invoker: inv },
 		);
 		expect(m2.ok).toBe(true);
-		expect(m2.conflicts?.length).toBeGreaterThanOrEqual(1);
-		expect(m2.message).toContain("潜在相关/冲突旧记忆");
+		expect(m2.related?.map(r => r.id)).toEqual([m1.memory!.id]);
+		expect(m2.message).toContain("可能讲同一件事的旧记忆");
 
 		// 3. Expired volatile workaround
 		const m3 = rememberMemory(
@@ -385,13 +385,12 @@ describe("engineering stability: locks, SAVEPOINT, WAL sync, Scheme-B full unpac
 		expect(health.metrics.expiredItems.map(e => e.id)).toContain(m3.memory!.id);
 		expect(health.metrics.brokenLinks.some(b => b.kind === "missing-path" && b.target === "src/deleted-module.ts")).toBe(true);
 		expect(health.metrics.brokenLinks.some(b => b.kind === "invalid-superseded-by" && b.id === mChained.memory!.id)).toBe(true);
-		expect(health.metrics.conflictCandidates.length).toBeGreaterThanOrEqual(1);
 		expect(health.metrics.coldItems.some(c => c.id === mPref.memory!.id)).toBe(false);
 
 		const packet = buildDreamPacket(cfg, paths, { cwd: projDir, projectKey: "demo" });
 		expect(packet).toContain("已到复核/有效期的易变条目");
 		expect(packet).toContain("断链与路径漂移检查");
-		expect(packet).toContain("疑似隐性冲突对");
+		expect(packet).toContain("可能讲同一件事的记忆");
 
 		// Execute dream plan and verify receipt includes `dream-apply`
 		const plan = buildDreamPlan(cfg, paths, { cwd: projDir, projectKey: "demo" });

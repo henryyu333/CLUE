@@ -42,17 +42,37 @@ export interface Memory {
 	expires_at?: string;
 }
 
-export type MemoryBatchOperation = {
-	id: number;
-	reason?: string;
-	/** Skip this operation unless the entry still has this `updated_at`. */
-	ifUpdatedAt?: string;
-} & (
-	| { type: "rescope"; toScope: string }
-	| { type: "supersede"; supersededBy: number }
-	| { type: "archive" }
-	| { type: "retitle"; title: string }
-);
+export type MemoryBatchOperation =
+	| ({
+			id: number;
+			reason?: string;
+			/** Skip this operation unless the entry still has this `updated_at`. */
+			ifUpdatedAt?: string;
+	  } & (
+			| { type: "rescope"; toScope: string }
+			| { type: "supersede"; supersededBy: number }
+			| { type: "archive" }
+			| { type: "retitle"; title: string }
+	  ))
+	| MemoryMergeOperation;
+
+/** Write one entry that says everything `ids` said, and archive those in its favour. All of it happens or none. */
+export interface MemoryMergeOperation {
+	type: "merge";
+	ids: number[];
+	title: string;
+	body: string;
+	/** Required when the originals differ. */
+	kind?: MemoryKind;
+	/** Required when the originals differ. */
+	scope?: string;
+	/** Required when an original has one; pass "" to drop it on purpose. */
+	boundary?: string;
+	/** Defaults to the tags of all originals. */
+	tags?: string[];
+	/** When the originals were read. The merge is skipped if one of them changed since. */
+	asOf?: string;
+}
 
 export interface MemoryBatchSkip {
 	id: number;
@@ -119,7 +139,8 @@ export interface MemoryWriteResult {
 	code?: "stale" | "pinned" | "core_full";
 	memory?: Memory;
 	commit?: string | null;
-	conflicts?: Array<{ id: number; title: string; reason: string }>;
+	/** Older entries about the same subject. */
+	related?: Array<{ id: number; title: string }>;
 }
 
 export const MEMORY_KIND_LABEL: Record<MemoryKind, string> = {
@@ -127,6 +148,10 @@ export const MEMORY_KIND_LABEL: Record<MemoryKind, string> = {
 	decision: "决定",
 	pitfall: "踩坑",
 };
+
+const MERGED_PREFIX = "合并自 ";
+export const mergedFrom = (ids: readonly number[]): string => MERGED_PREFIX + ids.map(id => `#${id}`).join("、");
+export const isMergedEntry = (m: Pick<Memory, "source">): boolean => m.source.startsWith(MERGED_PREFIX);
 
 export const WORKER_REFUSAL = "当前是只读执行窗格（CLUE_ROLE=worker），不能写入或修改记忆。";
 

@@ -24,6 +24,7 @@ import {
 	isMemoryKind,
 	isWorkerRole,
 	loadClueConfig,
+	isIdGroups,
 	markDreamDone,
 	packMemoryBundle,
 	partitionBootMemories,
@@ -374,17 +375,25 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 						items: {
 							type: "object",
 							properties: {
-								type: { type: "string", enum: ["rescope", "supersede", "archive", "retitle"] },
-								id: { type: "number" },
+								type: { type: "string", enum: ["rescope", "supersede", "archive", "retitle", "merge"] },
+								id: { type: "number", description: "Required except for merge" },
+								ids: { type: "array", items: { type: "number" }, description: "merge: entries that the new title and body replace" },
 								title: { type: "string" },
+								body: { type: "string", description: "merge" },
+								kind: { type: "string", enum: ["preference", "decision", "pitfall"], description: "merge" },
+								scope: { type: "string", description: "merge" },
+								boundary: { type: "string", description: "merge" },
+								tags: { type: "array", items: { type: "string" }, description: "merge" },
+								asOf: { type: "string", description: "merge: when the entries were read" },
 								toScope: { type: "string" },
 								supersededBy: { type: "number" },
 								ifUpdatedAt: { type: "string" },
 								reason: { type: "string" },
 							},
-							required: ["type", "id"],
+							required: ["type"],
 						},
 					},
+					leave: { type: "array", items: { type: "array", items: { type: "number" } }, description: "mark_done: groups of related entries the user chose to keep as they are" },
 					markDone: { type: "boolean", description: "Record dream completion timestamp after applying" },
 					full: { type: "boolean", description: "Include all active memories in plan text" },
 					json: { type: "boolean", description: "Return structured JSON plan (schemaVersion: 2)" },
@@ -754,15 +763,18 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			}
 			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能执行记忆整理。", true);
 			if (action === "mark_done") {
-				const meta = markDreamDone(paths, asStr(args.summary));
+				const leave = args.leave ?? [];
+				if (!isIdGroups(leave)) return toolText("leave 必须是编号分组，例如 [[12,34],[56,78]]。", true);
+				const meta = markDreamDone(paths, asStr(args.summary), leave);
 				return toolText(`已记录本次记忆体检完成时间：${meta.lastDreamAt}`);
 			}
 			if (action === "apply") {
-				const indices = Array.isArray(args.indices)
-					? args.indices.map(Number).filter(n => Number.isInteger(n) && n > 0)
-					: undefined;
-				const operations =
-					Array.isArray(args.operations) && args.operations.length > 0 ? (args.operations as MemoryBatchOperation[]) : undefined;
+				// A malformed selection must not fall through to applying the whole plan.
+				for (const key of ["indices", "operations"] as const) {
+					if (args[key] !== undefined && !(Array.isArray(args[key]) && args[key].length > 0)) return toolText(`${key} 必须是非空数组；要执行整套方案就不要传。`, true);
+				}
+				const indices = args.indices === undefined ? undefined : (args.indices as unknown[]).map(Number);
+				const operations = args.operations as MemoryBatchOperation[] | undefined;
 				const res = executeDreamPlan(config, paths, {
 					invoker,
 					indices,

@@ -1,6 +1,5 @@
 import { isWorkerRole, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
 import { withMemoryLock } from "./lock.ts";
-import { createConflictFinder } from "./memory-query.ts";
 import {
 	MEMORY_KIND_LABEL,
 	WORKER_REFUSAL,
@@ -8,6 +7,7 @@ import {
 	checkUnchanged,
 	checkWriteGuard,
 	isMemoryKind,
+	mergedFrom,
 	normalizeExpiresAt,
 	quoteTrailer,
 	readMemoriesStrict,
@@ -17,11 +17,13 @@ import {
 	type MemoryBatchOperation,
 	type MemoryBatchResult,
 	type MemoryBatchSkip,
+	type MemoryMergeOperation,
 	type MemoryStatus,
 	type MemoryWriteResult,
 	type RememberInput,
 	type UpdateMemoryInput,
 } from "./memory-store.ts";
+import { findRelated } from "./related.ts";
 import {
 	UNKNOWN_PROJECT_SCOPE,
 	cleanLine,
@@ -116,7 +118,7 @@ export function rememberMemory(
 		const pinErr = checkPinnedBudget(config, rows, row);
 		if (pinErr) return { ok: false, code: "core_full", message: pinErr };
 
-		const conflicts = createConflictFinder(rows)(row);
+		const related = findRelated(rows.filter(r => r.status === "active"), row).map(({ id, title }) => ({ id, title }));
 
 		const commitRes = writeAndCommitMemories(
 			paths,
@@ -139,9 +141,9 @@ export function rememberMemory(
 		if (!commitRes.ok) return { ok: false, message: commitRes.message };
 
 		const notes: string[] = [];
-		if (conflicts.length > 0) {
-			const cList = conflicts.map(c => `#${c.id}「${c.title}」（${c.reason}）`).join("；");
-			notes.push(`注意：同范围内存在潜在相关/冲突旧记忆：${cList}；若本条已取代旧结论，可用 \`memory_forget <旧ID> --superseded-by ${row.id}\`。`);
+		if (related.length > 0) {
+			const list = related.map(r => `#${r.id}「${r.title}」`).join("、");
+			notes.push(`可能讲同一件事的旧记忆：${list}。如果本条取代了它，用 \`memory_forget <旧ID> --superseded-by ${row.id}\` 归档；两边说法不同就问用户以哪条为准。`);
 		}
 		if (row.kind === "pitfall") {
 			const looksProcedural = /(?:第一步|第二步|步骤[:：]|(?:^|\s)1[.)、]\s*.+(?:\s|；|;)2[.)、])/.test(row.body);
@@ -157,7 +159,7 @@ export function rememberMemory(
 			ok: true,
 			memory: row,
 			commit: commitRes.sha,
-			...(conflicts.length > 0 ? { conflicts } : {}),
+			...(related.length > 0 ? { related } : {}),
 			message: `已记住 #${row.id} [${MEMORY_KIND_LABEL[row.kind]} · ${row.scope}] ${row.title}${commitRes.sha ? ` (${commitRes.sha})` : ""}${notes.length > 0 ? `\n${notes.join("\n")}` : ""}`,
 		};
 	});
@@ -385,8 +387,79 @@ export function setMemoryArchived(
 	});
 }
 
+/** Carry out a merge on `rows`, or leave them untouched and say why not. */
+function mergeRows(config: ClueConfig, rows: Memory[], op: MemoryMergeOperation, now: string, forcePin: boolean): Memory | MemoryBatchSkip {
+	const ids = Array.isArray(op.ids) ? [...new Set(op.ids)] : [];
+	const refuse = (code: MemoryBatchSkip["code"], message: string, id = ids[0] ?? 0): MemoryBatchSkip => ({ id, code, message });
+	if (ids.length < 2) return refuse("invalid", "合并至少需要两条不同的记忆");
+	const asOf = op.asOf === undefined ? null : Date.parse(op.asOf);
+	if (Number.isNaN(asOf)) return refuse("invalid", `asOf 不是有效时间：${op.asOf}`);
+
+	const originals: Memory[] = [];
+	for (const id of ids) {
+		const row = rows.find(r => r.id === id);
+		if (!row) return refuse("missing", "不存在，整组未合并", id);
+		if (row.status !== "active") return refuse("invalid", "已归档，整组未合并", id);
+		if (row.pinned && !forcePin) return refuse("pinned", "已置顶保护，整组未合并", id);
+		if (asOf !== null && Date.parse(row.updated_at) > asOf) return refuse("stale", "读取后被改过，整组未合并", id);
+		originals.push(row);
+	}
+
+	const first = originals[0]!;
+	const kind = op.kind ?? (originals.every(r => r.kind === first.kind) ? first.kind : undefined);
+	if (!isMemoryKind(kind)) return refuse("invalid", "原来几条的类型不同，请写明 kind（preference | decision | pitfall）");
+	const scope = normalizeScope(op.scope ?? (originals.every(r => r.scope === first.scope) ? first.scope : ""), "");
+	if (!scope) return refuse("invalid", "原来几条的范围不同，请写明 scope");
+	if (op.boundary === undefined && originals.some(r => r.boundary)) {
+		return refuse("invalid", '原来有条目写了适用边界，请在 boundary 里写明合并后的边界，确定不要就传 ""');
+	}
+	const title = cleanLine(op.title ?? "");
+	const body = cleanLine(op.body ?? "");
+	if (!title || !body) return refuse("invalid", "合并后的标题和正文不能为空");
+
+	const boundary = cleanLine(op.boundary ?? "");
+	const tags = normalizeTags(op.tags ?? originals.flatMap(r => r.tags));
+	const aliases = normalizeTags(originals.flatMap(r => r.aliases ?? []));
+	const memPaths = normalizePaths(originals.flatMap(r => r.paths ?? []));
+	const evidence = [...new Set(originals.map(r => r.evidence).filter(Boolean))].join("；");
+	const reviewBy = originals.map(r => r.expires_at).filter(at => at !== undefined).sort()[0];
+	const source = mergedFrom(ids);
+	const invalid = validateMemoryFields(config, { title, body, boundary, tags, aliases, paths: memPaths, source, evidence });
+	if (invalid) return refuse("invalid", invalid);
+
+	const merged: Memory = {
+		id: rows.reduce((max, r) => Math.max(max, r.id), 0) + 1,
+		scope,
+		kind,
+		title,
+		body,
+		tags,
+		pinned: originals.some(r => r.pinned),
+		status: "active",
+		source,
+		// The facts are as old as the entries they came from.
+		created_at: originals.map(r => r.created_at).filter(Boolean).sort()[0] ?? now,
+		updated_at: now,
+		...(boundary ? { boundary } : {}),
+		...(memPaths.length > 0 ? { paths: memPaths } : {}),
+		...(evidence ? { evidence } : {}),
+		...(aliases.length > 0 ? { aliases } : {}),
+		...(reviewBy ? { expires_at: reviewBy } : {}),
+	};
+	const overBudget = checkPinnedBudget(config, rows.filter(r => !ids.includes(r.id)), merged);
+	if (overBudget) return refuse("invalid", overBudget);
+
+	for (const row of originals) {
+		row.status = "archived";
+		row.superseded_by = merged.id;
+		row.updated_at = now;
+	}
+	rows.push(merged);
+	return merged;
+}
+
 /**
- * Apply an approved batch of tidy operations (rescope / supersede / archive / retitle) in ONE atomic Git commit,
+ * Apply an approved batch of tidy operations (rescope / supersede / archive / retitle / merge) in ONE atomic Git commit,
  * so `clue undo` / `memory_undo` can revert the entire batch cleanly without merge conflicts.
  */
 export function applyMemoryBatch(
@@ -418,7 +491,26 @@ export function applyMemoryBatch(
 		};
 		const notes: string[] = [];
 
+		const merges: string[] = [];
+		const mergedIds = new Set<number>();
+
 		for (const op of operations) {
+			if (op.type === "merge") {
+				const res = mergeRows(config, rows, op, now, ctx.forcePin === true);
+				if ("code" in res) {
+					skippedItems.push(res);
+					continue;
+				}
+				byId.set(res.id, res);
+				before.set(res.id, res);
+				for (const id of [...op.ids, res.id]) {
+					changedIds.add(id);
+					mergedIds.add(id);
+				}
+				merges.push(`合并 ${op.ids.map(id => `#${id}`).join("、")} 为 #${res.id}「${res.title}」`);
+				notes.push(`merge ${op.ids.map(id => `#${id}`).join(" ")} -> #${res.id}: ${res.body}`);
+				continue;
+			}
 			const row = byId.get(op.id);
 			if (!row) {
 				skip(op.id, "missing", "不存在");
@@ -502,7 +594,7 @@ export function applyMemoryBatch(
 			};
 		}
 
-		const summary = cleanLine(ctx.summary ?? `整理 ${idList.length} 条记忆`);
+		const summary = cleanLine(ctx.summary ?? [...merges, ...(idList.length > mergedIds.size ? [`${merges.length > 0 ? "另" : ""}整理 ${idList.length - mergedIds.size} 条记忆`] : [])].join("；"));
 		const commitRes = writeAndCommitMemories(
 			paths,
 			rows,
@@ -530,7 +622,7 @@ export function applyMemoryBatch(
 			skippedItems,
 			commit: commitRes.sha,
 			changedIds: idList,
-			message: `已一次性整理 ${idList.length} 条记忆（#${idList.join(" #")}）${commitRes.sha ? ` (${commitRes.sha})` : ""}；随时可用 \`clue undo\` 一键撤回。${skipNote}`,
+			message: `${merges.length > 0 ? `已${merges.join("；")}。本次共改动` : "已一次性整理"} ${idList.length} 条记忆（#${idList.join(" #")}）${commitRes.sha ? ` (${commitRes.sha})` : ""}；随时可用 \`clue undo\` 一键撤回。${skipNote}`,
 		};
 	});
 }

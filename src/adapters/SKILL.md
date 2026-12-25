@@ -33,7 +33,7 @@ Each project can also hold one slim 2-line status card (`brief`): `goal` + `chec
 2. **Read relevant memories.** Use `memory_get`, `memory_search`, and `memory_recall` as needed. Use `memory_trace` when the user asks which memories were used.
 3. **Save what the user states; ask about what you infer.** When the user states a lasting preference or decision ("from now on…", "always…"), save it directly with `memory_remember`, or `memory_update` when an entry already covers it, and say so in one line unless the host shows a receipt. For conclusions you draw yourself, including pitfalls, ask in one line at the end of the reply first. One-off instructions for the current task are not memories. Write dates in full (`2026-12-22`), never “today” or “next week”. Include `boundary`, `tags`, or `evidence` when useful. When the memory comes from something the user said, pass their words verbatim as `quote`.
 4. **Protect pinned entries.** Pinned entries cannot be modified or archived through AI tools. The user can change them with `clue unpin <id>` or `clue update <id> --force-pin`.
-5. **Confirm consolidation.** Show the `memory_dream` plan and obtain user approval before `action: "apply"`. Once the user has reviewed it, call `action: "mark_done"` even if nothing changed, so the reminder stops.
+5. **Confirm consolidation.** Lead with what needs the user's judgement: the full draft of each merge, both sides of each contradiction, and preferences that really changed. Never pick a side or blend a contradiction away; the user's own words outrank practices an AI wrote down. Obtain user approval before `action: "apply"`. Once the user has reviewed it, call `action: "mark_done"` even if nothing changed, so the reminder stops.
 6. **Respect project fences.** In IDE/plugin MCP hosts, pass the workspace path as `cwd` when needed. Recall defaults to current project and global; use `allProjects` only when appropriate.
 7. **Read-only workers and clean mode.** `CLUE_ROLE=worker` only reads and recalls; `CLUE_MODE=clean` disables boot injection, and `CLUE_MODE=core-only` keeps only pinned core.
 
@@ -48,7 +48,7 @@ Each project can also hold one slim 2-line status card (`brief`): `goal` + `chec
 - `memory_brief` — update or clear the current project's 2-line brief (`goal`, `checkpoint`).
 - `memory_receipt` — return this session's concise plain-language receipt (or structured JSON).
 - `memory_undo` — conflict-free logical undo of the last memory commit (including atomic dream/unpack batches) or `scope: "session"`.
-- `memory_dream` — inspect a tidy plan. Version changes, possible workflow assumptions and recurring errors are review evidence, not actions. Obtain user approval before `action: "apply"`.
+- `memory_dream` — inspect a tidy plan, or merge related entries (`{type: "merge", ids, title, body}`; the originals are archived, one undo restores them). Version changes, possible workflow assumptions and recurring errors are review evidence, not actions. Obtain user approval before `action: "apply"`.
 - `memory_pack` / `memory_unpack` — export/import a lightweight, secret-scrubbed migration bundle (`.cluepack.gz`) keeping referenced evidence transcripts intact across machines without bundling unrelated chats.
 
 ## CLI Fallback
@@ -76,6 +76,7 @@ clue changes [--json]                                  # memory changes across a
 clue source <id> [--json]                              # the conversation a memory was written in
 clue recall --error "<error text>"                     # inspect subsequent commands and reruns without executing them
 clue dream [--full] [--json]                           # actionable tidy plan + unreviewed sessions for on-demand review
+clue dream --mark-done [--leave "12,34;56,78"]         # record a review; listed groups stay as they are until one changes
 clue dream --apply [--only 1,3]                        # apply confirmed tidy plan atomically in 1 commit (undoable via clue undo)
 clue pack [--out backup.cluepack.gz]                   # export lightweight migration bundle (memories + referenced transcripts only)
 clue unpack backup.cluepack.gz [--dry-run]             # safely merge/import bundle on a new machine (undoable via clue undo)

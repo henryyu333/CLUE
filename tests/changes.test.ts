@@ -5,14 +5,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	atomicWriteFileSync,
+	buildDreamPacket,
 	buildDreamPlan,
 	buildReceiptData,
 	completeTitle,
-	createConflictFinder,
 	ensureClueStorage,
 	executeDreamPlan,
+	findRelated,
+	groupRelated,
 	listMemoryChanges,
 	loadClueConfig,
+	markDreamDone,
 	readMemories,
 	rememberMemory,
 	setMemoryArchived,
@@ -22,7 +25,7 @@ import {
 	updateProjectBrief,
 	type ClueConfig,
 	type CluePaths,
-	type Memory,
+	type MemoryBatchOperation,
 	type RememberInput,
 } from "../src/core/index.ts";
 import { insertMessageWithChunks, listMemoryOrigins, openRecallDb, readMemorySource, stampSourceKey } from "../src/recall/index.ts";
@@ -293,12 +296,102 @@ describe("tidy repairs", () => {
 	});
 });
 
-test("shared Chinese wording alone is not a conflict; a replacement of the same tool is", () => {
-	const row = (id: number, title: string, body: string): Memory =>
-		({ id, scope: "alpha", kind: "decision", title, body, tags: [], pinned: false, status: "active", source: "", created_at: "", updated_at: "" });
-	const rows = [row(1, "界面内容要完整展示", "界面认知负担要低，内容完整展示。"), row(2, "会话存储用 Redis", "登录会话写进 Redis。")];
-	expect(createConflictFinder(rows)(row(3, "界面文案保持精简", "界面认知负担要低，不再加说明内容。"))).toEqual([]);
-	expect(createConflictFinder(rows)(row(4, "会话改用本地文件", "不再依赖 Redis。")).map(c => c.id)).toEqual([2]);
+describe("merging and relating entries", () => {
+	const merge = (op: object) => executeDreamPlan(config, paths, { invoker: A, operations: [{ type: "merge", ...op } as MemoryBatchOperation] });
+	const later = (iso: string) => new Date(Date.parse(iso) + 1).toISOString();
+
+	test("a merge archives the originals in favour of one entry, keeps their origin, and is undone as a whole", () => {
+		addSession("omp:sess-a", "alpha", [["user", "2020-01-01T00:00:00.000Z", "以后发版前先跑一遍备份"]]);
+		const a = remember({ title: "发版前备份", body: "发版前先备份数据库。", tags: ["发版"], quote: "发版前先跑一遍备份" });
+		const b = remember({ title: "备份放两处", body: "发版备份存本机和移动硬盘。", tags: ["备份"], paths: ["ops/backup.md"], evidence: "omp:sess-a#1" });
+		const before = readMemories(paths);
+
+		const res = merge({ ids: [a.id, b.id], title: "发版前备份到两处", body: "发版前先备份数据库，存本机和移动硬盘。", asOf: b.updated_at });
+		expect(res).toMatchObject({ ok: true, applied: 3, skippedItems: [] });
+		const [oldA, oldB, merged] = readMemories(paths);
+		expect([oldA, oldB].map(m => [m!.status, m!.superseded_by])).toEqual([["archived", merged!.id], ["archived", merged!.id]]);
+		expect(merged).toMatchObject({
+			status: "active", kind: "decision", scope: "alpha", tags: ["发版", "备份"], paths: ["ops/backup.md"], evidence: "omp:sess-a#1",
+			source: `合并自 #${a.id}、#${b.id}`, created_at: a.created_at,
+		});
+		expect(listMemoryChanges(paths)[0]!.title).toBe(`合并 #${a.id}、#${b.id} 为 #${merged!.id}「发版前备份到两处」`);
+		expect(readMemorySource(paths, merged!.id)).toMatchObject({ status: "quote", anchorSeq: 1, origin: { quote: "发版前先跑一遍备份" } });
+
+		expect(undo(res.commit!).ok).toBe(true);
+		expect(readMemories(paths)).toEqual(before);
+
+		const c = remember({ title: "丙", body: "第三条。" });
+		executeDreamPlan(config, paths, {
+			invoker: A,
+			operations: [{ type: "merge", ids: [a.id, b.id], title: "发版前备份", body: "发版前先备份。" }, { type: "archive", id: c.id }],
+		});
+		expect(listMemoryChanges(paths)[0]!.title).toMatch(/「发版前备份」；另整理 1 条记忆$/);
+	});
+
+	test("a merge that would lose or overwrite something changes nothing and says why", () => {
+		const a = remember({ title: "甲", body: "第一条。" });
+		const b = remember({ title: "乙", body: "第二条。", boundary: "只限测试环境" });
+		const c = remember({ title: "丙", body: "第三条。", kind: "pitfall" });
+		const d = remember({ title: "丁", body: "第四条。" }, A, "beta");
+		const pinned = remember({ title: "戊", body: "第五条。", pinned: true });
+		const gone = remember({ title: "己", body: "第六条。" });
+		setMemoryArchived(config, paths, gone.id, true, { invoker: A });
+		const before = readMemories(paths);
+		const head = listMemoryChanges(paths)[0]!.commit;
+		const draft = { title: "合并", body: "合并后的正文。" };
+
+		for (const [op, code, why] of [
+			[{ ...draft, ids: [a.id] }, "invalid", "至少需要两条"],
+			[{ ...draft, ids: [a.id, a.id] }, "invalid", "至少需要两条"],
+			[{ ...draft }, "invalid", "至少需要两条"],
+			[{ ...draft, ids: [a.id, 99] }, "missing", "不存在"],
+			[{ ...draft, ids: [a.id, gone.id] }, "invalid", "已归档"],
+			[{ ...draft, ids: [a.id, pinned.id] }, "pinned", "已置顶"],
+			[{ ...draft, ids: [a.id, b.id] }, "invalid", "适用边界"],
+			[{ ...draft, ids: [a.id, c.id] }, "invalid", "kind"],
+			[{ ...draft, ids: [a.id, d.id] }, "invalid", "scope"],
+			[{ ...draft, ids: [a.id, b.id], boundary: "", body: "长".repeat(config.limits.bodyChars + 1) }, "invalid", "正文过长"],
+			[{ ...draft, ids: [a.id, b.id], boundary: "", body: " " }, "invalid", "不能为空"],
+			[{ ...draft, ids: [a.id, b.id], boundary: "", asOf: "2020-01-01T00:00:00.000Z" }, "stale", "读取后被改过"],
+			[{ ...draft, ids: [a.id, b.id], boundary: "", asOf: "昨天" }, "invalid", "asOf"],
+		] as const) {
+			const res = merge(op);
+			expect(res).toMatchObject({ applied: 0, changedIds: [], skippedItems: [{ code }] });
+			expect(res.skippedItems[0]!.message).toContain(why);
+		}
+		expect(readMemories(paths)).toEqual(before);
+		expect(listMemoryChanges(paths)[0]!.commit).toBe(head);
+	});
+
+	test("related entries are grouped by subject; ones the user left alone return only after a change", () => {
+		remember({ title: "整套测试留到最后跑", body: "窗格写代码时只跑改到的测试，整套测试全部做完再跑。" });
+		remember({ title: "界面配色用暖白", body: "页面背景用暖白，按钮保持圆角。" });
+		const b = remember({ title: "整套测试每段都跑", body: "窗格每段交付前都要把整套测试跑一遍。" });
+		remember({ title: "数据库用 Postgres", body: "订单写进 Postgres，不用 MySQL。" });
+		remember({ title: "整套测试只在夜里跑", body: "窗格的整套测试只在夜里跑。" }, A, "beta");
+		const groups = () => buildDreamPlan(config, paths, { projectKey: "alpha" }).relatedGroups.map(g => g.ids);
+		expect(groups()).toEqual([[1, 3]]);
+		expect(buildDreamPlan(config, paths, { projectKey: "alpha", allProjects: true }).relatedGroups.flatMap(g => g.ids)).not.toContain(2);
+
+		const packet = buildDreamPacket(config, paths, { projectKey: "alpha" });
+		expect(packet).toContain("整套测试全部做完再跑");
+		expect(packet).toContain("每段交付前都要把整套测试跑一遍");
+		expect(packet).not.toContain("只在夜里跑");
+
+		markDreamDone(paths, undefined, [[1, 3]]);
+		expect(groups()).toEqual([]);
+		while (new Date().toISOString() <= later(new Date(b.updated_at).toISOString())) { /* a later timestamp */ }
+		updateMemory(config, paths, { id: b.id, body: "窗格每段交付前都要把整套测试跑两遍。" }, { invoker: A });
+		expect(groups()).toEqual([[1, 3]]);
+	});
+
+	test("saving an entry points at an older one on the same subject, not at one that shares only common words", () => {
+		const row = (id: number, title: string, body: string) => ({ id, scope: "alpha", title, body, tags: [], updated_at: "" });
+		const rows = [row(1, "首页卡片保持圆角", "卡片和按钮都用圆角。"), row(2, "会话存储用 Redis", "登录会话写进 Redis。"), row(3, "周报每周五发", "周报写完发到群里。")];
+		expect(findRelated(rows, row(4, "会话改用本地文件", "登录会话不再依赖 Redis。")).map(r => r.id)).toEqual([2]);
+		expect(findRelated(rows, row(5, "备份放移动硬盘", "每次备份完写进移动硬盘。"))).toEqual([]);
+		expect(groupRelated(rows)).toEqual([]);
+	});
 });
 
 test("CLI reports failures as JSON and exposes the store location", () => {

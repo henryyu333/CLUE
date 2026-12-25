@@ -60,6 +60,14 @@ Sessions that ran with `CLUE_ROLE=worker` are labelled `派工任务` (delegated
 
 ### Reviewing memories
 
+Say “整理记忆” (tidy up memories) or run `clue dream`. The plan starts with what needs your judgement:
+
+- **Merges.** Entries about the same thing can become one. You see the full draft first; the originals are archived, and one undo restores them.
+- **Contradictions.** Both sides are listed with their dates and where they came from, and you choose. Your own words count for more than practices an AI wrote down.
+- **Changed preferences.** Raised only when there is evidence from at least two occasions. You can answer that it changed, that it was an exception, or that it was never a preference.
+
+Entries you decide to keep as they are do not come up again until one of them changes. Entries are matched by wording, so contradictions phrased in completely different words can be missed.
+
 Run `clue dream` in a project to review memories that may be out of date: version numbers that no longer match the project's `package.json` (version mismatch), referenced project files changed by later Git commits (implementation changed), and entries that may turn an assistant's one-off steps into standing rules (procedure to review), distinguishing procedures the user explicitly asked for from steps the assistant adopted on its own, with recall evidence. `clue status` and the memory brief show how many of each were found. These findings list reasons and evidence for review only; Clue never rewrites or archives memories based on them, and they are not part of `clue dream --apply`. Only files inside the current project are read, path traversal and symlink escapes are rejected, and recognized secrets are redacted.
 
 The tidy plan also completes titles that an older import cut short, and files memories saved under the literal scope `project` into the project they were written in.

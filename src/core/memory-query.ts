@@ -19,11 +19,8 @@ import {
 	normalizeScope,
 	normalizeSearchText,
 	parseSearchQuery,
-	fingerprintSimilarity,
-	fingerprintText,
 	tokenizeTextForIndex,
 	type QueryTermUnit,
-	type TextFingerprint,
 } from "./text.ts";
 
 export interface BootMemoryPartition {
@@ -479,111 +476,6 @@ export function searchMemories(paths: CluePaths, opts: SearchMemoriesOptions = {
 		recordLookupUsage(paths, { session: opts.session, matched: hits });
 	}
 	return hits;
-}
-
-// ---------------------------------------------------------------------------
-// Deterministic Implicit-Conflict Detection (Zero-LLM, STALE-inspired)
-
-const OVERRIDE_CUE_RE = /(?:改用|不再|弃用|替换|废弃|改为|改为使用|切换为|instead\s+of|replaced|deprecated|migrated\s+to|no\s+longer)/i;
-
-/** Identifiers named in the same clause as a replacement phrase, e.g. `redis` in "不再依赖 Redis". */
-function replacedEntities(m: Pick<Memory, "title" | "body">): Set<string> {
-	const clauses = `${m.title}\n${m.body}`.split(/[，。；;！？\n]|, |\. /).filter(c => OVERRIDE_CUE_RE.test(c));
-	return new Set(tokenizeTextForIndex(clauses.join("\n")).exactTokens);
-}
-
-export interface ConflictCandidate {
-	id: number;
-	title: string;
-	reason: string;
-}
-
-type ConflictSubject = Pick<Memory, "scope" | "kind" | "title" | "body" | "tags" | "paths">;
-
-interface ConflictFeatures {
-	fingerprint: TextFingerprint;
-	/** Identifiers and tags. CJK bigrams are word fragments, so they do not count. */
-	entities: Set<string>;
-	replaced: Set<string>;
-}
-
-function conflictFeatures(m: ConflictSubject): ConflictFeatures {
-	const text = `${m.title} ${m.body}`;
-	return {
-		fingerprint: fingerprintText(text),
-		entities: new Set([...tokenizeTextForIndex(text).exactTokens, ...m.tags.map(t => t.toLowerCase())]),
-		replaced: replacedEntities(m),
-	};
-}
-
-/**
- * Detect active entries in the same scope that are NOT near-duplicates (sim < 0.78)
- * yet share concrete paths or >= 2 rare/specific identifiers — surfacing potential
- * implicit contradictions to the active host LLM without any extra LLM calls.
- *
- * Returns a check for one candidate; reuse it to test many candidates against the same rows.
- */
-export function createConflictFinder(
-	rows: readonly Memory[],
-): (candidate: ConflictSubject, excludeId?: number) => ConflictCandidate[] {
-	interface Scope {
-		entries: Array<{ row: Memory; features: ConflictFeatures }>;
-		/** In how many of the entries each entity occurs. */
-		docFreq: Map<string, number>;
-	}
-	const scopes = new Map<string, Scope>();
-	const loadScope = (scope: string): Scope => {
-		const cached = scopes.get(scope);
-		if (cached) return cached;
-		const entries = rows.filter(r => r.status === "active" && r.scope === scope).map(row => ({ row, features: conflictFeatures(row) }));
-		const docFreq = new Map<string, number>();
-		for (const { features } of entries) for (const t of features.entities) docFreq.set(t, (docFreq.get(t) ?? 0) + 1);
-		const built = { entries, docFreq };
-		scopes.set(scope, built);
-		return built;
-	};
-
-	return (candidate, excludeId) => {
-		const { entries, docFreq } = loadScope(candidate.scope);
-		const excluded = entries.find(e => e.row.id === excludeId);
-		const cand = excluded?.row === candidate ? excluded.features : conflictFeatures(candidate);
-		const candPaths = new Set((candidate.paths ?? []).map(p => p.toLowerCase()));
-		const rareCeiling = Math.max(2, Math.ceil((entries.length - (excluded ? 1 : 0)) * 0.05));
-		const rareEntities = [...cand.entities].filter(t => {
-			const df = (docFreq.get(t) ?? 0) - (excluded?.features.entities.has(t) ? 1 : 0);
-			return df > 0 && df <= rareCeiling && [...t].length >= 2;
-		});
-
-		const out: Array<ConflictCandidate & { score: number }> = [];
-		for (const entry of entries) {
-			if (entry === excluded) continue;
-			const { row: r, features } = entry;
-			let score = 0;
-			const reasons: string[] = [];
-			const sharedPaths = (r.paths ?? []).filter(p => candPaths.has(p.toLowerCase()));
-			if (sharedPaths.length > 0) {
-				score += 3 * sharedPaths.length;
-				reasons.push(`同路径 ${sharedPaths.slice(0, 2).join(", ")}`);
-			}
-			// Two entries about the same thing only conflict when one of them says that thing was replaced.
-			if (r.kind === candidate.kind) {
-				const disputed = rareEntities.filter(
-					t => features.entities.has(t) && (cand.replaced.has(t) || features.replaced.has(t)),
-				);
-				if (disputed.length > 0) {
-					score += 2 + disputed.length;
-					reasons.push(`含替代信号且共享 ${disputed.slice(0, 3).join("/")}`);
-				}
-			}
-			// Near-duplicates are reported by the duplicate guard instead.
-			if (score >= 3 && fingerprintSimilarity(features.fingerprint, cand.fingerprint) < 0.78) {
-				out.push({ id: r.id, title: r.title, reason: reasons.join("；"), score });
-			}
-		}
-
-		out.sort((a, b) => b.score - a.score);
-		return out.slice(0, 2).map(({ id, title, reason }) => ({ id, title, reason }));
-	};
 }
 
 function restoreVisibleLines(paths: CluePaths, boot: BootRecord) {

@@ -22,6 +22,7 @@ import {
 	getReadOnlyGuardedFiles,
 	isWorkerRole,
 	loadClueConfig,
+	isIdGroups,
 	markDreamDone,
 	noteHarnessSeen,
 	recordSessionBoot,
@@ -696,7 +697,7 @@ export default function clueMemory(pi: HostApi) {
 		name: "memory_dream",
 		label: "Audit & apply memory tidy plan (clue)",
 		description:
-			"Inspect or apply an actionable tidy plan (supersede duplicates, rescope mis-scoped globals, archive cold items) plus unreviewed sessions. Confirm with user before action='apply'.",
+			"Inspect or apply an actionable tidy plan (merge related entries, supersede duplicates, rescope mis-scoped globals, archive cold items) plus unreviewed sessions. Confirm with user before action='apply'.",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({
@@ -706,9 +707,16 @@ export default function clueMemory(pi: HostApi) {
 			operations: z
 				.array(
 					z.object({
-						type: z.enum(["rescope", "supersede", "archive", "retitle"]),
-						id: z.number(),
+						type: z.enum(["rescope", "supersede", "archive", "retitle", "merge"]),
+						id: z.number().optional(),
+						ids: z.array(z.number()).optional(),
 						title: z.string().optional(),
+						body: z.string().optional(),
+						kind: z.enum(["preference", "decision", "pitfall"]).optional(),
+						scope: z.string().optional(),
+						boundary: z.string().optional(),
+						tags: z.array(z.string()).optional(),
+						asOf: z.string().optional(),
 						toScope: z.string().optional(),
 						supersededBy: z.number().optional(),
 						ifUpdatedAt: z.string().optional(),
@@ -716,6 +724,7 @@ export default function clueMemory(pi: HostApi) {
 					}),
 				)
 				.optional(),
+			leave: z.array(z.array(z.number())).optional(),
 			markDone: z.boolean().optional(),
 			full: z.boolean().optional(),
 			json: z.boolean().optional(),
@@ -728,6 +737,7 @@ export default function clueMemory(pi: HostApi) {
 				allProjects?: boolean;
 				indices?: number[];
 				operations?: MemoryBatchOperation[];
+				leave?: number[][];
 				markDone?: boolean;
 				full?: boolean;
 				json?: boolean;
@@ -747,13 +757,15 @@ export default function clueMemory(pi: HostApi) {
 				return { content: [{ type: "text", text }] };
 			}
 			if (action === "mark_done") {
-				const meta = markDreamDone(paths, params.summary);
+				const leave = params.leave ?? [];
+				if (!isIdGroups(leave)) return { isError: true, content: [{ type: "text", text: "leave 必须是编号分组，例如 [[12,34],[56,78]]。" }] };
+				const meta = markDreamDone(paths, params.summary, leave);
 				return { content: [{ type: "text", text: `已记录本次记忆体检完成时间：${meta.lastDreamAt}` }] };
 			}
 			const res = executeDreamPlan(config, paths, {
 				invoker: invokerOf(ctx),
 				indices: params.indices,
-				operations: params.operations?.length ? params.operations : undefined,
+				operations: params.operations,
 				markDone: params.markDone === true,
 				forcePin: false,
 			});

@@ -38,6 +38,7 @@ import {
 	listActiveMemories,
 	loadClueConfig,
 	lockFilesReadOnly,
+	isIdGroups,
 	markDreamDone,
 	MEMORY_KIND_LABEL,
 	migrateToUnifiedStore,
@@ -117,7 +118,7 @@ import { runMcpStdioServer } from "./mcp/server.ts";
 const VERSION = packageJson.version;
 
 /** Capabilities other programs can check before calling newer commands. */
-const FEATURES = ["changes", "source", "undo-commit", "if-updated-at", "retitle", "dream-if-updated-at"] as const;
+const FEATURES = ["changes", "source", "undo-commit", "if-updated-at", "retitle", "dream-if-updated-at", "merge"] as const;
 
 const PURE_BOOLEAN_FLAGS = new Set([
 	"version",
@@ -337,8 +338,8 @@ Read:
   clue recall --error "<error text>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--json]
   clue show <id-prefix> [--around <seq>] [--window 4] [--full] [--include-tools]
   clue index [--harness <name>] [--rebuild] | clue sources
-  clue dream --apply [--only 1,3 | --stdin] [--force-pin] [--json]   (stdin: {"operations":[...]}, each may carry ifUpdatedAt)
-  clue dream [--full] [--all-projects] [--mark-done] [--json] | clue export [--project <key>] | clue log [--limit n]
+  clue dream --apply [--only 1,3 | --stdin] [--force-pin] [--json]   (stdin: {"operations":[...]}, each may carry ifUpdatedAt; {"type":"merge","ids":[1,2],"title":"...","body":"..."} combines entries)
+  clue dream [--full] [--all-projects] [--mark-done [--leave "1,2;3,4"]] [--json] | clue export [--project <key>] | clue log [--limit n]
   clue pack [--out <file.cluepack.gz>] [--include-all-recall] [--no-config] [--json]
   clue unpack <file.cluepack.gz> [--dry-run] [--import-config] [--json]
 
@@ -1457,7 +1458,9 @@ async function main(): Promise<void> {
 				return;
 			}
 			if (getFlagBool(flags, "mark-done")) {
-				const meta = markDreamDone(paths, getFlagStr(flags, "summary"));
+				const leave = (getFlagStr(flags, "leave") ?? "").split(";").filter(g => g.trim()).map(g => g.split(",").map(s => Number(s.trim())));
+				if (hasFlag(flags, "leave") && (leave.length === 0 || !isIdGroups(leave))) fail('用法：clue dream --mark-done --leave "12,34;56,78"');
+				const meta = markDreamDone(paths, getFlagStr(flags, "summary"), leave);
 				console.log(`已记录本次记忆体检完成时间：${meta.lastDreamAt}`);
 				return;
 			}

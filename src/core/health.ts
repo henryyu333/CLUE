@@ -7,7 +7,6 @@ import { countCommitsSince } from "./git.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import {
 	computeMemoryActivation,
-	createConflictFinder,
 	inspectMemoriesFile,
 	listActiveMemories,
 	summarizeMemoryCounts,
@@ -15,6 +14,7 @@ import {
 	type MemoryKind,
 	type MemoryWithStats,
 } from "./memory.ts";
+import type { LeftAlone } from "./related.ts";
 import { collectReviewSignals, type ReviewSignal } from "./review-signals.ts";
 import { fingerprintSimilarity, fingerprintText, localDay, textSimilarity } from "./text.ts";
 
@@ -26,6 +26,8 @@ export interface ClueMeta {
 	lastDreamSummary?: string | null;
 	/** Local date (YYYY-MM-DD) the tidy reminder was last shown to the user. */
 	lastTidyNoticeOn?: string | null;
+	/** Related entries the user reviewed and chose to keep apart. */
+	leftAlone?: LeftAlone[];
 	/** When the user was last told that a tool runs without clue. */
 	lastAdapterNoticeAt?: string | null;
 }
@@ -37,15 +39,6 @@ export interface DuplicateCandidate {
 	titleB: string;
 	scope: string;
 	similarity: number;
-}
-
-export interface ConflictPairCandidate {
-	idA: number;
-	titleA: string;
-	idB: number;
-	titleB: string;
-	scope: string;
-	reason: string;
 }
 
 export interface ExpiredMemoryItem {
@@ -110,7 +103,6 @@ export interface MemoryHealthReport {
 		daysSinceDream: number | null;
 		writesSinceDream: number;
 		duplicateCandidates: DuplicateCandidate[];
-		conflictCandidates: ConflictPairCandidate[];
 		expiredItems: ExpiredMemoryItem[];
 		brokenLinks: BrokenLinkItem[];
 		coldItems: ColdMemoryItem[];
@@ -137,12 +129,19 @@ export function readClueMeta(paths: CluePaths): ClueMeta {
 	}
 }
 
-export function markDreamDone(paths: CluePaths, summary?: string): ClueMeta {
+/** `leave`: groups of related entries the user chose to keep apart, so they are not brought up again until one changes. */
+export function markDreamDone(paths: CluePaths, summary?: string, leave: readonly number[][] = []): ClueMeta {
+	const active = new Set(inspectMemoriesFile(paths).rows.filter(r => r.status === "active").map(r => r.id));
 	return withMemoryLock(paths.statsLockPath, () => {
 		const meta = readClueMeta(paths);
+		const at = new Date().toISOString();
+		const leftAlone = [...(meta.leftAlone ?? []), ...leave.map(ids => ({ ids, at }))]
+			.map(l => ({ ...l, ids: l.ids.filter(id => active.has(id)) }))
+			.filter(l => l.ids.length > 1);
 		const next: ClueMeta = {
 			...meta,
-			lastDreamAt: new Date().toISOString(),
+			...(leftAlone.length > 0 || meta.leftAlone ? { leftAlone } : {}),
+			lastDreamAt: at,
 			lastDreamSummary: summary?.trim() || meta.lastDreamSummary || null,
 		};
 		atomicWriteFileSync(paths.metaPath, `${JSON.stringify(next, null, 2)}\n`);
@@ -309,7 +308,6 @@ export function evaluateMemoryHealth(
 	const totalHits = active.reduce((sum, m) => sum + m.hit_count, 0);
 
 	const duplicateCandidates: DuplicateCandidate[] = [];
-	const dupPairKeys = new Set<string>();
 	const fingerprints = active.map(m => fingerprintText(`${m.title} ${m.body}`));
 	for (let i = 0; i < active.length; i++) {
 		const a = active[i]!;
@@ -318,9 +316,6 @@ export function evaluateMemoryHealth(
 			if (a.scope !== b.scope) continue;
 			const sim = fingerprintSimilarity(fingerprints[i]!, fingerprints[j]!);
 			if (sim >= 0.52) {
-				const lo = Math.min(a.id, b.id);
-				const hi = Math.max(a.id, b.id);
-				dupPairKeys.add(`${lo}:${hi}`);
 				duplicateCandidates.push({
 					idA: a.id,
 					titleA: a.title,
@@ -330,32 +325,6 @@ export function evaluateMemoryHealth(
 					similarity: Number(sim.toFixed(2)),
 				});
 			}
-		}
-	}
-
-	// Implicit-conflict pairs (shared paths or rare entities with low textual similarity)
-	const conflictCandidates: ConflictPairCandidate[] = [];
-	const conflictPairKeys = new Set<string>();
-	const activeById = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
-	const findConflicts = createConflictFinder(active);
-	for (const row of active) {
-		const hits = findConflicts(row, row.id);
-		for (const h of hits) {
-			const lo = Math.min(row.id, h.id);
-			const hi = Math.max(row.id, h.id);
-			const key = `${lo}:${hi}`;
-			if (dupPairKeys.has(key) || conflictPairKeys.has(key)) continue;
-			conflictPairKeys.add(key);
-			const a = activeById.get(lo)!;
-			const b = activeById.get(hi)!;
-			conflictCandidates.push({
-				idA: a.id,
-				titleA: a.title,
-				idB: b.id,
-				titleB: b.title,
-				scope: a.scope,
-				reason: h.reason,
-			});
 		}
 	}
 
@@ -439,7 +408,6 @@ export function evaluateMemoryHealth(
 	if (corruptLines.length > 0) reasons.push(`memories.jsonl 存在 ${corruptLines.length} 行格式损坏`);
 	if (expiredItems.length > 0) reasons.push(`${expiredItems.length} 条临时/易变记忆已过复核期`);
 	if (brokenLinks.length > 0) reasons.push(`检测到 ${brokenLinks.length} 处断链或路径漂移`);
-	if (conflictCandidates.length > 0) reasons.push(`发现 ${conflictCandidates.length} 组疑似隐性冲突条目`);
 	if (duplicateCandidates.length > 0) reasons.push(`发现 ${duplicateCandidates.length} 组高度相似条目`);
 	if (misScopedCandidates.length > 0) reasons.push(`${misScopedCandidates.length} 条全局记忆疑似属于特定项目`);
 	if (coldItems.length > 0) reasons.push(`${coldItems.length} 条超过 ${baseColdThreshold} 天未命中`);
@@ -475,7 +443,6 @@ export function evaluateMemoryHealth(
 			daysSinceDream,
 			writesSinceDream,
 			duplicateCandidates,
-			conflictCandidates,
 			expiredItems,
 			brokenLinks,
 			coldItems,
