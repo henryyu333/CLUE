@@ -7,6 +7,7 @@ import type { MemoryKind, MemoryWithStats } from "./memory-store.ts";
 import { isSameOrSubPath } from "./project.ts";
 import { redactSecrets } from "./security.ts";
 import type { SqlDatabase } from "./sqlite.ts";
+import { localDay } from "./text.ts";
 
 /** v0.1.7 advisory review signals for `health` / `dream`; never drive automatic changes. */
 export type ReviewSignalType = "version-mismatch" | "implementation-change" | "procedure-requirement";
@@ -199,7 +200,7 @@ function detectImplementationChange(m: MemoryWithStats, ctx: ProjectCtx, cache: 
 		id: m.id, kind: m.kind, scope: m.scope, title: m.title, type: "implementation-change",
 		reason: `关联实现文件在记忆更新后发生 Git 变更：${shown.map(s => s.path).join("、")}${changed.length > shown.length ? ` 等 ${changed.length} 个文件` : ""}`,
 		evidence: [
-			{ source: "memory", detail: `记忆更新于 ${m.updated_at.slice(0, 10)}，关联路径：${valid.join(", ")}` },
+			{ source: "memory", detail: `记忆更新于 ${localDay(m.updated_at)}，关联路径：${valid.join(", ")}` },
 			...shown.map(({ path, commits }): ReviewSignalEvidence => {
 				const latest = commits[0]!;
 				return {

@@ -25,7 +25,7 @@ import {
 	markDreamDone,
 	noteHarnessSeen,
 	recordSessionBoot,
-	takeTidyReminder,
+	takeUserNotices,
 	traceSessionKey,
 	packMemoryBundle,
 	partitionBootMemories,
@@ -151,7 +151,7 @@ export default function clueMemory(pi: HostApi) {
 	let currentPrompt: ReturnType<typeof identifyPrompt>;
 	const viewed = new Set<string>();
 	let workerNoted = false;
-	let tidyChecked = false;
+	let noticesTaken = false;
 
 	const isMain = (ctx: HostContext) => !ctx.agent?.kind || ctx.agent.kind === "main";
 	const sessionId = (ctx: HostContext) => ctx.sessionManager?.getSessionId?.() ?? "";
@@ -168,7 +168,7 @@ export default function clueMemory(pi: HostApi) {
 		currentPrompt = undefined;
 		viewed.clear();
 		workerNoted = false;
-		tidyChecked = false;
+		noticesTaken = false;
 		noteHarnessSeen(paths, HARNESS);
 	};
 	pi.on("session_start", (_e, ctx) => reset(ctx));
@@ -241,14 +241,16 @@ export default function clueMemory(pi: HostApi) {
 	// System-generated lightweight receipt: only commits made by THIS session.
 	pi.on("agent_end", (_e, ctx) => {
 		if (!isMain(ctx) || !turnStartSha) return;
+		// A turn can outlast the window after which a silent tool is reported as not loading clue.
+		noteHarnessSeen(paths, HARNESS);
 		const sid = sessionId(ctx);
 		currentPrompt = undefined;
 		const receipt = describeCommitsSince(paths.home, turnStartSha, { harness: HARNESS, session: sid || undefined });
 		turnStartSha = "";
 		const oneShot = ctx.mode === "print" || ctx.mode === "json";
-		const reminder = tidyChecked || oneShot ? null : takeTidyReminder(config, paths, { modelName: modelNameOf(ctx) });
-		tidyChecked = true;
-		const content = [receipt && `✦ clue 本轮已记下（说「撤掉 #编号」或「撤回记忆」可撤回）\n${receipt}`, reminder]
+		const notices = noticesTaken || oneShot ? null : takeUserNotices(config, paths, { modelName: modelNameOf(ctx) });
+		noticesTaken = true;
+		const content = [receipt && `✦ clue 本轮已记下（说「撤掉 #编号」或「撤回记忆」可撤回）\n${receipt}`, notices]
 			.filter(Boolean)
 			.join("\n\n");
 		if (!content) return;
@@ -504,7 +506,7 @@ export default function clueMemory(pi: HostApi) {
 		name: "memory_remember",
 		label: "Save memory (clue)",
 		description:
-			"Save a personal memory and commit it to Git. Use memory_undo to reverse a change. When the user said it, pass their own words verbatim as `quote`.",
+			"Save a personal memory and commit it to Git. Use memory_undo to reverse a change. When the user said it, pass their own words verbatim as `quote`. Write dates in full (YYYY-MM-DD).",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({

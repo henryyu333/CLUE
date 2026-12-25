@@ -42,6 +42,8 @@ When you state something lasting, such as “from now on, always…”, your AI 
 
 When memories have piled up, CLUE shows a one-line reminder, at most once a day. Say “整理记忆” or run `clue dream` to see the plan; nothing changes until you confirm. The reminder appears after 15 changes or 14 days; change `limits.dreamMaxWrites` and `limits.dreamMaxDays` in `clue.config.json` to adjust that. OMP, Pi, Claude Code and Codex show it directly; in other tools your AI passes it on.
 
+CLUE tells you the same way when something is wrong: a memory file is damaged or was edited outside CLUE, the conversation index cannot be opened, or a connected tool has been running without CLUE. The first two repeat in every new session until they are fixed.
+
 ### Asking and searching
 
 Use a direct request such as “Remember…” or “clue dream” for a memory action prompt. Startup omits brief fields owned by a project workflow. When Clue can identify the current session and question, recall skips that question; `clue show` still includes it. Other hits from the same conversation are labelled `当前会话` (current session).

@@ -5,6 +5,13 @@
  * across both Bun and Node.js runtimes.
  */
 
+/** The user's local calendar day (YYYY-MM-DD) of a stored UTC timestamp; empty when it is missing or unreadable. */
+export function localDay(at: string | Date): string {
+	const d = new Date(at);
+	if (Number.isNaN(d.getTime())) return "";
+	return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+}
+
 export function charCount(text: string): number {
 	return [...text].length;
 }

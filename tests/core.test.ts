@@ -51,6 +51,7 @@ import {
 	setMemoryArchived,
 	setMemoryPinned,
 	skippedBriefSlots,
+	takeUserNotices,
 	undoLastMemoryCommit,
 	undoMemoryCommit,
 	undoSessionCommits,
@@ -60,7 +61,7 @@ import {
 	updateProjectBrief,
 } from "../src/core/index.ts";
 import { deriveProjectFromPath } from "../src/recall/parsers.ts";
-import { importBundledSessions, showSessionWindow } from "../src/recall/store.ts";
+import { importBundledSessions, indexRecallSessions, showSessionWindow } from "../src/recall/store.ts";
 
 function makeTempStore(extraConfig?: Record<string, unknown>) {
 	const dir = mkdtempSync(join(tmpdir(), "clue-test-"));
@@ -1298,6 +1299,122 @@ describe("v0.13.0 clean mode, two-layer pitfalls, dream model gate, utility rank
 			writeFileSync(paths.metaPath, JSON.stringify({ ...readClueMeta(paths), lastDreamAt }));
 			expect(prompt("claude", "e")).toEqual({});
 		} finally {
+			cleanup();
+		}
+	});
+
+	test("memories show the user's local day they were saved, and when they changed later", () => {
+		const { config, paths, cleanup } = makeTempStore();
+		const prevTz = process.env.TZ;
+		try {
+			process.env.TZ = "Asia/Shanghai";
+			rememberMemory(config, paths, { kind: "decision", scope: "demo", title: "示例决定", body: "示例项目每周五发版。" }, { defaultScope: "demo", invoker: INV });
+			const saved = getMemoriesByIds(paths, [1])[0]!;
+			// 18:23 UTC is already the next day in Shanghai.
+			const late = { ...saved, created_at: "2026-12-01T18:23:00.000Z", updated_at: "2026-12-01T18:23:00.000Z" };
+			expect(formatMemoryDetail(late)).toContain("记于：2026-12-02");
+			expect(formatMemoryDetail(late)).not.toContain("改过");
+			expect(formatMemoryDetail({ ...late, updated_at: "2026-12-24T03:00:00.000Z" })).toContain("记于：2026-12-02（2026-12-24 改过）");
+			expect(formatMemoryDetail({ ...late, created_at: "" })).not.toContain("记于");
+		} finally {
+			if (prevTz === undefined) delete process.env.TZ;
+			else process.env.TZ = prevTz;
+			cleanup();
+		}
+	});
+
+	test("the user is told what stops clue from working, and memories survive a broken session index", () => {
+		const { dir, config, paths, cleanup } = makeTempStore();
+		const home = join(dir, "home");
+		mkdirSync(home);
+		const env: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home, CLUE_HOME: dir, CLUE_MODE: "normal" };
+		for (const key of ["CLUE_ROLE", "CLUE_CLEAN", "CLUE_HARNESS", "CLUE_SESSION"]) delete env[key];
+		const hook = (sub: string, session: string) =>
+			JSON.parse(
+				execFileSync(process.execPath, ["src/cli.ts", "hook", sub, "--harness", "claude"], {
+					cwd: join(import.meta.dir, ".."),
+					env,
+					input: JSON.stringify({ session_id: `${session}-${dir}`, cwd: dir, prompt: "看一下这个函数" }),
+					encoding: "utf8",
+				}),
+			) as { systemMessage?: string; hookSpecificOutput?: { additionalContext: string } };
+		try {
+			rememberMemory(config, paths, { kind: "preference", title: "示例缩进偏好", body: "示例用两个空格缩进。" }, { invoker: INV });
+			expect(hook("prompt", "healthy").systemMessage).toBeUndefined();
+
+			const intact = readFileSync(paths.memoriesPath, "utf8");
+			unlockFilesWritable([paths.memoriesPath]);
+			writeFileSync(paths.memoriesPath, `${intact}{"id":2,"broken\n`);
+			// Unlike the reminders, this repeats in every new session until it is fixed.
+			for (const session of ["damaged-1", "damaged-2"]) {
+				const { systemMessage } = hook("prompt", session);
+				expect(systemMessage).toContain("第 2 行损坏");
+				expect(systemMessage).toContain("clue restore");
+			}
+			writeFileSync(paths.memoriesPath, intact.replace("两个空格", "四个空格"));
+			expect(hook("prompt", "edited").systemMessage).toContain("在 clue 之外被改过（memories.jsonl）");
+
+			// A save in another session leaves the same uncommitted file for a moment; that is not a problem to report.
+			mkdirSync(paths.lockPath);
+			writeFileSync(join(paths.lockPath, "owner"), JSON.stringify({ pid: process.pid, startedAt: Date.now(), nonce: "test" }));
+			expect(hook("prompt", "saving").systemMessage).toBeUndefined();
+			rmSync(paths.lockPath, { recursive: true });
+
+			expect(restoreTruthFiles(paths.home, false).ok).toBe(true);
+			expect(hook("prompt", "restored").systemMessage).toBeUndefined();
+
+			writeFileSync(paths.recallDbPath, "this is not a database file, only text");
+			const boot = hook("session-start", "index").hookSpecificOutput?.additionalContext;
+			expect(boot).toContain("示例缩进偏好");
+			expect(boot).toContain("无法打开会话索引库");
+			expect(hook("prompt", "index").systemMessage).toContain("无法打开会话索引库");
+		} finally {
+			cleanup();
+		}
+	}, 30_000);
+
+	test("a tool running without clue is reported once per new occurrence", () => {
+		const { dir, config, paths, cleanup } = makeTempStore();
+		const prev = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, CLUE_MODE: process.env.CLUE_MODE, CLUE_ROLE: process.env.CLUE_ROLE };
+		const home = join(dir, "home");
+		mkdirSync(home);
+		Object.assign(process.env, { HOME: home, USERPROFILE: home, CLUE_MODE: "normal" });
+		delete process.env.CLUE_ROLE;
+		const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
+		const lastReported = (at: string) => writeFileSync(paths.metaPath, JSON.stringify({ ...readClueMeta(paths), lastAdapterNoticeAt: at }));
+		try {
+			mkdirSync(join(home, ".claude"));
+			installHarnessAdapter({ target: "claude", homeDir: home, clueHome: dir, platform: process.platform, compiled: false });
+			writeFileSync(paths.statsPath, JSON.stringify({ hits: {}, sessionReads: {}, harnessSeen: { claude: daysAgo(9) } }));
+			// Conversations brought over from another computer say nothing about this one.
+			importBundledSessions(paths.recallDbPath, [
+				{
+					id: "claude:elsewhere", harness: "claude", project: "demo", title: "另一台电脑的会话", firstUserMsg: "示例提问", lastUserMsg: "示例提问",
+					startedAt: daysAgo(1), updatedAt: daysAgo(1),
+					messages: [{ seq: 1, role: "user", ts: daysAgo(1), content: "示例提问" }],
+				},
+			]);
+			expect(takeUserNotices(config, paths)).toBeNull();
+
+			const logs = join(home, ".claude", "projects", "demo");
+			mkdirSync(logs, { recursive: true });
+			writeFileSync(
+				join(logs, "here.jsonl"),
+				`${JSON.stringify({ type: "user", sessionId: "here", cwd: "/workspace/demo", timestamp: daysAgo(2), message: { role: "user", content: "本机的示例提问" } })}\n`,
+			);
+			indexRecallSessions(paths.recallDbPath, { homeDir: home });
+			expect(takeUserNotices(config, paths)).toContain("claude 最近的对话没有加载 clue");
+			expect(takeUserNotices(config, paths)).toBeNull();
+			// Nothing new has happened since yesterday's report.
+			lastReported(daysAgo(1));
+			expect(takeUserNotices(config, paths)).toBeNull();
+			lastReported(daysAgo(3));
+			expect(takeUserNotices(config, paths)).toContain("claude 最近的对话没有加载 clue");
+		} finally {
+			for (const [key, value] of Object.entries(prev)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
 			cleanup();
 		}
 	});

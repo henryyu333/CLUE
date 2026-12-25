@@ -43,7 +43,7 @@ import {
 	migrateToUnifiedStore,
 	noteHarnessSeen,
 	recordSessionBoot,
-	takeTidyReminder,
+	takeUserNotices,
 	traceSessionKey,
 	packMemoryBundle,
 	readBriefStore,
@@ -450,10 +450,10 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 				recordSessionBoot(paths, scope, snap.record);
 			}
 		}
-		const reminder = st?.ts ? null : takeTidyReminder(config, paths, { modelName: rawModel });
-		if (reminder && (harness === "claude" || harness === "codex")) userMessage = reminder;
+		const notices = st?.ts ? null : takeUserNotices(config, paths, { modelName: rawModel });
+		if (notices && (harness === "claude" || harness === "codex")) userMessage = notices;
 		// Other hosts have no hook field that reaches the user, so the model has to pass it on.
-		else if (reminder) blocks.push(`【clue】请在本次回复末尾另起一行，原样告诉用户：${reminder}`);
+		else if (notices) blocks.push(`【clue】请在本次回复末尾另起一行，原样告诉用户：\n${notices}`);
 	}
 
 	let duplicate = false;

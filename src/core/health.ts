@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getRecallSources, hasRecallSession } from "../recall/store.ts";
 import { readBriefStore } from "./brief.ts";
-import { evaluateDreamModelGate, isWorkerRole, resolveClueMode, type ClueConfig, type CluePaths } from "./config.ts";
+import { evaluateDreamModelGate, type ClueConfig, type CluePaths } from "./config.ts";
 import { countCommitsSince } from "./git.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import {
@@ -16,7 +16,7 @@ import {
 	type MemoryWithStats,
 } from "./memory.ts";
 import { collectReviewSignals, type ReviewSignal } from "./review-signals.ts";
-import { fingerprintSimilarity, fingerprintText, textSimilarity } from "./text.ts";
+import { fingerprintSimilarity, fingerprintText, localDay, textSimilarity } from "./text.ts";
 
 export * from "./dream.ts";
 export * from "./review-signals.ts";
@@ -26,6 +26,8 @@ export interface ClueMeta {
 	lastDreamSummary?: string | null;
 	/** Local date (YYYY-MM-DD) the tidy reminder was last shown to the user. */
 	lastTidyNoticeOn?: string | null;
+	/** When the user was last told that a tool runs without clue. */
+	lastAdapterNoticeAt?: string | null;
 }
 
 export interface DuplicateCandidate {
@@ -186,28 +188,29 @@ function tidyHint(reasons: readonly string[]): string {
 	return `💡 记忆整理提醒：${reasons.join("；")}。说「整理记忆」可先看方案，确认后才会改。`;
 }
 
-/**
- * The tidy reminder to put in front of the user, at most once per local day across all tools and sessions.
- * A returned reminder counts as shown, so call this only where the user will see it.
- */
-export function takeTidyReminder(config: ClueConfig, paths: CluePaths, opts: { modelName?: string | null } = {}): string | null {
-	if (isWorkerRole() || resolveClueMode() !== "normal") return null;
-	const now = new Date();
-	const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, "0")).join("-");
-	if (readClueMeta(paths).lastTidyNoticeOn === today) return null;
-	const { hint } = evaluateBootHealthQuick(config, paths, opts);
-	if (!hint) return null;
+/** Record a once-in-a-while notice as shown. False when another session already showed it, or the record cannot be written now. */
+export function claimNotice(paths: CluePaths, claim: (meta: ClueMeta) => Partial<ClueMeta> | null): boolean {
+	if (!claim(readClueMeta(paths))) return false;
 	try {
 		return withMemoryLock(paths.statsLockPath, () => {
 			const meta = readClueMeta(paths);
-			if (meta.lastTidyNoticeOn === today) return null;
-			atomicWriteFileSync(paths.metaPath, `${JSON.stringify({ ...meta, lastTidyNoticeOn: today }, null, 2)}\n`);
-			return hint;
+			const change = claim(meta);
+			if (!change) return false;
+			atomicWriteFileSync(paths.metaPath, `${JSON.stringify({ ...meta, ...change }, null, 2)}\n`);
+			return true;
 		}, 1000);
 	} catch {
-		// The next session can remind instead; a busy lock must not cost this one its memory injection.
-		return null;
+		// The next session can show it instead; a busy lock must not cost this one its memory injection.
+		return false;
 	}
+}
+
+/** The tidy reminder, at most once per local day across all tools and sessions. A returned reminder counts as shown. */
+export function takeTidyReminder(config: ClueConfig, paths: CluePaths, opts: { modelName?: string | null } = {}): string | null {
+	const today = localDay(new Date());
+	if (readClueMeta(paths).lastTidyNoticeOn === today) return null;
+	const { hint } = evaluateBootHealthQuick(config, paths, opts);
+	return hint && claimNotice(paths, meta => (meta.lastTidyNoticeOn === today ? null : { lastTidyNoticeOn: today })) ? hint : null;
 }
 
 function isConcreteRepoPath(p: string): boolean {

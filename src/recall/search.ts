@@ -209,6 +209,24 @@ export function getRecallSources(dbPath: string): Array<{
 	}
 }
 
+/** Last activity of a tool's sessions on this machine, leaving out those imported from a migration bundle. */
+export function latestLocalActivity(dbPath: string, harness: string): string | null {
+	const db = openRecallDbForRead(dbPath);
+	if (!db) return null;
+	try {
+		const row = db
+			.query(
+				`SELECT updated_at FROM sessions
+				 WHERE harness = ? AND is_noise = 0 AND source_path <> 'bundle:imported'
+				 ORDER BY updated_at DESC LIMIT 1`,
+			)
+			.get(harness) as { updated_at: string } | null | undefined;
+		return row?.updated_at ?? null;
+	} finally {
+		db.close();
+	}
+}
+
 /**
  * Lightweight read-only freshness probe for one indexed session's source file.
  * Missing sources (historical archive snapshots) and any errors conservatively report fresh.

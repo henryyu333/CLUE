@@ -1,5 +1,6 @@
 import { MEMORY_KIND_LABEL, type Memory, type MemoryKind, type MemoryWithStats } from "./memory-store.ts";
 import type { BootRecord } from "./boot-record.ts";
+import { localDay } from "./text.ts";
 
 export function formatMemoryDetail(m: MemoryWithStats): string {
 	const pin = m.pinned ? "📌 " : "";
@@ -9,6 +10,9 @@ export function formatMemoryDetail(m: MemoryWithStats): string {
 				? ` · 已归档（被 #${m.superseded_by} 取代）`
 				: " · 已归档"
 			: "";
+	const savedOn = localDay(m.created_at);
+	const changedOn = localDay(m.updated_at);
+	const saved = savedOn ? `  记于：${savedOn}${changedOn && changedOn !== savedOn ? `（${changedOn} 改过）` : ""}` : "";
 	const boundary = m.boundary ? `  边界：${m.boundary}` : "";
 	const paths = m.paths && m.paths.length > 0 ? `  范围：${m.paths.join(", ")}` : "";
 	const evidence = m.evidence ? `  原文：${m.evidence}` : "";
@@ -16,7 +20,7 @@ export function formatMemoryDetail(m: MemoryWithStats): string {
 	const expires = m.expires_at ? `  复核期：${m.expires_at.slice(0, 10)}` : "";
 	const tags = m.tags.length > 0 ? `  标签：${m.tags.join(", ")}` : "";
 	const src = m.source ? `  溯源：${m.source}` : "";
-	const meta = [boundary, paths, evidence, aliases, expires, tags, src].filter(Boolean).join("\n");
+	const meta = [saved, boundary, paths, evidence, aliases, expires, tags, src].filter(Boolean).join("\n");
 	return [
 		`${pin}#${m.id} [${MEMORY_KIND_LABEL[m.kind]} · ${m.scope}${arch}] ${m.title}`,
 		`  ${m.body}`,

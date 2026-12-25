@@ -267,7 +267,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 					title: { type: "string", description: "Short 1-line title used in boot index and UI cards (<= 48 chars)" },
 					body: {
 						type: "string",
-						description: "Memory content",
+						description: "Memory content. Write dates in full (YYYY-MM-DD)",
 					},
 					boundary: { type: "string", description: "Optional applicability boundary: when/where it applies or does NOT apply" },
 					paths: { type: "array", items: { type: "string" }, description: 'Optional file/topic scope hints, e.g. ["ui", "*.tsx"]' },

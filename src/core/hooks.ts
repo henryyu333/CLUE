@@ -1,14 +1,16 @@
 import { inspectHarnessAdapters } from "../adapters/status.ts";
-import { getRecallSources, getRecentProjectSessionAnchors, recallIndexOptions, refreshRecallIfStale } from "../recall/store.ts";
+import { getRecallSources, getRecentProjectSessionAnchors, latestLocalActivity, recallIndexOptions, refreshRecallIfStale } from "../recall/store.ts";
 import { bootRecord, formatCoreLine, type BootRecord } from "./boot-record.ts";
 import { formatProjectBrief, getProjectBrief } from "./brief.ts";
 import { isWorkerRole, resolveClueMode, type ClueConfig, type ClueMode, type CluePaths } from "./config.ts";
 import { detectUnauthorizedChanges, getHeadSha } from "./git.ts";
-import { evaluateBootHealthQuick } from "./health.ts";
+import { claimNotice, evaluateBootHealthQuick, takeTidyReminder } from "./health.ts";
 import { classifyPromptIntent } from "./intent.ts";
-import { formatMemoryIndex, formatMemoryIndexLine, partitionBootMemories } from "./memory.ts";
+import { withMemoryLock } from "./lock.ts";
+import { formatMemoryIndex, formatMemoryIndexLine, inspectMemoriesFile, partitionBootMemories } from "./memory.ts";
 import { matchProjectWorkflows, resolveProjectKey, skippedBriefSlots } from "./project.ts";
 import { readHarnessSeen } from "./stats.ts";
+import { localDay } from "./text.ts";
 
 export interface BootSnapshot {
 	projectKey: string | null;
@@ -38,18 +40,78 @@ const BOOT_HEADER_CORE_ONLY = `个人核心习惯快照（core-only 模式，已
 const BOOT_HEADER_WORKER = `【只读执行窗格（CLUE_ROLE=worker）】以下记忆仅作背景与排障参考，不写入记忆；按 ID 读正文用 \`memory_get\` / \`clue get\`。${ID_RULE}`;
 
 /** Harnesses that worked before but have newer transcripts than their last clue hook call. */
-function staleHarnesses(paths: CluePaths): string[] {
+function staleHarnesses(paths: CluePaths): Array<{ harness: string; newest: string }> {
 	const seen = readHarnessSeen(paths);
 	if (Object.keys(seen).length === 0) return [];
 	const latest = new Map(getRecallSources(paths.recallDbPath).map(s => [s.harness, s.latestActiveUpdated]));
+	const deadline = (harness: string) => Date.parse(seen[harness] ?? "") + 6 * 3600 * 1000;
+	const suspects = Object.keys(seen).filter(harness => Date.parse(latest.get(harness) ?? "") > deadline(harness));
+	// Reading every tool's config is the slow part, and there is almost never a suspect.
+	if (suspects.length === 0) return [];
 	const wired = new Set(inspectHarnessAdapters().filter(a => a.detected && a.wired).map(a => a.harness as string));
-	const out: string[] = [];
-	for (const [harness, lastSeen] of Object.entries(seen)) {
-		const newest = latest.get(harness);
-		if (!wired.has(harness) || !newest) continue;
-		if (Date.parse(newest) - Date.parse(lastSeen) > 6 * 3600 * 1000) out.push(harness);
+	return suspects.flatMap(harness => {
+		const newest = wired.has(harness) ? latestLocalActivity(paths.recallDbPath, harness) : null;
+		return newest && Date.parse(newest) > deadline(harness) ? [{ harness, newest }] : [];
+	});
+}
+
+function memoryFileProblem(paths: CluePaths): string | null {
+	const { corruptLines } = inspectMemoriesFile(paths);
+	const { dirty, files } = detectUnauthorizedChanges(paths.home);
+	if (corruptLines.length > 0) {
+		return `⚠️ 记忆文件第 ${corruptLines.join(", ")} 行损坏，修好前新的记忆存不进去。运行 \`clue restore\` 可恢复到上次保存的内容。`;
 	}
-	return out;
+	if (dirty) {
+		return `⚠️ 记忆文件在 clue 之外被改过（${files.join(", ")}），处理前新的记忆存不进去。运行 \`clue restore\` 丢弃这些改动，或运行 \`clue accept "原因"\` 保留。`;
+	}
+	return null;
+}
+
+/**
+ * Problems and reminders to put in front of the user, checked once per session.
+ * Whatever stops clue from working shows in every session until it is fixed; reminders are rationed across all sessions.
+ * Returned text counts as shown, so call this only where the user will see it.
+ */
+export function takeUserNotices(config: ClueConfig, paths: CluePaths, opts: { modelName?: string | null } = {}): string | null {
+	const mode = resolveClueMode();
+	if (isWorkerRole() || mode === "clean") return null;
+	const notices: string[] = [];
+
+	let fileProblem = memoryFileProblem(paths);
+	if (fileProblem) {
+		// Another session saving a memory looks the same until it commits, so look again once no save is running.
+		try {
+			fileProblem = withMemoryLock(paths.lockPath, () => memoryFileProblem(paths), 1000);
+		} catch {
+			fileProblem = null;
+		}
+	}
+	if (fileProblem) notices.push(fileProblem);
+
+	if (mode === "normal") {
+		try {
+			const now = new Date();
+			const stale = staleHarnesses(paths);
+			let unreported: typeof stale = [];
+			const claimed = stale.length > 0 && claimNotice(paths, meta => {
+				const last = meta.lastAdapterNoticeAt ?? "";
+				// Only conversations since the last report: a tool that is no longer used must not be reported forever.
+				unreported = stale.filter(s => Date.parse(s.newest) > (Date.parse(last) || 0));
+				return unreported.length > 0 && localDay(last) !== localDay(now) ? { lastAdapterNoticeAt: now.toISOString() } : null;
+			});
+			if (claimed) {
+				notices.push(`🔌 ${unreported.map(s => s.harness).join("、")} 最近的对话没有加载 clue，读不到你的记忆。请重启该工具；仍然不行就运行 \`clue doctor --adapters\` 检查。`);
+			}
+		} catch (err) {
+			notices.push(`⚠️ ${err instanceof Error ? err.message : String(err)}。记忆仍可使用，但暂时查不到以前的对话。请先保留这个文件，里面可能有已删除对话的唯一副本。`);
+		}
+		// Tidying writes to the same files, so it has to wait until they are fixed.
+		if (!fileProblem) {
+			const tidy = takeTidyReminder(config, paths, opts);
+			if (tidy) notices.push(tidy);
+		}
+	}
+	return notices.length > 0 ? notices.join("\n\n") : null;
 }
 
 /**
@@ -91,19 +153,28 @@ export function buildBootSnapshot(
 
 	const tampering = detectUnauthorizedChanges(paths.home);
 	const revision = tampering.dirty ? null : getHeadSha(paths.home) || null;
-	const stale = mode === "normal" ? staleHarnesses(paths) : [];
 	const health = evaluateBootHealthQuick(config, paths, { modelName: opts.modelName });
 	const brief = mode === "normal" ? getProjectBrief(paths.briefsPath, projectKey, { config, cwd }) : null;
 	const part = partitionBootMemories(config, paths, mode === "core-only" ? null : projectKey);
 
-	const continuityAnchors =
-		mode === "normal" && projectKey
-			? getRecentProjectSessionAnchors(paths.recallDbPath, projectKey, {
+	let stale: ReturnType<typeof staleHarnesses> = [];
+	let continuityAnchors: ReturnType<typeof getRecentProjectSessionAnchors> = [];
+	let indexError: string | null = null;
+	if (mode === "normal") {
+		try {
+			stale = staleHarnesses(paths);
+			if (projectKey) {
+				continuityAnchors = getRecentProjectSessionAnchors(paths.recallDbPath, projectKey, {
 					afterIso: brief?.updated_at ?? null,
 					limit: 2,
 					dispatchedMarkers: config.recall.dispatchedMarkers,
-				})
-			: [];
+				});
+			}
+		} catch (err) {
+			// Memories do not depend on the session index, so a broken index must not take them down.
+			indexError = err instanceof Error ? err.message : String(err);
+		}
+	}
 
 	const sections: string[] = [
 		`<clue-memory project="${projectKey ?? "none"}"${mode !== "normal" ? ` mode="${mode}"` : ""}>`,
@@ -118,7 +189,7 @@ export function buildBootSnapshot(
 	}
 	if (tampering.dirty) {
 		alerts.push(
-			`⚠️ 记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），请提醒用户运行 \`clue restore\` 或 \`clue accept "<原因>"\`。`,
+			`⚠️ 记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），处理前不能写入：\`clue restore\` 丢弃，\`clue accept "<原因>"\` 保留，由用户选。`,
 		);
 	}
 	if (mode === "normal" && part.pinnedOverflow > 0) {
@@ -126,14 +197,15 @@ export function buildBootSnapshot(
 			`📌 置顶核心区超额（${part.pinnedCharsUsed}/${config.limits.bootCoreChars} 字），有 ${part.pinnedOverflow} 条置顶被降级到目录；建议把具体工作流请出核心区，或手动 \`clue unpin <id>\` 释放预算。`,
 		);
 	}
+	if (indexError) alerts.push(`⚠️ ${indexError}。历史对话暂时查不到，记忆不受影响；不要删除这个文件。`);
 	if (stale.length > 0) {
-		alerts.push(`🔌 ${stale.join(", ")} 最近有会话但 clue 未触发，建议检查 \`clue doctor --adapters\`。`);
+		alerts.push(`🔌 ${stale.map(s => s.harness).join(", ")} 最近有会话但 clue 未触发，建议检查 \`clue doctor --adapters\`。`);
 	}
 	if (mode === "normal" && !worker && health.hint) alerts.push(health.hint);
 	if (alerts.length > 0) sections.push(`## ALERTS\n${alerts.join("\n")}`);
 
 	if (brief) {
-		sections.push(`## BRIEF (${brief.project} · ${brief.updated_at.slice(0, 10)})\n${formatProjectBrief(brief)}`);
+		sections.push(`## BRIEF (${brief.project} · ${localDay(brief.updated_at)})\n${formatProjectBrief(brief)}`);
 	}
 
 	const core = part.core.map(m => ({ id: m.id, line: formatCoreLine(m) }));

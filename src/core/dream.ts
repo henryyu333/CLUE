@@ -21,7 +21,7 @@ import {
 	type MemoryBatchResult,
 	type MemoryWithStats,
 } from "./memory.ts";
-import { completeTitle, isCurrentProjectAlias, normalizeForMatch } from "./text.ts";
+import { completeTitle, isCurrentProjectAlias, localDay, normalizeForMatch } from "./text.ts";
 import { REVIEW_SIGNAL_LABEL, type ReviewSignal } from "./review-signals.ts";
 
 export interface DreamPlanAction {
@@ -379,8 +379,8 @@ export function buildDreamPacket(
 			const a = byId.get(c.idA);
 			const b = byId.get(c.idB);
 			out.push(`- [${c.scope}] #${c.idA}「${c.titleA}」 ⚔ #${c.idB}「${c.titleB}」（${c.reason}）`);
-			if (a) out.push(`    #${a.id} (${a.updated_at.slice(0, 10)}): ${a.body}`);
-			if (b) out.push(`    #${b.id} (${b.updated_at.slice(0, 10)}): ${b.body}`);
+			if (a) out.push(`    #${a.id} (${localDay(a.updated_at)}): ${a.body}`);
+			if (b) out.push(`    #${b.id} (${localDay(b.updated_at)}): ${b.body}`);
 		}
 	}
 
@@ -431,7 +431,7 @@ export function buildDreamPacket(
 		out.push(
 			"",
 			"--- 项目现状卡 ---",
-			...briefKeys.map(k => `[${k}] (${briefs[k]!.updated_at.slice(0, 10)})\n${formatProjectBrief(briefs[k]!)}`),
+			...briefKeys.map(k => `[${k}] (${localDay(briefs[k]!.updated_at)})\n${formatProjectBrief(briefs[k]!)}`),
 		);
 	}
 
