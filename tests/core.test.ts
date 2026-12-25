@@ -51,7 +51,6 @@ import {
 	setMemoryArchived,
 	setMemoryPinned,
 	skippedBriefSlots,
-	takeUserNotices,
 	undoLastMemoryCommit,
 	undoMemoryCommit,
 	undoSessionCommits,
@@ -1374,16 +1373,27 @@ describe("v0.13.0 clean mode, two-layer pitfalls, dream model gate, utility rank
 	}, 30_000);
 
 	test("a tool running without clue is reported once per new occurrence", () => {
-		const { dir, config, paths, cleanup } = makeTempStore();
-		const prev = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, CLUE_MODE: process.env.CLUE_MODE, CLUE_ROLE: process.env.CLUE_ROLE };
+		const { dir, paths, cleanup } = makeTempStore();
 		const home = join(dir, "home");
-		mkdirSync(home);
-		Object.assign(process.env, { HOME: home, USERPROFILE: home, CLUE_MODE: "normal" });
-		delete process.env.CLUE_ROLE;
+		mkdirSync(join(home, ".claude"), { recursive: true });
+		// Bun fixes the home directory at startup, so only a separate process stays out of the developer's own.
+		const env: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home, CLUE_HOME: dir, CLUE_MODE: "normal" };
+		for (const key of ["CLUE_ROLE", "CLUE_CLEAN", "CLUE_HARNESS", "CLUE_SESSION"]) delete env[key];
+		let sessions = 0;
+		const noticeInCodex = () =>
+			(
+				JSON.parse(
+					execFileSync(process.execPath, ["src/cli.ts", "hook", "prompt", "--harness", "codex"], {
+						cwd: join(import.meta.dir, ".."),
+						env,
+						input: JSON.stringify({ session_id: `tools-${sessions++}-${dir}`, cwd: dir, prompt: "看一下这个函数" }),
+						encoding: "utf8",
+					}),
+				) as { systemMessage?: string }
+			).systemMessage;
 		const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
 		const lastReported = (at: string) => writeFileSync(paths.metaPath, JSON.stringify({ ...readClueMeta(paths), lastAdapterNoticeAt: at }));
 		try {
-			mkdirSync(join(home, ".claude"));
 			installHarnessAdapter({ target: "claude", homeDir: home, clueHome: dir, platform: process.platform, compiled: false });
 			writeFileSync(paths.statsPath, JSON.stringify({ hits: {}, sessionReads: {}, harnessSeen: { claude: daysAgo(9) } }));
 			// Conversations brought over from another computer say nothing about this one.
@@ -1394,7 +1404,7 @@ describe("v0.13.0 clean mode, two-layer pitfalls, dream model gate, utility rank
 					messages: [{ seq: 1, role: "user", ts: daysAgo(1), content: "示例提问" }],
 				},
 			]);
-			expect(takeUserNotices(config, paths)).toBeNull();
+			expect(noticeInCodex()).toBeUndefined();
 
 			const logs = join(home, ".claude", "projects", "demo");
 			mkdirSync(logs, { recursive: true });
@@ -1403,21 +1413,17 @@ describe("v0.13.0 clean mode, two-layer pitfalls, dream model gate, utility rank
 				`${JSON.stringify({ type: "user", sessionId: "here", cwd: "/workspace/demo", timestamp: daysAgo(2), message: { role: "user", content: "本机的示例提问" } })}\n`,
 			);
 			indexRecallSessions(paths.recallDbPath, { homeDir: home });
-			expect(takeUserNotices(config, paths)).toContain("claude 最近的对话没有加载 clue");
-			expect(takeUserNotices(config, paths)).toBeNull();
+			expect(noticeInCodex()).toContain("claude 最近的对话没有加载 clue");
+			expect(noticeInCodex()).toBeUndefined();
 			// Nothing new has happened since yesterday's report.
 			lastReported(daysAgo(1));
-			expect(takeUserNotices(config, paths)).toBeNull();
+			expect(noticeInCodex()).toBeUndefined();
 			lastReported(daysAgo(3));
-			expect(takeUserNotices(config, paths)).toContain("claude 最近的对话没有加载 clue");
+			expect(noticeInCodex()).toContain("claude 最近的对话没有加载 clue");
 		} finally {
-			for (const [key, value] of Object.entries(prev)) {
-				if (value === undefined) delete process.env[key];
-				else process.env[key] = value;
-			}
 			cleanup();
 		}
-	});
+	}, 30_000);
 
 	test("two-layer pitfall guidance, utility-ranked boot TOC, synonym tag search, and quiet session trace", () => {
 		const { config, paths, cleanup } = makeTempStore();
