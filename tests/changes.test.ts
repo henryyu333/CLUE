@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
 	atomicWriteFileSync,
 	buildDreamPacket,
@@ -477,6 +477,8 @@ describe("rule files", () => {
 		writeFileSync(path, text);
 		return path;
 	};
+	/** Windows runners name the temporary directory both `RUNNER~1` and `runneradmin`, so compare what follows it. */
+	const inside = (path: string) => path.slice(path.indexOf(basename(dir)));
 	const git = (cwd: string, ...args: string[]) =>
 		execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { stdio: "ignore" });
 
@@ -503,9 +505,9 @@ describe("rule files", () => {
 		const m = remember({ title: "发布前先备份数据库", body: "备份完再通知值班的人。" });
 
 		const { rules } = buildDreamPlan(config, paths, { homeDir: join(dir, "home"), cwd: join(dir, "work/app-fix"), projectKey: "alpha" });
-		expect(rules.files.map(f => realpathSync(f.path))).toEqual([shared, project, ...flows, notes].map(p => realpathSync(p)));
+		expect(rules.files.map(f => inside(f.path))).toEqual([shared, project, ...flows, notes].map(inside));
 		expect(rules.problems).toEqual(["~/gone.md：没有找到"]);
-		expect(rules.related.map(r => [r.id, realpathSync(r.path), r.line])).toEqual([[m.id, realpathSync(notes), 1]]);
+		expect(rules.related.map(r => [r.id, inside(r.path), r.line])).toEqual([[m.id, inside(notes), 1]]);
 	});
 
 	test("rules are compared sentence by sentence, wrapped lines joined and templates in code blocks included", () => {
