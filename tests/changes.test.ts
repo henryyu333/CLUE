@@ -238,6 +238,14 @@ describe("memory source", () => {
 		expect(c).not.toContain("依据");
 	});
 
+	test("words saved by a tool that does not name its conversation are still shown", () => {
+		addSession("omp:sess-a", "alpha", [["user", at(-5), "记住这个"]]);
+		const m = remember({ title: "来自命令行", quote: "提交前都要跑测试" }, { harness: "cli", session: "" });
+		expect(listMemoryQuotes(paths).get(m.id)?.text).toBe("提交前都要跑测试");
+		expect(readMemorySource(paths, m.id).status).toBe("none");
+		expect(buildDreamPlan(config, paths, { homeDir: dir }).quoteProblems).toEqual([]);
+	});
+
 	test("later edits without a quote keep the original source; missing conversations have none", () => {
 		addSession("omp:sess-a", "alpha", [["user", at(-5), "记住这个"]]);
 		const m = remember({ title: "会改的" });

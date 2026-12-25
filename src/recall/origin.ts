@@ -42,11 +42,14 @@ interface Write {
 	quote?: string;
 }
 
-/** The newest write that quotes the user wins; otherwise the write that created the memory. */
-function writesById(paths: CluePaths): Map<number, Write> {
+/**
+ * The newest write that quotes the user wins; otherwise the write that created the memory. Some tools do not say
+ * which conversation they write from; such a write leads nowhere, but the words saved with it still count.
+ */
+function writesById(paths: CluePaths, withoutSession = false): Map<number, Write> {
 	const out = new Map<number, Write>();
 	for (const c of queryMemoryCommits(paths.home, { limit: 0 })) {
-		if (c.id === undefined || !c.session || (c.action !== "added" && c.action !== "updated")) continue;
+		if (c.id === undefined || (!c.session && !withoutSession) || (c.action !== "added" && c.action !== "updated")) continue;
 		if (out.has(c.id) && !c.quote) continue;
 		out.set(c.id, { session: traceSessionKey(c.harness, c.session), harness: c.harness, recordedAt: c.date, quote: c.quote });
 	}
@@ -71,7 +74,7 @@ export interface MemoryQuote {
 
 /** The user's own words saved with each memory. */
 export function listMemoryQuotes(paths: CluePaths): Map<number, MemoryQuote> {
-	return new Map([...writesById(paths)].flatMap(([id, w]) => (w.quote ? [[id, { text: w.quote, savedAt: w.recordedAt }] as const] : [])));
+	return new Map([...writesById(paths, true)].flatMap(([id, w]) => (w.quote ? [[id, { text: w.quote, savedAt: w.recordedAt }] as const] : [])));
 }
 
 export interface QuoteProblem {
