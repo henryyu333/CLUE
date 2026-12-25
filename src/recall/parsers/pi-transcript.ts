@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { createPiCallReader, type PendingCallRef } from "../file-events.ts";
 import type { RawToolCall } from "../observations.ts";
 import { cleanMessageText, extractTextFromContent, makeAnchorExcerpt } from "./common.ts";
@@ -33,6 +33,8 @@ export interface TranscriptTail {
 	state: PiTranscriptState;
 	/** Tool calls still waiting for their result. Only positions are kept: arguments may contain secrets. */
 	pending: PendingCallRef[];
+	/** Entry that the next one continues from. When it does not, the user went back and rewrote something. */
+	leaf: string | null;
 }
 
 export interface PiTranscriptRead {
@@ -50,6 +52,8 @@ const FINGERPRINT_BYTES = 4096;
 const NEWLINE = 0x0a;
 /** Log lines of these other kinds carry no messages or tool calls, so they need no JSON parsing. */
 const SKIPPABLE_LINE = /^\{"type":"(?!(?:session|title|message)")[a-z_]+"/;
+
+const titleFrom = (text: string): string => text.replace(/\s+/g, " ").slice(0, 90);
 
 function hash(bytes: Uint8Array): string {
 	return createHash("sha256").update(bytes).digest("hex");
@@ -75,6 +79,74 @@ function parseLine(text: string): Record<string, unknown> | null {
 	}
 }
 
+interface EntryLink {
+	id: string;
+	parentId: string | null;
+}
+
+const LINK_AT_START = /^\{"type":"[a-z_]+","id":"([^"]+)","parentId":(?:null|"([^"]+)")/;
+const LINK_AFTER_DATA = /,"id":"([^"]+)","parentId":(?:null|"([^"]+)")/;
+
+/** Every entry names the one it continues from. Read without parsing: most lines are large and hold no messages. */
+function entryLink(line: Buffer): EntryLink | null {
+	let found = LINK_AT_START.exec(line.toString("latin1", 0, 200));
+	if (!found) {
+		const at = line.lastIndexOf('"parentId":');
+		if (at < 0) return null;
+		found = LINK_AFTER_DATA.exec(line.toString("latin1", Math.max(0, at - 100), at + 100));
+	}
+	return found && { id: found[1]!, parentId: found[2] ?? null };
+}
+
+/** Follows the entries of a transcript to tell the current conversation from what the user took back. */
+class BranchTracker {
+	private readonly parents = new Map<string, string | null>();
+	branched = false;
+	leaf: string | null;
+
+	constructor(leaf: string | null = null) {
+		this.leaf = leaf;
+	}
+
+	add({ id, parentId }: EntryLink): void {
+		if (parentId !== this.leaf) this.branched = true;
+		this.parents.set(id, parentId);
+		this.leaf = id;
+	}
+
+	/** Ids of the current conversation. Null when nothing was taken back, or the chain cannot be followed. */
+	current(): Set<string> | null {
+		if (!this.branched) return null;
+		const ids = new Set<string>();
+		for (let id = this.leaf; id !== null; ) {
+			const parentId = this.parents.get(id);
+			if (parentId === undefined || ids.has(id)) return null;
+			ids.add(id);
+			id = parentId;
+		}
+		return ids;
+	}
+}
+
+/** Whether a transcript holds messages outside the current conversation. */
+export function hasWithdrawnMessages(path: string): boolean {
+	const bytes = readFileSync(path);
+	const branch = new BranchTracker();
+	const messageIds: string[] = [];
+	for (let pos = 0; pos < bytes.length; ) {
+		const lineBreak = bytes.indexOf(NEWLINE, pos);
+		if (lineBreak < 0) break;
+		const line = bytes.subarray(pos, lineBreak);
+		pos = lineBreak + 1;
+		const link = entryLink(line);
+		if (!link) continue;
+		branch.add(link);
+		if (line.toString("latin1", 0, 17) === '{"type":"message"') messageIds.push(link.id);
+	}
+	const current = branch.current();
+	return current !== null && messageIds.some(id => !current.has(id));
+}
+
 /** Bytes following the title line, which is the only part of the file updated in place. */
 function headHashOf(bytes: Buffer): string | null {
 	const firstBreak = bytes.indexOf(NEWLINE);
@@ -95,7 +167,8 @@ export function readPiTranscript(path: string, initialSessionId: string, from?: 
 		const callReader = createPiCallReader();
 
 		if (from) {
-			if (ino !== from.inode || size < from.offset) return null;
+			// Positions saved before v0.3.0 have no `leaf`.
+			if (ino !== from.inode || size < from.offset || from.leaf === undefined) return null;
 			// The title slot is a few hundred bytes; twice the window leaves room for it.
 			const head = readRange(fd, 0, FINGERPRINT_BYTES * 2);
 			headHash = headHashOf(head);
@@ -121,6 +194,8 @@ export function readPiTranscript(path: string, initialSessionId: string, from?: 
 		}
 
 		const messages: ParsedMessage[] = [];
+		const entryIds: Array<string | undefined> = [];
+		const branch = new BranchTracker(from?.leaf);
 		let resumable = true;
 		let pos = start;
 		let consumed = start;
@@ -134,6 +209,10 @@ export function readPiTranscript(path: string, initialSessionId: string, from?: 
 			const offset = base + pos;
 			const length = end - pos;
 			pos = end + 1;
+			const link = lineBreak >= 0 || obj ? entryLink(bytes.subarray(end - length, end)) : null;
+			if (link) branch.add(link);
+			// Which messages were taken back can only be told from the whole transcript.
+			if (from && branch.branched) return null;
 			if (!obj) continue;
 
 			const type = String(obj.type ?? "");
@@ -157,12 +236,27 @@ export function readPiTranscript(path: string, initialSessionId: string, from?: 
 							const excerpt = makeAnchorExcerpt(text);
 							if (!state.firstUserMsg) state.firstUserMsg = excerpt;
 							state.lastUserMsg = excerpt;
-							if (!state.fallbackTitle) state.fallbackTitle = text.replace(/\s+/g, " ").slice(0, 90);
+							if (!state.fallbackTitle) state.fallbackTitle = titleFrom(text);
 						}
 						messages.push({ seq: ++state.msgCount, role, ts, content: text });
+						entryIds.push(link?.id);
 					}
 				}
 				callReader.push(obj, state.msgCount, { offset, length });
+			}
+		}
+
+		const current = branch.current();
+		if (current) {
+			messages.forEach((m, i) => {
+				const id = entryIds[i];
+				if (id !== undefined && !current.has(id)) m.withdrawn = true;
+			});
+			const asked = messages.filter(m => m.role === "user" && !m.withdrawn);
+			if (asked.length > 0) {
+				state.firstUserMsg = makeAnchorExcerpt(asked[0]!.content);
+				state.lastUserMsg = makeAnchorExcerpt(asked.at(-1)!.content);
+				state.fallbackTitle = titleFrom(asked[0]!.content);
 			}
 		}
 
@@ -171,7 +265,7 @@ export function readPiTranscript(path: string, initialSessionId: string, from?: 
 		const tail: TranscriptTail | undefined =
 			resumable && pending && headHash !== null && offset >= MIN_RESUMABLE_BYTES
 				? {
-						offset, inode: ino, headHash, state, pending,
+						offset, inode: ino, headHash, state, pending, leaf: branch.leaf,
 						tailHash: hash(bytes.subarray(consumed - FINGERPRINT_BYTES, consumed)),
 					}
 				: undefined;

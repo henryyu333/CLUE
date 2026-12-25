@@ -114,6 +114,7 @@ declare class Buffer extends Uint8Array {
 	static isBuffer(obj: unknown): obj is Buffer;
 	indexOf(value: string | number | Uint8Array, byteOffset?: number): number;
 	subarray(start?: number, end?: number): Buffer;
+	lastIndexOf(value: string | number): number;
 	toString(encoding?: string, start?: number, end?: number): string;
 }
 

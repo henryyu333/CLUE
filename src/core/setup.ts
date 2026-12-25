@@ -529,6 +529,7 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 	try {
 		const summary = indexRecallSessions(paths.recallDbPath, {
 			homeDir,
+			findWithdrawn: true,
 			...recallIndexOptions(config, paths),
 		});
 		report.index = {

@@ -3,12 +3,12 @@ import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isWindowsDrivePath } from "../core/project.ts";
 import type { SqlDatabase } from "../core/sqlite.ts";
-import { openRecallDbForRead } from "./db.ts";
+import { openRecallDbForRead, withdrawnMessageIds } from "./db.ts";
 import { loadDispatchCheck } from "./dispatch.ts";
 import type { ObservedSession, ToolObservation } from "./observations.ts";
 import { makeAnchorExcerpt } from "./parsers/common.ts";
 import { formatErrorHistory, queryErrorHistory } from "./recurrence.ts";
-import { parseRelativeDate, sessionLabel } from "./search.ts";
+import { parseRelativeDate, sessionLabel, WITHDRAWN_LABEL } from "./search.ts";
 import { TOOL_HARNESSES, toPosixPath } from "./tool-records.ts";
 
 export interface EvidenceScope {
@@ -116,7 +116,7 @@ export interface FileHistoryHit {
 	lastSeq: number;
 	lastAt: string;
 	/** User messages the edits followed, oldest first. */
-	requests: Array<{ seq: number; text: string }>;
+	requests: Array<{ seq: number; text: string; withdrawn?: true }>;
 }
 
 function findRepoRoot(start: string): string | null {
@@ -197,16 +197,20 @@ export function queryFileHistory(
 		}
 		const limit = Math.max(1, Math.min(30, Math.floor(scope.limit ?? 8)));
 		const picked = [...bySession.values()].sort((a, b) => b.hit.lastAt.localeCompare(a.hit.lastAt)).slice(0, limit);
-		const requestFor = db.query<{ seq: number; content: string }>(
-			"SELECT seq, content FROM messages WHERE session_id = ? AND role = 'user' AND seq <= ? ORDER BY seq DESC LIMIT 1",
+		const requestFor = db.query<{ id: number; seq: number; content: string }>(
+			"SELECT id, seq, content FROM messages WHERE session_id = ? AND role = 'user' AND seq <= ? ORDER BY seq DESC LIMIT 1",
 		);
 		for (const { hit, seqs } of picked) {
-			const seen = new Map<number, string>();
+			const withdrawn = withdrawnMessageIds(db, hit.sessionId);
+			const seen = new Map<number, FileHistoryHit["requests"][number]>();
 			for (const seq of [...seqs].sort((a, b) => a - b)) {
 				const request = requestFor.get(hit.sessionId, seq);
-				if (request) seen.set(request.seq, makeAnchorExcerpt(request.content));
+				if (!request) continue;
+				seen.set(request.seq, {
+					seq: request.seq, text: makeAnchorExcerpt(request.content), ...(withdrawn.has(request.id) ? { withdrawn: true } : {}),
+				});
 			}
-			hit.requests = [...seen].map(([seq, text]) => ({ seq, text }));
+			hit.requests = [...seen.values()];
 		}
 		return { total: bySession.size, hits: picked.map(entry => entry.hit) };
 	} finally {
@@ -241,7 +245,7 @@ export function fileHistoryReport(
 			`  标题: ${hit.title}`,
 			`  文件: ${hit.paths.join("、")}`,
 		);
-		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) lines.push(`  起因: #${request.seq} ${request.text}`);
+		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) lines.push(`  起因: #${request.seq} ${request.withdrawn ? `（${WITHDRAWN_LABEL}）` : ""}${request.text}`);
 		if (hit.requests.length > REQUESTS_SHOWN) lines.push(`  另有 ${hit.requests.length - REQUESTS_SHOWN} 条更早的相关提问`);
 	}
 	return [...lines, ...(warnings.length ? ["", ...warnings] : [])].join("\n");

@@ -113,6 +113,8 @@ export function indexRecallSessions(
 	options: {
 		harness?: RecallHarness;
 		rebuild?: boolean;
+		/** Check transcripts indexed before v0.3.0 for withdrawn messages. Reads them all, but only once. */
+		findWithdrawn?: boolean;
 		homeDir?: string;
 		lockPath?: string;
 		worktreeSuffixes?: readonly string[];
@@ -208,7 +210,7 @@ export function indexRecallSessions(
 				);
 			/** Shared by full and resumed writes: store the messages, the source state and where to continue. */
 			const finishSession = (s: ParsedSession, hadError: boolean | null) => {
-				for (const m of s.messages) insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content);
+				for (const m of s.messages) insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content, m.withdrawn);
 				const sourceKey = stampSourceKey(s.sourceKey);
 				markSource(sourceKey, s.harness, s.sourcePath, s.mtimeMs, s.sizeBytes);
 				if (s.tail && hadError !== null) {
@@ -280,6 +282,7 @@ export function indexRecallSessions(
 				return true;
 			};
 
+			const checkOld = options.findWithdrawn === true && db.query("SELECT 1 FROM withdrawn_scan").get() === null;
 			const parsers = getRecallParsers(options.customSources).filter(
 				parser => !options.harness || parser.name === options.harness,
 			);
@@ -296,11 +299,12 @@ export function indexRecallSessions(
 					scannedFiles++;
 					const sourceKey = stampSourceKey(unit.sourceKey);
 					const existing = sources.get(sourceKey);
-					if (existing && existing.mtimeMs === unit.mtimeMs && existing.sizeBytes === unit.sizeBytes) {
+					const unchanged = existing && existing.mtimeMs === unit.mtimeMs && existing.sizeBytes === unit.sizeBytes;
+					if (unchanged && !(checkOld && parser.hasWithdrawn?.(unit))) {
 						skippedUnchanged++;
 						continue;
 					}
-					if (existing && resumeUnit(parser, unit, sourceKey, existing)) continue;
+					if (existing && !unchanged && resumeUnit(parser, unit, sourceKey, existing)) continue;
 					let parsed: { sessions: ParsedSession[]; skippedSessions: number };
 					try {
 						parsed = parser.parseUnit(unit, getExistingUpdatedMap(unit.harness), parseOpts);
@@ -331,6 +335,8 @@ export function indexRecallSessions(
 			if ((options.rebuild || firstAgyPass) && (!options.harness || options.harness === "agy")) {
 				sanitizeArchivedAgySessions(db, reindexedSessionIds);
 			}
+
+			if (checkOld && !options.harness) db.query("INSERT INTO withdrawn_scan (finished_at) VALUES (?)").run(new Date().toISOString());
 
 			if (indexedSessions >= COMPACT_EVERY_SESSIONS) db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES ('optimize')");
 

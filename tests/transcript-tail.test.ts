@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, openSync, closeSync, renameSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { indexRecallSessions } from "../src/recall/index.ts";
+import { exportBundledSessions, importBundledSessions, indexRecallSessions, recallSessions, showSessionWindow } from "../src/recall/index.ts";
 
 let root: string;
 let log: string;
@@ -23,8 +23,10 @@ const at = (n: number) => new Date(Date.UTC(2026, 11, 20, 10, 0, n)).toISOString
 /** A transcript above the size where positions are kept: chat, edits, commands, one late error, one call never answered. */
 function transcript(turns: number, errorTurn: number): string {
 	const out = [titleSlot(""), line({ type: "session", id: "tail", cwd: "/Users/sample/workspace/alpha", timestamp: at(0) })];
+	let n = 0;
+	const link = () => ({ id: `t${++n}`, parentId: n > 1 ? `t${n - 1}` : null });
 	for (let i = 1; i <= turns; i++) {
-		const message = (role: string, rest: object) => line({ type: "message", timestamp: at(i), message: { role, ...rest } });
+		const message = (role: string, rest: object) => line({ type: "message", ...link(), timestamp: at(i), message: { role, ...rest } });
 		out.push(message("user", { content: `第 ${i} 次提问 marker${i}` }));
 		out.push(message("assistant", {
 			content: [
@@ -33,7 +35,7 @@ function transcript(turns: number, errorTurn: number): string {
 				{ type: "toolCall", id: `ed${i}`, name: "edit", arguments: { path: `src/file${i}.ts` } },
 			],
 		}));
-		out.push(line({ type: "custom", data: "x".repeat(12_000) }));
+		out.push(line({ type: "custom", customType: "state", data: "x".repeat(12_000), ...link(), timestamp: at(i) }));
 		const failed = i === errorTurn;
 		out.push(message("toolResult", { toolCallId: `ed${i}`, isError: false, content: [{ type: "text", text: "ok" }] }));
 		if (i !== 3) {
@@ -57,6 +59,7 @@ function dump(path: string) {
 			sessions: db.query<Record<string, unknown>>("SELECT id, harness, project, cwd, title, first_user_msg, last_user_msg, started_at, updated_at, is_noise, msg_count, tools_indexed FROM sessions").all(),
 			messages: db.query("SELECT session_id, seq, role, ts, content FROM messages ORDER BY session_id, seq").all(),
 			events: db.query("SELECT session_id, seq, ts, tool, command, exit_code, error, event_id, path, file_name FROM tool_events ORDER BY id").all(),
+			withdrawn: db.query<{ seq: number }>("SELECT m.seq FROM withdrawn_messages w JOIN messages m ON m.id = w.message_id ORDER BY m.seq").all().map(r => r.seq),
 			hits: db.query("SELECT count(*) AS n FROM chunks_fts WHERE chunks_fts MATCH 'marker1'").all(),
 		};
 	} finally {
@@ -171,4 +174,113 @@ test("a session another clue version indexed in between is read from the start",
 	appendFileSync(log, line({ type: "message", timestamp: at(51), message: { role: "user", content: "新版接着读" } }));
 	expect(index(db).indexedMessages).toBe(82);
 	expectSameAsFullRead(db, "after a mixed-version write");
+});
+
+/** Entries that name the one they continue from, as OMP and Pi write them. */
+function chain(padBytes = 0) {
+	let leaf: string | null = null;
+	let n = 0;
+	const entry = (head: object, rest: object = {}) => {
+		const id = `e${++n}`;
+		const text = line({ ...head, id, parentId: leaf, timestamp: at(n), ...rest });
+		leaf = id;
+		return text;
+	};
+	return {
+		head: () => titleSlot("") + line({ type: "session", id: "tail", cwd: "/Users/sample/workspace/alpha", timestamp: at(0) }),
+		say: (role: "user" | "assistant", content: string) => entry({ type: "message" }, { message: { role, content } }),
+		/** Large entry whose own ids come after data that holds ids of something else. */
+		custom: () => entry({ type: "custom", customType: "state", data: { id: "x", parentId: "y", pad: "x".repeat(padBytes) } }),
+		position: () => leaf,
+		goBackTo: (id: string | null) => void (leaf = id),
+	};
+}
+
+test("messages the user rewrote are marked, whether they were indexed before or after the rewrite", () => {
+	const db = join(root, "inc.db");
+	const c = chain(300_000);
+	writeFileSync(log, c.head() + c.say("user", "先整理相册") + c.custom() + c.say("assistant", "好的"));
+	index(db);
+	expect(tailCount(db).n).toBe(1);
+
+	const before = c.position();
+	appendFileSync(log, c.say("user", "备份按你说的每天跑一次 marker1") + c.say("assistant", "改成每天"));
+	expect(index(db).indexedMessages).toBe(2);
+	expect(dump(db).withdrawn).toEqual([]);
+
+	c.goBackTo(before);
+	appendFileSync(log, c.say("user", "备份每天跑一次我还没想好 marker1"));
+	index(db);
+	expect(dump(db).withdrawn).toEqual([3, 4]);
+	expectSameAsFullRead(db, "after the first rewrite");
+
+	c.goBackTo(before);
+	appendFileSync(log, c.say("user", "备份改成每周跑一次 marker1") + c.say("assistant", "改成每周"));
+	index(db);
+	expect(dump(db).withdrawn).toEqual([3, 4, 5]);
+	expect(dump(db).sessions[0]).toMatchObject({ first_user_msg: "先整理相册", last_user_msg: "备份改成每周跑一次 marker1", msg_count: 7 });
+	expectSameAsFullRead(db, "after the second rewrite");
+
+	// Later turns are appended again without touching the marks.
+	appendFileSync(log, c.say("user", "继续"));
+	expect(index(db).indexedMessages).toBe(1);
+	expectSameAsFullRead(db, "after going on");
+
+	expect(recallSessions(db, { query: "备份 每天跑一次 marker1" })[0]).toMatchObject({ seq: 6, isWithdrawn: false });
+	expect(recallSessions(db, { query: "按你说的每天" })[0]).toMatchObject({ seq: 3, isWithdrawn: true });
+	const shown = showSessionWindow(db, { idPrefix: "omp:tail", around: 5, window: 1 });
+	expect(shown.message).toContain("[#5 USER · 已撤回");
+	expect(shown.message).toContain("[#6 USER @");
+});
+
+test("a rewritten opening message does not name the session", () => {
+	const c = chain();
+	const opening = c.head() + c.say("user", "写错的开头");
+	c.goBackTo(null);
+	writeFileSync(log, opening + c.say("user", "真正的开头") + c.say("assistant", "好的"));
+	const db = join(root, "inc.db");
+	index(db);
+	expect(dump(db).withdrawn).toEqual([1]);
+	expect(dump(db).sessions[0]).toMatchObject({ title: "真正的开头", first_user_msg: "真正的开头" });
+
+	const other = join(root, "other.db");
+	importBundledSessions(other, exportBundledSessions(db, { includeAll: true }));
+	expect(dump(other).withdrawn).toEqual([1]);
+});
+
+test("side entries and transcripts that cannot be followed mark nothing", () => {
+	const c = chain(10);
+	let text = c.head() + c.say("user", "问题一") + c.say("assistant", "回答一");
+	const spoken = c.position();
+	text += c.custom();
+	c.goBackTo(spoken);
+	writeFileSync(log, text + c.say("user", "问题二"));
+	const db = join(root, "inc.db");
+	index(db);
+	expect(dump(db).withdrawn).toEqual([]);
+
+	c.goBackTo("missing");
+	appendFileSync(log, c.say("user", "问题三"));
+	index(db);
+	expect(dump(db).withdrawn).toEqual([]);
+	expect(dump(db).messages).toHaveLength(4);
+});
+
+test("an index built before v0.3.0 gets its marks once, when asked", () => {
+	const c = chain();
+	const start = c.head() + c.say("user", "旧稿");
+	c.goBackTo(null);
+	writeFileSync(log, start + c.say("user", "新稿"));
+	const db = join(root, "inc.db");
+	index(db);
+	const old = new Database(db);
+	old.exec("DROP TABLE withdrawn_messages; DROP TABLE withdrawn_scan");
+	old.close();
+
+	expect(recallSessions(db, { query: "旧稿" })[0]).toMatchObject({ isWithdrawn: false });
+	expect(indexRecallSessions(db, { homeDir: root }).indexedSessions).toBe(0);
+	expect(dump(db).withdrawn).toEqual([]);
+	expect(indexRecallSessions(db, { homeDir: root, findWithdrawn: true }).indexedSessions).toBe(1);
+	expect(dump(db).withdrawn).toEqual([1]);
+	expect(indexRecallSessions(db, { homeDir: root, findWithdrawn: true }).indexedSessions).toBe(0);
 });

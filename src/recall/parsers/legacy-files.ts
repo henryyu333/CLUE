@@ -12,7 +12,7 @@ import {
 	readLinesFlexible,
 	walkFiles,
 } from "./common.ts";
-import { readPiTranscript, type PiTranscriptRead, type TranscriptTail } from "./pi-transcript.ts";
+import { hasWithdrawnMessages, readPiTranscript, type PiTranscriptRead, type TranscriptTail } from "./pi-transcript.ts";
 import type {
 	DiscoveredFile,
 	HarnessLogParser,
@@ -249,6 +249,7 @@ function legacyFileParser(harness: "claude" | "codex" | "omp" | "pi"): HarnessLo
 		},
 		...(harness === "omp" || harness === "pi"
 			? {
+					hasWithdrawn: (unit: DiscoveredFile) => hasWithdrawnMessages(unit.path),
 					resumeUnit(unit: DiscoveredFile, tail: TranscriptTail, parseOpts?: ProjectDerivationOptions) {
 						const read = readPiTranscript(unit.path, `${harness}:${basename(unit.path, ".jsonl")}`, tail);
 						return read && piSession(unit, read, parseOpts);

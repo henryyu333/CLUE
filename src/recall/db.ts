@@ -326,6 +326,31 @@ function ensureRefreshTables(db: SqlDatabase): void {
 	})();
 }
 
+/**
+ * Messages the user took back or rewrote. A side table for the same reason as `chunk_refs`: hosts still running an
+ * older clue keep working. `withdrawn_scan` gets a row once transcripts indexed before v0.3.0 have been checked.
+ */
+function ensureWithdrawnMessages(db: SqlDatabase): void {
+	if (hasTable(db, "withdrawn_messages")) return;
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS withdrawn_scan (finished_at TEXT NOT NULL);
+		CREATE TABLE IF NOT EXISTS withdrawn_messages (
+			message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+		);
+	`);
+}
+
+/** Ids of withdrawn messages, of one session or all. Empty for an index that no v0.3.0 or later has written to. */
+export function withdrawnMessageIds(db: SqlDatabase, sessionId?: string): Set<number> {
+	if (!hasTable(db, "withdrawn_messages")) return new Set();
+	const rows = sessionId === undefined
+		? db.query<{ id: number }>("SELECT message_id AS id FROM withdrawn_messages").all()
+		: db
+				.query<{ id: number }>("SELECT w.message_id AS id FROM messages m JOIN withdrawn_messages w ON w.message_id = m.id WHERE m.session_id = ?")
+				.all(sessionId);
+	return new Set(rows.map(row => row.id));
+}
+
 function hasTable(db: SqlDatabase, name: string): boolean {
 	return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
 }
@@ -345,6 +370,7 @@ export function openRecallDb(dbPath: string): Database {
 		dropLegacyFts(db);
 		ensureChunkRefs(db);
 		ensureRefreshTables(db);
+		ensureWithdrawnMessages(db);
 		return db;
 	} catch (err) {
 		db.close();
@@ -414,6 +440,7 @@ export function insertMessageWithChunks(
 	role: string,
 	ts: string,
 	content: string,
+	withdrawn = false,
 ): number {
 	const insertMsg = db.query("INSERT INTO messages (session_id, seq, role, ts, content) VALUES (?, ?, ?, ?, ?)");
 	const insertChunk = db.query(
@@ -422,6 +449,7 @@ export function insertMessageWithChunks(
 	);
 	const res = insertMsg.run(sessionId, seq, role, ts, content);
 	const msgId = Number(res.lastInsertRowid);
+	if (withdrawn) db.query("INSERT INTO withdrawn_messages (message_id) VALUES (?)").run(msgId);
 	const chunks = chunkMessageContent(content);
 	for (const ch of chunks) {
 		insertChunk.run(msgId, sessionId, ch.chunkIdx, ch.charOffset, ch.content, ch.searchTokens);

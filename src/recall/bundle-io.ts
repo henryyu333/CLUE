@@ -2,13 +2,23 @@ import { existsSync } from "node:fs";
 import { withMemoryLock } from "../core/lock.ts";
 import { redactSecrets } from "../core/security.ts";
 import { tokenizeTextForIndex } from "../core/text.ts";
-import { insertMessageWithChunks, openRecallDb, openRecallDbForRead, replaceToolEvents, stampSourceKey } from "./db.ts";
+import {
+	insertMessageWithChunks,
+	openRecallDb,
+	openRecallDbForRead,
+	replaceToolEvents,
+	stampSourceKey,
+	withdrawnMessageIds,
+} from "./db.ts";
+import type { SqlDatabase } from "../core/sqlite.ts";
 
 export interface BundledRecallMessage {
 	seq: number;
 	role: string;
 	ts: string;
 	content: string;
+	/** The user took this message back. Absent in bundles made before v0.3.0. */
+	withdrawn?: boolean;
 }
 
 export interface BundledRecallSession {
@@ -31,6 +41,14 @@ export interface ImportBundledSessionsResult {
 	addedSessionIds: string[];
 	/** Full pre-import snapshots of existing sessions that were overwritten with longer transcripts. */
 	replacedSessions: BundledRecallSession[];
+}
+
+function readMessages(db: SqlDatabase, sessionId: string): BundledRecallMessage[] {
+	const withdrawn = withdrawnMessageIds(db, sessionId);
+	return db
+		.query<BundledRecallMessage & { id: number }>("SELECT id, seq, role, ts, content FROM messages WHERE session_id = ? ORDER BY seq ASC")
+		.all(sessionId)
+		.map(({ id, ...m }) => (withdrawn.has(id) ? { ...m, withdrawn: true } : m));
 }
 
 /**
@@ -98,10 +116,9 @@ export function exportBundledSessions(
 		}
 
 		if (picked.size === 0) return [];
-		const msgStmt = db.query("SELECT seq, role, ts, content FROM messages WHERE session_id = ? ORDER BY seq ASC");
 		const out: BundledRecallSession[] = [];
 		for (const s of picked.values()) {
-			const rawMsgs = msgStmt.all(s.id) as BundledRecallMessage[];
+			const rawMsgs = readMessages(db, s.id);
 			if (rawMsgs.length === 0) continue;
 			out.push({
 				id: s.id,
@@ -112,12 +129,7 @@ export function exportBundledSessions(
 				lastUserMsg: redactSecrets(s.last_user_msg || ""),
 				startedAt: s.started_at,
 				updatedAt: s.updated_at,
-				messages: rawMsgs.map(m => ({
-					seq: m.seq,
-					role: m.role,
-					ts: m.ts,
-					content: redactSecrets(m.content),
-				})),
+				messages: rawMsgs.map(m => ({ ...m, content: redactSecrets(m.content) })),
 			});
 		}
 		return out;
@@ -147,7 +159,6 @@ export function importBundledSessions(
 				`SELECT id, harness, project, title, first_user_msg, last_user_msg, started_at, updated_at, msg_count
 				 FROM sessions WHERE id = ?`,
 			);
-			const existingMsgsStmt = db.query("SELECT seq, role, ts, content FROM messages WHERE session_id = ? ORDER BY seq ASC");
 			const deleteOldMsgs = db.query("DELETE FROM messages WHERE session_id = ?");
 			const upsertSession = db.query(
 				`INSERT INTO sessions (id, source_key, harness, project, cwd, title, first_user_msg, last_user_msg, source_path, started_at, updated_at, is_noise, msg_count, title_search_tokens)
@@ -178,6 +189,7 @@ export function importBundledSessions(
 							role: m.role || "user",
 							ts: m.ts || "",
 							content: redactSecrets(String(m.content ?? "")),
+							withdrawn: m.withdrawn === true,
 						}))
 						.filter(m => m.content.length > 0);
 					if (cleanedMsgs.length === 0) {
@@ -200,7 +212,7 @@ export function importBundledSessions(
 						continue;
 					}
 					if (prev) {
-						const prevMsgs = existingMsgsStmt.all(s.id) as BundledRecallMessage[];
+						const prevMsgs = readMessages(db, s.id);
 						replacedSessions.push({
 							id: prev.id,
 							harness: prev.harness,
@@ -233,7 +245,7 @@ export function importBundledSessions(
 					);
 					replaceToolEvents(db, s.id, null);
 					for (const m of cleanedMsgs) {
-						insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content);
+						insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content, m.withdrawn);
 						messages++;
 					}
 					imported++;
@@ -302,7 +314,7 @@ export function rollbackBundledSessions(
 					);
 					replaceToolEvents(db, s.id, null);
 					for (const m of s.messages) {
-						insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content);
+						insertMessageWithChunks(db, s.id, m.seq, m.role, m.ts, m.content, m.withdrawn);
 					}
 					restored++;
 				}

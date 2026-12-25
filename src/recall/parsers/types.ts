@@ -16,6 +16,8 @@ export interface ParsedMessage {
 	role: "user" | "assistant";
 	ts: string;
 	content: string;
+	/** Taken back or rewritten by the user, so no longer part of the conversation. */
+	withdrawn?: true;
 }
 
 export interface ParsedSession {
@@ -84,5 +86,7 @@ export interface HarnessLogParser {
 	 * Read only what was appended since `tail`; `messages` and `toolCalls` then hold just the new ones.
 	 * Null when the part already read has changed and the unit must be parsed from the start.
 	 */
+	/** Whether the transcript holds messages the user took back. Absent when the format does not tell. */
+	hasWithdrawn?(unit: SourceUnit): boolean;
 	resumeUnit?(unit: SourceUnit, tail: TranscriptTail, parseOpts?: ProjectDerivationOptions): ParsedSession | null;
 }

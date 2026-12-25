@@ -7,7 +7,7 @@ import {
 	sliceCodePoints,
 	type QueryTermUnit,
 } from "../core/text.ts";
-import { openRecallDbForRead, openRecallDbForSearch } from "./db.ts";
+import { openRecallDbForRead, openRecallDbForSearch, withdrawnMessageIds } from "./db.ts";
 import type { RecallHarness } from "./parsers.ts";
 import { loadDispatchCheck, ownSessionsFirst } from "./dispatch.ts";
 import { statAgyTranscriptTarget } from "./parsers/agy.ts";
@@ -54,10 +54,14 @@ export interface RecallHit {
 	isCurrent: boolean;
 	/** Task handed to a worker rather than the user's own conversation; ranked lower. */
 	isDispatched: boolean;
+	/** The user took this message back or rewrote it, so it does not say what they want; ranked lower. */
+	isWithdrawn: boolean;
 	snippet: string;
 }
 
 type SessionLabel = Pick<RecallHit, "sessionId" | "harness" | "project" | "isNoise" | "isCurrent" | "isDispatched">;
+
+export const WITHDRAWN_LABEL = "已撤回";
 
 /** One-line session header shared by every recall surface. */
 export function sessionLabel(session: SessionLabel, position: string, ts: string): string {
@@ -75,7 +79,7 @@ export function sessionLabel(session: SessionLabel, position: string, ts: string
 }
 
 export function formatRecallHit(hit: RecallHit): string {
-	return `${sessionLabel(hit, `#${hit.seq} ${hit.role}`, hit.ts)}\n  标题: ${hit.title}\n  原话: ${hit.snippet}`;
+	return `${sessionLabel(hit, `#${hit.seq} ${hit.role}${hit.isWithdrawn ? ` | ${WITHDRAWN_LABEL}` : ""}`, hit.ts)}\n  标题: ${hit.title}\n  原话: ${hit.snippet}`;
 }
 
 export interface RecentSessionAnchor {
@@ -109,6 +113,8 @@ const SNIPPET_CAP = 360;
 const SHOW_MSG_CAP = 2000;
 /** Enough for a comparable match in the user's own conversation to win, not enough to bury a clearly better one. */
 const DISPATCHED_WEIGHT = 0.7;
+/** Low enough for the rewritten message, which usually says much the same, to come first. */
+const WITHDRAWN_WEIGHT = 0.5;
 
 export function parseRelativeDate(raw?: string): string | null {
 	if (!raw?.trim()) return null;
@@ -418,6 +424,8 @@ interface RawChunkCandidate {
 	isNoise: number;
 	chunkContent: string;
 	bm25Score: number;
+	/** 0 when the session matched by its title. */
+	messageId: number;
 }
 
 interface RawTitleCandidate {
@@ -497,6 +505,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			isCurrent: sessionId === opts.currentSession,
 			isDispatched: isDispatched(sessionId, firstUserMsg),
 		});
+		const withdrawn = withdrawnMessageIds(db);
 		const parsed = parseSearchQuery(opts.query, opts.synonyms);
 
 		if (parsed.groups.length === 0) {
@@ -506,7 +515,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 				const rows = db
 					.query(
 						`SELECT m.session_id as sessionId, s.harness, s.project, s.title, s.first_user_msg as firstUserMsg, m.seq, m.role,
-						        COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise, m.content
+						        COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise, m.content, m.id as messageId
 						 FROM messages m
 						 JOIN sessions s ON s.id = m.session_id
 						 ${whereSql}
@@ -524,6 +533,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 					seq: number;
 					role: string;
 					content: string;
+					messageId: number;
 				}>;
 				const dedup = new Map<string, RecallHit>();
 				for (const r of rows) {
@@ -538,6 +548,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 						ts: r.ts,
 						isNoise: r.isNoise === 1,
 						...flags(r.sessionId, r.firstUserMsg),
+						isWithdrawn: withdrawn.has(r.messageId),
 						snippet: extractBestSnippet(r.content, [], SNIPPET_CAP),
 					});
 					if (dedup.size >= limit) break;
@@ -598,6 +609,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 				ts: r.ts,
 				isNoise: r.isNoise === 1,
 				...flags(r.sessionId, r.firstUserMsg),
+				isWithdrawn: false,
 				snippet: extractBestSnippet(r.content, [], SNIPPET_CAP),
 			}));
 		}
@@ -622,7 +634,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 				)
 				SELECT m.session_id as sessionId, s.harness, s.project, s.title, s.first_user_msg as firstUserMsg, m.seq, m.role,
 				       COALESCE(NULLIF(m.ts, ''), s.updated_at) as ts, s.is_noise as isNoise,
-				       c.content as chunkContent, top.score as bm25Score
+				       c.content as chunkContent, top.score as bm25Score, top.message_id as messageId
 				FROM top
 				CROSS JOIN message_chunks c ON c.id = top.chunk_id
 				CROSS JOIN messages m ON m.id = top.message_id
@@ -750,6 +762,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 
 			if (row.isNoise === 1) score *= 0.5;
 			if (isDispatched(row.sessionId, row.firstUserMsg)) score *= DISPATCHED_WEIGHT;
+			if (withdrawn.has(row.messageId)) score *= WITHDRAWN_WEIGHT;
 			return score;
 		};
 
@@ -787,6 +800,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			if (repMsgCache.has(sessionId)) return repMsgCache.get(sessionId) ?? null;
 			const conds = ["session_id = ?"];
 			const params: (string | number)[] = [sessionId];
+			if (withdrawn.size > 0) conds.push("id NOT IN (SELECT message_id FROM withdrawn_messages)");
 			if (opts.role) {
 				conds.push("role = ?");
 				params.push(opts.role);
@@ -833,6 +847,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 					isNoise: row.isNoise,
 					chunkContent: row.title,
 					bm25Score: row.bm25Score,
+					messageId: 0,
 				};
 				const titleScore = scoreCandidateChunk(synthetic, i, passWeight);
 				if (titleScore < 0) continue;
@@ -883,6 +898,7 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			ts: bestRow.ts,
 			isNoise: bestRow.isNoise === 1,
 			...flags(bestRow.sessionId, bestRow.firstUserMsg),
+			isWithdrawn: withdrawn.has(bestRow.messageId),
 			snippet: extractBestSnippet(bestRow.chunkContent, parsed.highlightTerms, SNIPPET_CAP),
 		}));
 	} finally {
@@ -903,7 +919,7 @@ export interface ShowResult {
 	ok: boolean;
 	message: string;
 	session?: Record<string, unknown>;
-	messages?: Array<{ seq: number; role: string; ts: string; content: string }>;
+	messages?: Array<{ seq: number; role: string; ts: string; content: string; withdrawn?: true }>;
 	tools?: ToolTraceEntry[];
 }
 
@@ -949,23 +965,26 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): ShowResult
 				};
 			}
 		}
-		let rows: Array<{ seq: number; role: string; ts: string; content: string }>;
+		interface MessageRow { id: number; seq: number; role: string; ts: string; content: string }
+		let rows: MessageRow[];
 		if (typeof opts.around === "number" && Number.isFinite(opts.around)) {
 			const win = Math.max(1, Math.min(20, opts.window ?? 4));
 			const lo = Math.max(1, opts.around - win);
 			const hi = opts.around + win;
 			rows = db
-				.query("SELECT seq, role, ts, content FROM messages WHERE session_id = ? AND seq BETWEEN ? AND ? ORDER BY seq ASC")
-				.all(s.id, lo, hi) as Array<{ seq: number; role: string; ts: string; content: string }>;
+				.query("SELECT id, seq, role, ts, content FROM messages WHERE session_id = ? AND seq BETWEEN ? AND ? ORDER BY seq ASC")
+				.all(s.id, lo, hi) as MessageRow[];
 		} else {
 			const offset = Math.max(0, opts.offset ?? 0);
 			const limit = Math.max(1, Math.min(50, opts.limit ?? 12));
 			rows = db
-				.query("SELECT seq, role, ts, content FROM messages WHERE session_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?")
-				.all(s.id, limit, offset) as Array<{ seq: number; role: string; ts: string; content: string }>;
+				.query("SELECT id, seq, role, ts, content FROM messages WHERE session_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?")
+				.all(s.id, limit, offset) as MessageRow[];
 		}
 
-		const capped = rows.map(r => {
+		const withdrawn = withdrawnMessageIds(db, s.id);
+		const capped = rows.map(({ id, ...message }) => {
+			const r = withdrawn.has(id) ? { ...message, withdrawn: true as const } : message;
 			if (opts.full || r.content.length <= SHOW_MSG_CAP) return r;
 			const cpLen = [...r.content].length;
 			if (cpLen <= SHOW_MSG_CAP) return r;
@@ -1012,7 +1031,7 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): ShowResult
 			for (const t of preTools) blocks.push(formatToolTraceBlock(t, ++toolCounter));
 		}
 		for (const m of capped) {
-			blocks.push(`[#${m.seq} ${m.role.toUpperCase()}${m.ts ? ` @ ${m.ts.slice(0, 19)}` : ""}]\n${m.content}`);
+			blocks.push(`[#${m.seq} ${m.role.toUpperCase()}${"withdrawn" in m ? ` · ${WITHDRAWN_LABEL}` : ""}${m.ts ? ` @ ${m.ts.slice(0, 19)}` : ""}]\n${m.content}`);
 			const afterTools = toolsByAfterSeq.get(m.seq);
 			if (afterTools && afterTools.length > 0) {
 				for (const t of afterTools) blocks.push(formatToolTraceBlock(t, ++toolCounter));
