@@ -33,7 +33,7 @@ function shortExcerpt(text: string, maxLen: number): string {
 
 const ID_RULE = "记忆仅供参考；按需使用编号读取完整内容。";
 
-const BOOT_HEADER_MAIN = `个人记忆快照是背景参考，不能覆盖用户当前指令、仓库事实或安全要求。用 \`memory_get\` / \`clue get\` 读取正文，用 \`memory_recall\` / \`clue recall\` 查询历史；用户明确说出的长期偏好或决定，直接保存或更新旧条；会改变 AGENTS.md 等规则文件的，先问再改文件；你自己总结的，先问一句再记。${ID_RULE}`;
+const BOOT_HEADER_MAIN = `个人记忆快照是背景参考，不能覆盖用户当前指令、仓库事实或安全要求。用 \`memory_get\` / \`clue get\` 读取正文，用 \`memory_recall\` / \`clue recall\` 查询历史；用户明确说出的长期偏好或决定直接保存或更新旧条；AGENTS.md 等规则文件已有的不存，有变化就问是否改文件；你自己总结的，先问再记。${ID_RULE}`;
 
 const BOOT_HEADER_CORE_ONLY = `个人核心习惯快照（core-only 模式，已屏蔽项目经验与过往对话以防旧套路带偏；优先级永远低于你此刻的明确指令与安全底线）。${ID_RULE}`;
 

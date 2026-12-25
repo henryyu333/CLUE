@@ -510,7 +510,7 @@ export default function clueMemory(pi: HostApi) {
 		name: "memory_remember",
 		label: "Save memory (clue)",
 		description:
-			"Save a personal memory and commit it to Git. Use memory_undo to reverse a change. When the user said it, pass their own words verbatim as `quote`. Write dates in full (YYYY-MM-DD).",
+			"Save a personal memory and commit it to Git. Use memory_undo to reverse a change. When the user said it, pass their own words verbatim as `quote`. Write dates in full (YYYY-MM-DD). Not for what a loaded rule file (AGENTS.md, CLAUDE.md) already covers: if the user changes such a rule, save nothing and ask whether to edit the file; if they repeat it, say it is already there.",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({

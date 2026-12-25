@@ -261,7 +261,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 		{
 			name: "memory_remember",
 			description:
-				"Save a personal memory and commit it to Git. Use memory_undo or memory_forget to reverse a change.",
+				"Save a personal memory and commit it to Git. Use memory_undo or memory_forget to reverse a change. Not for what a loaded rule file (AGENTS.md, CLAUDE.md) already covers: if the user changes such a rule, save nothing and ask whether to edit the file; if they repeat it, say it is already there.",
 			annotations: WRITE_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
