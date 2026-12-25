@@ -63,7 +63,8 @@ function hasGlobMagic(pattern: string): boolean {
 	return /[*?[\]{}]/.test(pattern);
 }
 
-function expandPattern(pattern: string, homeDir: string, format: "markdown-turns" | "jsonl"): string[] {
+/** Files matching a path, directory or glob; `~/` and relative patterns start at the home directory. */
+export function expandPattern(pattern: string, homeDir: string, format: "markdown-turns" | "jsonl"): string[] {
 	const expandedHome = expandHome(pattern, homeDir);
 	if (!expandedHome) return [];
 	const expanded =

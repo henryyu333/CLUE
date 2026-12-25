@@ -1,4 +1,5 @@
 import type { Memory } from "./memory-store.ts";
+import type { RulePassage } from "./rule-files.ts";
 import { fingerprintText, tokenizeTextForIndex } from "./text.ts";
 
 /** Below this, two entries share vocabulary rather than a subject. */
@@ -29,10 +30,11 @@ export interface LeftAlone {
 export const isIdGroups = (value: unknown): value is number[][] =>
 	Array.isArray(value) && value.every(g => Array.isArray(g) && g.length > 1 && g.every(id => Number.isInteger(id) && id > 0));
 
-type Subject = Pick<Memory, "id" | "scope" | "title" | "body" | "tags" | "updated_at">;
+type Wording = Pick<Memory, "title" | "body" | "tags">;
+type Subject = Wording & Pick<Memory, "id" | "scope" | "updated_at">;
 type Vector = Map<string, number>;
 
-function termWeights(m: Subject): Vector {
+function termWeights(m: Wording): Vector {
 	const out: Vector = new Map();
 	const add = (term: string, weight: number): void => {
 		if ((out.get(term) ?? 0) < weight) out.set(term, weight);
@@ -46,7 +48,7 @@ function termWeights(m: Subject): Vector {
 }
 
 /** Unit vectors in which a term counts for more the fewer entries use it. */
-function buildVectors(rows: readonly Subject[]): Vector[] {
+function buildVectors(rows: readonly Wording[]): Vector[] {
 	const weights = rows.map(termWeights);
 	const usedBy = new Map<string, number>();
 	for (const w of weights) for (const term of w.keys()) usedBy.set(term, (usedBy.get(term) ?? 0) + 1);
@@ -83,6 +85,33 @@ export function findRelated(active: readonly Subject[], target: Subject, limit =
 		.filter(r => r.similarity >= MIN_SIMILARITY_ON_SAVE)
 		.sort((a, b) => b.similarity - a.similarity)
 		.slice(0, limit);
+}
+
+export interface RelatedRule {
+	id: number;
+	path: string;
+	line: number;
+	/** The sentence that matched. */
+	text: string;
+	similarity: number;
+}
+
+/** For each entry, the sentence in the rule files closest to it, if any is close. Leads for a review, not findings. */
+export function findRelatedRules(entries: readonly Subject[], passages: readonly RulePassage[]): RelatedRule[] {
+	if (passages.length === 0) return [];
+	const vectors = buildVectors([...entries, ...passages.map(p => ({ title: "", body: p.text, tags: [] }))]);
+	const rules = vectors.slice(entries.length);
+	const out: RelatedRule[] = [];
+	entries.forEach((m, i) => {
+		let best = -1;
+		let similarity = MIN_SIMILARITY;
+		rules.forEach((rule, k) => {
+			const s = cosine(vectors[i]!, rule);
+			if (s >= similarity) [best, similarity] = [k, s];
+		});
+		if (best >= 0) out.push({ id: m.id, ...passages[best]!, similarity: Number(similarity.toFixed(2)) });
+	});
+	return out.sort((a, b) => b.similarity - a.similarity);
 }
 
 /**

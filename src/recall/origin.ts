@@ -3,7 +3,7 @@ import { traceSessionKey } from "../core/boot-record.ts";
 import { queryMemoryCommits } from "../core/git.ts";
 import { isMergedEntry, readMemories } from "../core/memory-store.ts";
 import type { SqlDatabase } from "../core/sqlite.ts";
-import { openRecallDbForRead } from "./db.ts";
+import { openRecallDbForRead, withdrawnMessageIds } from "./db.ts";
 
 /** Which conversation a memory was written in, taken from the commit that wrote it. */
 export interface MemoryOrigin {
@@ -64,9 +64,43 @@ function writesById(paths: CluePaths): Map<number, Write> {
 	return out;
 }
 
+export interface MemoryQuote {
+	text: string;
+	savedAt: string;
+}
+
 /** The user's own words saved with each memory. */
-export function listMemoryQuotes(paths: CluePaths): Map<number, string> {
-	return new Map([...writesById(paths)].flatMap(([id, w]) => (w.quote ? [[id, w.quote] as const] : [])));
+export function listMemoryQuotes(paths: CluePaths): Map<number, MemoryQuote> {
+	return new Map([...writesById(paths)].flatMap(([id, w]) => (w.quote ? [[id, { text: w.quote, savedAt: w.recordedAt }] as const] : [])));
+}
+
+export interface QuoteProblem {
+	id: number;
+	/** withdrawn: said only in a message the user took back. missing: not found word for word in the conversation. */
+	problem: "withdrawn" | "missing";
+}
+
+/** Saved quotes that the conversation they came from does not back up. */
+export function findQuoteProblems(paths: CluePaths, ids: ReadonlySet<number>): QuoteProblem[] {
+	const db = openRecallDbForRead(paths.recallDbPath);
+	if (!db) return [];
+	try {
+		const sessionOf = db.query<{ updated_at: string }>("SELECT updated_at FROM sessions WHERE id = ?");
+		const out: QuoteProblem[] = [];
+		for (const [id, w] of writesById(paths)) {
+			if (!w.quote || !ids.has(id)) continue;
+			const session = sessionOf.get(w.session);
+			// The index may not have reached the message yet.
+			if (!session || Date.parse(session.updated_at) < Date.parse(w.recordedAt)) continue;
+			const wanted = squash(w.quote);
+			const hits = userMessages(db, w.session).filter(m => squash(m.content).includes(wanted));
+			if (hits.some(m => !m.withdrawn)) continue;
+			out.push({ id, problem: hits.length > 0 ? "withdrawn" : "missing" });
+		}
+		return out.sort((a, b) => a.id - b.id);
+	} finally {
+		db.close();
+	}
 }
 
 function toOrigin(w: Write, session: { id: string; project: string }): MemoryOrigin {
@@ -98,15 +132,21 @@ export function listMemoryOrigins(paths: CluePaths): Map<number, MemoryOrigin> {
 
 const squash = (text: string): string => text.normalize("NFKC").replace(/\s+/g, "");
 
+/** What the user said in a session, newest first. */
+function userMessages(db: SqlDatabase, sessionId: string): Array<{ seq: number; ts: string; content: string; withdrawn: boolean }> {
+	const withdrawn = withdrawnMessageIds(db, sessionId);
+	return db
+		.query<{ id: number; seq: number; ts: string; content: string }>(
+			"SELECT id, seq, ts, content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY seq DESC",
+		)
+		.all(sessionId)
+		.map(({ id, ...m }) => ({ ...m, withdrawn: withdrawn.has(id) }));
+}
+
 function locate(db: SqlDatabase, sessionId: string, w: Write): { status: "quote" | "moment" | "session"; seq: number | null } {
 	const recordedMs = Date.parse(w.recordedAt);
 	// Commit times have whole-second precision, so allow the message to land within the same second.
-	const said = db
-		.query<{ seq: number; ts: string; content: string }>(
-			"SELECT seq, ts, content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY seq DESC",
-		)
-		.all(sessionId)
-		.filter(m => !m.ts || Date.parse(m.ts) < recordedMs + 1000);
+	const said = userMessages(db, sessionId).filter(m => !m.withdrawn && (!m.ts || Date.parse(m.ts) < recordedMs + 1000));
 	if (w.quote) {
 		const wanted = squash(w.quote);
 		const hit = said.find(m => squash(m.content).includes(wanted));

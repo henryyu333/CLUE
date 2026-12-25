@@ -1,6 +1,6 @@
 import { observedSessions } from "../recall/evidence.ts";
 import { findRecurringProblems, formatRecurringProblems, type RecurringProblem } from "../recall/recurrence.ts";
-import { listMemoryOrigins, listMemoryQuotes } from "../recall/origin.ts";
+import { findQuoteProblems, listMemoryOrigins, listMemoryQuotes, type QuoteProblem } from "../recall/origin.ts";
 import { getRecentUnreviewedSessions, type RecentSessionAnchor } from "../recall/store.ts";
 import { formatProjectBrief, readBriefStore } from "./brief.ts";
 import type { ClueConfig, CluePaths, InvokerInfo } from "./config.ts";
@@ -20,7 +20,8 @@ import {
 	type MemoryBatchResult,
 	type MemoryWithStats,
 } from "./memory.ts";
-import { groupRelated, type RelatedGroup } from "./related.ts";
+import { findRelatedRules, groupRelated, type RelatedGroup, type RelatedRule } from "./related.ts";
+import { listRuleFiles, readRulePassages, type RuleFileList } from "./rule-files.ts";
 import { completeTitle, isCurrentProjectAlias, localDay, normalizeForMatch } from "./text.ts";
 import { REVIEW_SIGNAL_LABEL, type ReviewSignal } from "./review-signals.ts";
 
@@ -58,6 +59,10 @@ export interface DreamPlan extends TidyPlan {
 	evidenceWarnings: string[];
 	/** Entries that may repeat or contradict each other, for the user to decide on; excluded from `actions`. */
 	relatedGroups: RelatedGroup[];
+	/** Files with the user's standing rules, for the model to compare with the entries; clue never edits them. */
+	rules: RuleFileList & { related: RelatedRule[] };
+	/** Saved quotes that their conversation does not back up. */
+	quoteProblems: QuoteProblem[];
 	/** When the entries were read; pass it back as a merge's `asOf`. */
 	readAt: string;
 }
@@ -70,17 +75,21 @@ const inReach = (opts: { projectKey?: string | null; allProjects?: boolean }) =>
 export function buildDreamPlan(
 	config: ClueConfig,
 	paths: CluePaths,
-	opts: HealthEvaluateOptions & { allProjects?: boolean } = {},
+	opts: HealthEvaluateOptions & { allProjects?: boolean; homeDir?: string } = {},
 ): DreamPlan {
 	const readAt = new Date().toISOString();
 	const active = listActiveMemories(paths);
 	const plan = buildTidyPlan(config, paths, opts, active);
-	const relatedGroups = groupRelated(active.filter(inReach(opts)), readClueMeta(paths).leftAlone);
+	const reachable = active.filter(inReach(opts));
+	const relatedGroups = groupRelated(reachable, readClueMeta(paths).leftAlone);
+	const ruleFiles = listRuleFiles(config.ruleFiles, opts.cwd, opts.homeDir);
+	const rules = { ...ruleFiles, related: findRelatedRules(reachable, readRulePassages(ruleFiles.files)) };
+	const quoteProblems = findQuoteProblems(paths, new Set(reachable.map(m => m.id)));
 	const evidenceWarnings: string[] = [];
 	const sessions = observedSessions(paths.recallDbPath, {
 		project: opts.projectKey ?? null, allProjects: opts.allProjects,
 	}, evidenceWarnings);
-	return { ...plan, recurringProblems: findRecurringProblems(sessions, active), evidenceWarnings, relatedGroups, readAt };
+	return { ...plan, recurringProblems: findRecurringProblems(sessions, active), evidenceWarnings, relatedGroups, rules, quoteProblems, readAt };
 }
 
 export function formatDreamJson({ health, ...plan }: DreamPlan): string {
@@ -275,6 +284,33 @@ function shortExcerpt(text: string, maxLen: number): string {
 	return chars.length <= maxLen ? flat : `${chars.slice(0, maxLen).join("")}…`;
 }
 
+const RELATED_RULES_SHOWN = 30;
+const RULE_EXCERPT_CHARS = 60;
+
+/** Mostly where to look: the files can be long, so the model reads them itself. */
+function formatRuleReview({ files, problems, related }: DreamPlan["rules"], byId: ReadonlyMap<number, MemoryWithStats>): string[] {
+	if (files.length === 0 && problems.length === 0) return [];
+	const out = ["", `--- 规则文件（${files.length} 个） ---`];
+	if (files.length > 0) {
+		out.push(
+			"每个文件都要读，不只是下面“用词相近的位置”提到的几个：说法矛盾的条目往往用词不同，不会出现在那里。",
+			"读完后逐条过一遍本方案里的偏好和决定（包括下一节只有标题的）：同一件事在规则里有写法的，先展开记忆正文，再逐项比较什么时候做、谁来决定、允许不允许、有没有例外。只要有一项不同就是矛盾，不要因为大意相近就当成一致；例如“提交前”和“发布前”是两个不同的时点。",
+			"只有记忆里的每个时点、条件和例外都能在规则里找到，才算重复、才能推荐归档；差一项就列出两边原句，写明差在哪里，让用户选以哪边为准。",
+			"只向用户报告两种情况：说法矛盾，或记忆只是重复了规则。每处写明两边各怎么说、日期和依据，并推荐一种处理：改规则文件、改记忆、归档记忆。用户选定后才动手；规则文件由你编辑，clue 不改。",
+			"适用范围不同（例如某个项目的例外）不算矛盾。判断以哪边为准时，先看范围更窄的，范围相同再看用户较近的原话。当前工具读不了本地文件时，告诉用户这一步没有做。",
+			...files.map(f => `- ${f.path}（${(f.bytes / 1024).toFixed(1)} KB）`),
+		);
+	}
+	out.push(...problems.map(p => `- ⚠️ ${p}`));
+	if (related.length > 0) {
+		out.push(
+			"用词相近的位置，逐对比较（只列出最接近的一句，同一段的上下文也要看；换了说法的不会列在这里）。每一对都要有结论，没有问题的在汇报里用一句话列出编号：",
+			...related.slice(0, RELATED_RULES_SHOWN).map(r => `- #${r.id} ${byId.get(r.id)!.title} ↔ ${r.path}:${r.line}「${shortExcerpt(r.text, RULE_EXCERPT_CHARS)}」`),
+		);
+	}
+	return out;
+}
+
 /**
  * Build a lean, incremental "Dream" verification packet (zero extra LLM calls — feeds high-signal
  * structural deltas directly to the active host model):
@@ -284,7 +320,7 @@ function shortExcerpt(text: string, maxLen: number): string {
 export function buildDreamPacket(
 	config: ClueConfig,
 	paths: CluePaths,
-	opts: { full?: boolean; cwd?: string; projectKey?: string | null; allProjects?: boolean } = {},
+	opts: { full?: boolean; cwd?: string; projectKey?: string | null; allProjects?: boolean; homeDir?: string } = {},
 ): string {
 	const plan = buildDreamPlan(config, paths, opts);
 	const health = plan.health;
@@ -295,8 +331,12 @@ export function buildDreamPacket(
 	const globalPart = partitionBootMemories(config, paths, null);
 	const unreviewed = plan.unreviewedSessions;
 
+	const ruleCount = plan.rules.files.length;
 	const out: string[] = [
 		"=== CLUE 记忆增量体检包（含可执行整理方案） ===",
+		...(ruleCount > 0
+			? [`⚠️ 汇报之前必须先做：把「规则文件」一节列出的 ${ruleCount} 个文件逐个从头读到尾，再与记忆对照。没有全部读完，就在汇报里写明哪些没读，不能说“没有发现矛盾”。`]
+			: []),
 		"整理方案应由用户确认后再执行。向用户汇报时先说需要他判断的（相关记忆里的合并与矛盾、偏好变化），再用一句话带过小修。",
 		`活跃记忆：${m.totalActive} 条（偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived}）`,
 		`置顶核心预算：${globalPart.pinnedCharsUsed}/${config.limits.bootCoreChars} 字${globalPart.pinnedOverflow > 0 ? `（⚠️ ${globalPart.pinnedOverflow} 条置顶被挤出 CORE，建议把工作流细节请出核心区，并列清单供用户手动 unpin/精简）` : "（正常）"}`,
@@ -329,11 +369,13 @@ export function buildDreamPacket(
 				out.push(
 					`- ${r.pinned ? "📌 " : ""}#${id} [${MEMORY_KIND_LABEL[r.kind]} · ${r.scope} · ${localDay(r.updated_at)}] ${r.title}`,
 					`    ${r.body}${r.boundary ? `（边界：${r.boundary}）` : ""}`,
-					`    依据：${quote ? `用户原话「${quote}」` : [r.source, r.evidence].filter(Boolean).join("；") || "没有记录"}`,
+					`    依据：${quote ? `用户原话「${quote.text}」` : [r.source, r.evidence].filter(Boolean).join("；") || "没有记录"}`,
 				);
 			}
 		});
 	}
+
+	out.push(...formatRuleReview(plan.rules, byId));
 
 	const grouped = new Set(shownGroups.flatMap(g => g.ids));
 	const others = active.filter(
@@ -344,6 +386,16 @@ export function buildDreamPacket(
 			"",
 			"--- 其余偏好与决定（只有标题；看出互相矛盾或已经过时的，先展开正文再判断） ---",
 			...others.map(r => `- #${r.id} [${r.scope} · ${localDay(r.updated_at)}] ${r.title}`),
+		);
+	}
+
+	if (plan.quoteProblems.length > 0) {
+		out.push(
+			"",
+			`--- 保存的用户原话与来源对话对不上（${plan.quoteProblems.length} 条；用 \`clue source <编号>\` 核对，确有出入再告诉用户） ---`,
+			...plan.quoteProblems.map(
+				p => `- #${p.id} ${byId.get(p.id)!.title}：${p.problem === "withdrawn" ? "这句话只出现在用户已撤回的消息里" : "对话里没有逐字相同的句子"}`,
+			),
 		);
 	}
 

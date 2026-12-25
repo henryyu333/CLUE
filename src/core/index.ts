@@ -16,6 +16,7 @@ export * from "./export.ts";
 export * from "./bundle.ts";
 export * from "./intent.ts";
 export * from "./related.ts";
+export * from "./rule-files.ts";
 export * from "./health.ts";
 export * from "./hooks.ts";
 export * from "./boot-record.ts";

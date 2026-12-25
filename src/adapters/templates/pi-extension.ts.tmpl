@@ -14,6 +14,7 @@ import {
 	executeDreamPlan,
 	formatDreamJson,
 	formatMemoryList,
+	formatMemorySearch,
 	formatProjectBrief,
 	formatSessionTrace,
 	getHeadSha,
@@ -37,6 +38,7 @@ import {
 	resolveProjectKey,
 	resolveScope,
 	searchMemories,
+	unmatchedTerms,
 	setMemoryArchived,
 	skippedBriefSlots,
 	undoMemoryCommit,
@@ -50,6 +52,7 @@ import {
 import {
 	answerRecall,
 	identifyPrompt,
+	listMemoryQuotes,
 	noteWorkerSession,
 	showCurrentSession,
 	type RecallHarness,
@@ -330,7 +333,7 @@ export default function clueMemory(pi: HostApi) {
 		async execute(_id: string, params: { ids: number[] }, _s: unknown, _u: unknown, ctx: HostContext) {
 			const rows = getMemoriesByIds(paths, params.ids, true, traceSessionKey(HARNESS, sessionId(ctx)));
 			for (const r of rows) viewed.add(`mem:${r.id}`);
-			return { content: [{ type: "text", text: rows.length ? formatMemoryList(rows) : "未找到对应编号的记忆。" }] };
+			return { content: [{ type: "text", text: rows.length ? formatMemoryList(rows, listMemoryQuotes(paths)) : "未找到对应编号的记忆。" }] };
 		},
 	});
 
@@ -367,7 +370,7 @@ export default function clueMemory(pi: HostApi) {
 				synonyms: config.synonyms,
 			});
 			for (const r of rows) viewed.add(`mem:${r.id}`);
-			return { content: [{ type: "text", text: rows.length ? formatMemoryList(rows) : "未检索到匹配的记忆。" }] };
+			return { content: [{ type: "text", text: formatMemorySearch(rows, listMemoryQuotes(paths), unmatchedTerms(params.query, rows, config.synonyms)) }] };
 		},
 	});
 

@@ -25,6 +25,7 @@ import {
 	formatClaudeHookOutput,
 	formatDreamJson,
 	formatMemoryList,
+	formatMemorySearch,
 	formatProjectBrief,
 	formatSessionTrace,
 	getMemoriesByIds,
@@ -59,6 +60,7 @@ import {
 	resolveScope,
 	restoreTruthFiles,
 	searchMemories,
+	unmatchedTerms,
 	setMemoryArchived,
 	setMemoryPinned,
 	skippedBriefSlots,
@@ -86,6 +88,7 @@ import {
 	noteWorkerSession,
 	recallIndexOptions,
 	recallSessions,
+	listMemoryQuotes,
 	readMemorySource,
 	showSessionWindow,
 	type RecallHarness,
@@ -118,7 +121,7 @@ import { runMcpStdioServer } from "./mcp/server.ts";
 const VERSION = packageJson.version;
 
 /** Capabilities other programs can check before calling newer commands. */
-const FEATURES = ["changes", "source", "undo-commit", "if-updated-at", "retitle", "dream-if-updated-at", "merge"] as const;
+const FEATURES = ["changes", "source", "undo-commit", "if-updated-at", "retitle", "dream-if-updated-at", "merge", "dream-rules"] as const;
 
 const PURE_BOOLEAN_FLAGS = new Set([
 	"version",
@@ -994,7 +997,7 @@ async function main(): Promise<void> {
 				);
 				return;
 			}
-			console.log(formatMemoryList(items));
+			console.log(formatMemoryList(items, listMemoryQuotes(paths)));
 			return;
 		}
 
@@ -1009,7 +1012,7 @@ async function main(): Promise<void> {
 				console.log(JSON.stringify({ schemaVersion: 2, memories: items }, null, 2));
 				return;
 			}
-			console.log(items.length > 0 ? formatMemoryList(items) : "未找到对应编号的记忆。");
+			console.log(items.length > 0 ? formatMemoryList(items, listMemoryQuotes(paths)) : "未找到对应编号的记忆。");
 			return;
 		}
 
@@ -1031,11 +1034,12 @@ async function main(): Promise<void> {
 				session: traceSessionKey(invoker.harness, invoker.session),
 				synonyms: config.synonyms,
 			});
+			const unmatched = unmatchedTerms(query, items, config.synonyms);
 			if (json) {
-				console.log(JSON.stringify({ schemaVersion: 2, query, scope, memories: items }, null, 2));
+				console.log(JSON.stringify({ schemaVersion: 2, query, scope, memories: items, unmatched }, null, 2));
 				return;
 			}
-			console.log(items.length > 0 ? formatMemoryList(items) : "未检索到匹配的记忆（可换近义词用 | 分隔重试）。");
+			console.log(formatMemorySearch(items, listMemoryQuotes(paths), unmatched));
 			return;
 		}
 
@@ -1311,6 +1315,7 @@ async function main(): Promise<void> {
 			const summary = indexRecallSessions(paths.recallDbPath, {
 				harness: getFlagStr(flags, "harness")?.toLowerCase() as RecallHarness | undefined,
 				rebuild: getFlagBool(flags, "rebuild"),
+				findWithdrawn: true,
 				...recallIndexOptions(config, paths),
 			});
 			if (json) {

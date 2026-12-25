@@ -15,6 +15,7 @@ import {
 	evaluateMemoryHealth,
 	executeDreamPlan,
 	formatMemoryList,
+	formatMemorySearch,
 	formatProjectBrief,
 	formatSessionTrace,
 	getMemoriesByIds,
@@ -35,6 +36,7 @@ import {
 	resolveProjectIdentity,
 	resolveScope,
 	searchMemories,
+	unmatchedTerms,
 	setMemoryArchived,
 	skippedBriefSlots,
 	undoMemoryCommit,
@@ -48,7 +50,7 @@ import {
 	type MemoryBatchOperation,
 	type MemoryKind,
 } from "../core/index.ts";
-import { answerRecall, showCurrentSession } from "../recall/index.ts";
+import { answerRecall, listMemoryQuotes, showCurrentSession } from "../recall/index.ts";
 
 export interface McpRuntimeContext {
 	version: string;
@@ -455,7 +457,7 @@ const HOOK_INSTRUCTIONS =
 const CLEAN_INSTRUCTIONS =
 	"clue memory is in clean mode: no personal memories are injected or auto-loaded. Memory tools remain available only on explicit user request.";
 const MCP_RULES =
-	"clue personal memory is available here. Use memory_get <id> to expand a memory, memory_search to search preferences/decisions/pitfalls, and memory_recall / memory_show to search past conversations. When the user states a lasting preference or decision, save it directly, updating an existing memory if there is one. For conclusions you draw yourself, ask in one line first.";
+	"clue personal memory is available here. Use memory_get <id> to expand a memory, memory_search to search preferences/decisions/pitfalls, and memory_recall / memory_show to search past conversations. Save or update lasting preferences and decisions the user states; if one changes a rule file (AGENTS.md), ask to edit it instead. Ask before saving your own conclusions.";
 
 function truncateInstructions(text: string, maxLength: number): string {
 	if (text.length <= maxLength) return text;
@@ -535,7 +537,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			if (rawIds.length === 0) return toolText("请提供有效的记忆编号数组 ids（例如 [12, 32]）。", true);
 			const rows = getMemoriesByIds(paths, rawIds, true, traceSession);
 			if (rows.length === 0) return toolText(`未找到编号 ${rawIds.map(id => `#${id}`).join(" ")} 对应的记忆。`);
-			return toolText(formatMemoryList(rows));
+			return toolText(formatMemoryList(rows, listMemoryQuotes(paths)));
 		}
 
 		case "memory_search": {
@@ -558,7 +560,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				session: traceSession,
 				synonyms: config.synonyms,
 			});
-			return toolText(hits.length > 0 ? formatMemoryList(hits) : "未检索到匹配的记忆（可换近义词用 | 分隔重试）。");
+			return toolText(formatMemorySearch(hits, listMemoryQuotes(paths), unmatchedTerms(query, hits, config.synonyms)));
 		}
 
 		case "memory_trace": {

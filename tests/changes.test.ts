@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
 	atomicWriteFileSync,
 	buildDreamPacket,
@@ -12,11 +12,16 @@ import {
 	ensureClueStorage,
 	executeDreamPlan,
 	findRelated,
+	formatMemoryList,
+	formatMemorySearch,
 	groupRelated,
 	listMemoryChanges,
 	loadClueConfig,
 	markDreamDone,
 	readMemories,
+	searchMemories,
+	splitRulePassages,
+	unmatchedTerms,
 	rememberMemory,
 	setMemoryArchived,
 	setMemoryPinned,
@@ -28,7 +33,7 @@ import {
 	type MemoryBatchOperation,
 	type RememberInput,
 } from "../src/core/index.ts";
-import { insertMessageWithChunks, listMemoryOrigins, openRecallDb, readMemorySource, stampSourceKey } from "../src/recall/index.ts";
+import { insertMessageWithChunks, listMemoryOrigins, listMemoryQuotes, openRecallDb, readMemorySource, stampSourceKey } from "../src/recall/index.ts";
 
 const A = { harness: "omp", session: "sess-a" };
 const B = { harness: "claude", session: "sess-b" };
@@ -52,14 +57,15 @@ function remember(input: Partial<RememberInput>, invoker = A, defaultScope: stri
 const undo = (targetSha: string) => undoMemoryCommit(paths.home, { targetSha, restoreReadOnly: config.readOnlyGuard });
 const titleOf = (id: number) => readMemories(paths).find(m => m.id === id)?.title;
 
-function addSession(id: string, project: string, messages: Array<[role: string, ts: string, content: string]>): void {
+function addSession(id: string, project: string, messages: Array<[role: string, ts: string, content: string, withdrawn?: boolean]>): void {
 	const db = openRecallDb(paths.recallDbPath);
 	try {
 		db.query(
 			`INSERT INTO sessions (id, source_key, harness, project, cwd, title, source_path, started_at, updated_at, msg_count)
 			 VALUES (?, ?, ?, ?, '', '', '', '', '', ?)`,
 		).run(id, stampSourceKey(id), id.split(":")[0]!, project, messages.length);
-		messages.forEach(([role, ts, content], i) => insertMessageWithChunks(db, id, i + 1, role, ts, content));
+		messages.forEach(([role, ts, content, withdrawn], i) => insertMessageWithChunks(db, id, i + 1, role, ts, content, withdrawn));
+		db.query("UPDATE sessions SET updated_at = (SELECT MAX(ts) FROM messages WHERE session_id = ?) WHERE id = ?").run(id, id);
 	} finally {
 		db.close();
 	}
@@ -201,6 +207,35 @@ describe("memory source", () => {
 		const invented = remember({ title: "编出来的原话", body: "另一条。", quote: "用户没说过这句" });
 		expect(readMemorySource(paths, plain.id)).toMatchObject({ status: "moment", anchorSeq: 2 });
 		expect(readMemorySource(paths, invented.id)).toMatchObject({ status: "moment", anchorSeq: 2 });
+	});
+
+	test("a message the user took back is not a source, and quotes nobody said are pointed out", () => {
+		addSession("omp:sess-a", "alpha", [
+			["user", at(-30), "备份每天跑一次", true],
+			["user", at(-29), "备份多久跑一次我还没想好"],
+			["assistant", at(5), "好"],
+		]);
+		const taken = remember({ title: "备份频率", body: "每天。", quote: "备份每天跑一次" });
+		const said = remember({ title: "备份待定", body: "还没定。", quote: "我还没想好" });
+		const tidied = remember({ title: "改过字的原话", body: "另一条。", quote: "备份多久跑一次，我没想好" });
+		expect(readMemorySource(paths, taken.id)).toMatchObject({ status: "moment", anchorSeq: 2 });
+		expect(buildDreamPlan(config, paths, { homeDir: dir }).quoteProblems).toEqual([
+			{ id: taken.id, problem: "withdrawn" },
+			{ id: tidied.id, problem: "missing" },
+		]);
+		expect(buildDreamPacket(config, paths, { homeDir: dir })).toContain(`#${taken.id} 备份频率：这句话只出现在用户已撤回的消息里`);
+		expect(readMemorySource(paths, said.id)).toMatchObject({ status: "quote", anchorSeq: 2 });
+	});
+
+	test("expanding a memory says whether the user's own words back it", () => {
+		const quoted = remember({ title: "有原话", kind: "preference", quote: "以后都用深色" });
+		remember({ title: "没有原话", body: "另一条。" });
+		remember({ title: "踩坑", body: "第三条。", kind: "pitfall" });
+		updateMemory(config, paths, { id: quoted.id, body: "默认深色。" }, { invoker: A });
+		const [a, b, c] = formatMemoryList(readMemories(paths).map(m => ({ ...m, hit_count: 0, last_hit_at: "" })), listMemoryQuotes(paths)).split("\n\n");
+		expect(a).toMatch(/依据：用户原话「以后都用深色」（\d{4}-\d{2}-\d{2}）/);
+		expect(b).toContain("依据：没有保存用户原话");
+		expect(c).not.toContain("依据");
 	});
 
 	test("later edits without a quote keep the original source; missing conversations have none", () => {
@@ -417,4 +452,69 @@ test("CLI reports failures as JSON and exposes the store location", () => {
 	const none = spawn(["dream", "--apply", "--stdin", "--json"], '{"operations":[]}');
 	expect([none.status, JSON.parse(none.stdout).applied]).toEqual([0, 0]);
 	expect(titleOf(cut.id)).toBe("会被补全的…");
+});
+
+describe("search terms without a match", () => {
+	const ask = (query: string) => {
+		const hits = searchMemories(paths, { query, recordUsage: false });
+		return formatMemorySearch(hits, new Map(), unmatchedTerms(query, hits));
+	};
+
+	test("a hit on one stray word is reported; a covered alternative is not", () => {
+		remember({ title: "相册应用的定价", body: "一次买断，不做订阅。" });
+		remember({ title: "相册应用用 SQLite", body: "本地存储。" });
+		expect(ask("相册 值多少钱")).toMatch(/^⚠️ 没有匹配到：「值多少钱」/);
+		expect(ask("相册 值多少钱 | 定价")).toMatch(/^#/);
+		expect(ask("SQLite 本地存储")).toMatch(/^#/);
+		expect(ask("完全无关的词语")).toMatch(/^未检索到匹配的记忆/);
+	});
+});
+
+describe("rule files", () => {
+	const write = (rel: string, text: string) => {
+		const path = join(dir, rel);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, text);
+		return path;
+	};
+	const git = (cwd: string, ...args: string[]) =>
+		execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { stdio: "ignore" });
+
+	test("without any rule file the plan has no such section", () => {
+		remember({});
+		const opts = { homeDir: join(dir, "home"), cwd: dir };
+		expect(buildDreamPlan(config, paths, opts).rules).toEqual({ files: [], problems: [], related: [] });
+		expect(buildDreamPacket(config, paths, opts)).not.toContain("规则文件");
+	});
+
+	test("lists shared, project and configured files once, and says which configured ones are missing", () => {
+		const shared = write("home/.agents/AGENTS.md", "- 回复用中文，先给结论再补依据。\n");
+		mkdirSync(join(dir, "home/.claude"), { recursive: true });
+		symlinkSync(shared, join(dir, "home/.claude/CLAUDE.md"));
+		const project = write("work/app/AGENTS.md", "- 提交前运行类型检查。\n");
+		git(join(dir, "work/app"), "init", "-q");
+		git(join(dir, "work/app"), "commit", "-q", "--allow-empty", "-m", "init");
+		// Ignored notes exist only in the main checkout, yet belong to every worktree.
+		const notes = write("work/app/notes/process.md", "- 发布前先备份数据库，再通知值班的人。\n");
+		git(join(dir, "work/app"), "worktree", "add", "-q", join(dir, "work/app-fix"));
+		const flows = [write("home/flow/a.md", "- 审查只看高风险改动。\n"), write("home/flow/b.md", "- 合并前跑一次全套。\n")];
+		writeFileSync(join(dir, "clue.config.json"), JSON.stringify({ ruleFiles: ["~/flow/*.md", "notes/process.md", "~/gone.md", "docs/none.md"] }));
+		config = loadClueConfig(dir);
+		const m = remember({ title: "发布前先备份数据库", body: "备份完再通知值班的人。" });
+
+		const { rules } = buildDreamPlan(config, paths, { homeDir: join(dir, "home"), cwd: join(dir, "work/app-fix"), projectKey: "alpha" });
+		expect(rules.files.map(f => realpathSync(f.path))).toEqual([shared, project, ...flows, notes].map(p => realpathSync(p)));
+		expect(rules.problems).toEqual(["~/gone.md：没有找到"]);
+		expect(rules.related.map(r => [r.id, realpathSync(r.path), r.line])).toEqual([[m.id, realpathSync(notes), 1]]);
+	});
+
+	test("rules are compared sentence by sentence, wrapped lines joined and templates in code blocks included", () => {
+		const text = "# 标题在这里不算一条规则\n\n- 第一条规则写得很长，\n  换行后还是同一条。短句。\n- 前一句讲的是备份怎么做。后一句讲的是发布前要做什么。\n\n```md\n模板里的要求也是一条规则。\n```\n";
+		expect(splitRulePassages("r.md", text).map(p => [p.line, p.text])).toEqual([
+			[3, "- 第一条规则写得很长， 换行后还是同一条。短句。"],
+			[5, "- 前一句讲的是备份怎么做。"],
+			[5, "后一句讲的是发布前要做什么。"],
+			[8, "模板里的要求也是一条规则。"],
+		]);
+	});
 });

@@ -38,7 +38,7 @@ clue uninstall <target|--all> [--dry-run]
 
 ### Saving and tidying
 
-When you state something lasting, such as “from now on, always…”, your AI saves it directly. For conclusions it draws itself, it asks you first. Every save can be undone.
+When you state something lasting, such as “from now on, always…”, your AI saves it directly. For conclusions it draws itself, it asks you first. If what you say would change a rule file such as `AGENTS.md`, it asks whether to edit that file instead of saving a second copy. Every save can be undone.
 
 When memories have piled up, CLUE shows a one-line reminder, at most once a day. Say “整理记忆” or run `clue dream` to see the plan; nothing changes until you confirm. The reminder appears after 15 changes or 14 days; change `limits.dreamMaxWrites` and `limits.dreamMaxDays` in `clue.config.json` to adjust that. OMP, Pi, Claude Code and Codex show it directly; in other tools your AI passes it on.
 
@@ -49,6 +49,10 @@ CLUE tells you the same way when something is wrong: a memory file is damaged or
 Use a direct request such as “Remember…” or “clue dream” for a memory action prompt. Startup omits brief fields owned by a project workflow. When Clue can identify the current session and question, recall skips that question; `clue show` still includes it. Other hits from the same conversation are labelled `当前会话` (current session).
 
 Sessions that ran with `CLUE_ROLE=worker` are labelled `派工任务` (delegated task) and rank below your own conversations; they are never hidden. To recognize older delegated sessions, list fixed phrases from their opening message in `recall.dispatchedMarkers` in `clue.config.json`, for example `["You are a read-only reviewer"]`.
+
+Messages you rewrote or took back in OMP and Pi are labelled `已撤回` (withdrawn). They rank below the rewritten message and never count as your own words. The first `clue setup` after upgrading labels older conversations too.
+
+Memories are searched by wording. When some of your terms match nothing, the result names them first, so the AI tries synonyms.
 
 ### File history
 
@@ -68,13 +72,25 @@ Say “整理记忆” (tidy up memories) or run `clue dream`. The plan starts w
 
 Entries you decide to keep as they are do not come up again until one of them changes. Entries are matched by wording, so contradictions phrased in completely different words can be missed.
 
+### Comparing memories with rule files
+
+When a rule lives both in a memory and in a rule file, changing one leaves the other out of date. The tidy plan lists your rule files; the AI reads them, points out where they contradict or repeat a memory, and recommends editing the rule file, editing the memory, or archiving it. You decide, and CLUE never edits your rule files.
+
+By default the plan covers each tool's global rules (such as `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`) and `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `QWEN.md` in the project root. Add others to `clue.config.json`:
+
+```json
+{ "ruleFiles": ["~/rules/*.md", "docs/process.md"] }
+```
+
+Relative paths start at the current project. The AI reads every listed file in full, so more files make a review cost more.
+
 Run `clue dream` in a project to review memories that may be out of date: version numbers that no longer match the project's `package.json` (version mismatch), referenced project files changed by later Git commits (implementation changed), and entries that may turn an assistant's one-off steps into standing rules (procedure to review), distinguishing procedures the user explicitly asked for from steps the assistant adopted on its own, with recall evidence. `clue status` and the memory brief show how many of each were found. These findings list reasons and evidence for review only; Clue never rewrites or archives memories based on them, and they are not part of `clue dream --apply`. Only files inside the current project are read, path traversal and symlink escapes are rejected, and recognized secrets are redacted.
 
 The tidy plan also completes titles that an older import cut short, and files memories saved under the literal scope `project` into the project they were written in.
 
 ### Sources and undo
 
-`clue source <id>` jumps to the user's own words when the assistant saved them with the memory; otherwise it shows the messages just before the memory was written. Memories whose conversation is no longer indexed, or that came from a migration bundle, have no source. `clue undo <commit>` refuses when the same memory was changed again later.
+`clue source <id>` jumps to the user's own words when the assistant saved them with the memory; otherwise it shows the messages just before the memory was written. Preferences and decisions also state their basis (`依据`) when you view them: your words with the date, or that none were saved. Memories whose conversation is no longer indexed, or that came from a migration bundle, have no source. `clue undo <commit>` refuses when the same memory was changed again later.
 
 ### Recurring errors
 
@@ -102,7 +118,7 @@ Memory lives in `~/.clue` (Windows: `%USERPROFILE%\.clue`), configurable via `CL
 | `memories.jsonl` | Preferences, decisions, pitfalls, pins, and archive | Yes |
 | `briefs.json` | 2-line project goal and checkpoint | Yes |
 | `recall.db` | Local chunked full-text conversation index and redacted tool records | No |
-| `clue.config.json` | Private config (synonyms, worktree suffixes, `recall.customSources`, `recall.dispatchedMarkers`) | No |
+| `clue.config.json` | Private config (synonyms, worktree suffixes, `ruleFiles`, `recall.customSources`, `recall.dispatchedMarkers`) | No |
 | `CORE.md` | Opt-in read-only summary generated by `clue digest` | No |
 
 - `clue pack` / `clue unpack` migrate memories and only their referenced conversation evidence across machines, with full-bundle logical undo.

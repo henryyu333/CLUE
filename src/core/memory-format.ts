@@ -1,8 +1,15 @@
 import { MEMORY_KIND_LABEL, type Memory, type MemoryKind, type MemoryWithStats } from "./memory-store.ts";
+import type { MemoryQuote } from "../recall/origin.ts";
 import type { BootRecord } from "./boot-record.ts";
 import { localDay } from "./text.ts";
 
-export function formatMemoryDetail(m: MemoryWithStats): string {
+/** Whose words an entry rests on. Pitfalls are findings, so only an existing quote is worth a line there. */
+function formatBasis(m: Memory, quote: MemoryQuote | undefined): string {
+	if (quote) return `  依据：用户原话「${quote.text}」（${localDay(quote.savedAt)}）`;
+	return m.kind === "pitfall" ? "" : "  依据：没有保存用户原话";
+}
+
+export function formatMemoryDetail(m: MemoryWithStats, quote?: MemoryQuote): string {
 	const pin = m.pinned ? "📌 " : "";
 	const arch =
 		m.status === "archived"
@@ -20,7 +27,7 @@ export function formatMemoryDetail(m: MemoryWithStats): string {
 	const expires = m.expires_at ? `  复核期：${m.expires_at.slice(0, 10)}` : "";
 	const tags = m.tags.length > 0 ? `  标签：${m.tags.join(", ")}` : "";
 	const src = m.source ? `  溯源：${m.source}` : "";
-	const meta = [saved, boundary, paths, evidence, aliases, expires, tags, src].filter(Boolean).join("\n");
+	const meta = [saved, formatBasis(m, quote), boundary, paths, evidence, aliases, expires, tags, src].filter(Boolean).join("\n");
 	return [
 		`${pin}#${m.id} [${MEMORY_KIND_LABEL[m.kind]} · ${m.scope}${arch}] ${m.title}`,
 		`  ${m.body}`,
@@ -28,9 +35,21 @@ export function formatMemoryDetail(m: MemoryWithStats): string {
 	].join("\n");
 }
 
-export function formatMemoryList(items: readonly MemoryWithStats[]): string {
+export function formatMemoryList(items: readonly MemoryWithStats[], quotes: ReadonlyMap<number, MemoryQuote>): string {
 	if (items.length === 0) return "没有匹配的记忆条目。";
-	return items.map(formatMemoryDetail).join("\n\n");
+	return items.map(m => formatMemoryDetail(m, quotes.get(m.id))).join("\n\n");
+}
+
+export function formatMemorySearch(
+	hits: readonly MemoryWithStats[],
+	quotes: ReadonlyMap<number, MemoryQuote>,
+	unmatched: readonly string[],
+): string {
+	if (hits.length === 0) return "未检索到匹配的记忆（可换近义词用 | 分隔重试）。";
+	const hint = unmatched.length > 0
+		? `⚠️ 没有匹配到：${unmatched.map(t => `「${t}」`).join("")}。下面的结果可能不相关，请换近义词用 | 分隔再搜一次。\n\n`
+		: "";
+	return hint + formatMemoryList(hits, quotes);
 }
 
 export function formatMemoryIndexLine(m: Memory): string {

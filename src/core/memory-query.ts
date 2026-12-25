@@ -478,6 +478,32 @@ export function searchMemories(paths: CluePaths, opts: SearchMemoriesOptions = {
 	return hits;
 }
 
+/** Share of a Chinese term's character pairs that has to appear for the term to count as found. */
+const FOUND_SHARE = 0.5;
+const MAX_UNMATCHED_SHOWN = 6;
+
+/**
+ * Query terms the hits do not contain, when no hit covers any `|` alternative completely. A search always returns
+ * its closest entries, so without this a query that matched on one stray word looks like a proper answer.
+ */
+export function unmatchedTerms(
+	query: string,
+	hits: readonly Memory[],
+	synonyms?: Readonly<Record<string, readonly string[]>>,
+): string[] {
+	const { groups } = parseSearchQuery(query, synonyms);
+	const texts = hits.map(m =>
+		normalizeSearchText([m.title, ...m.tags, ...(m.aliases ?? []), ...(m.paths ?? []), m.boundary ?? "", m.body].join(" ")),
+	);
+	const has = (text: string, unit: QueryTermUnit): boolean =>
+		text.includes(unit.raw.toLowerCase()) ||
+		unit.synonymTokens.some(t => text.includes(t)) ||
+		(unit.isCjk && unit.tokens.filter(t => text.includes(t)).length >= unit.tokens.length * FOUND_SHARE);
+	if (groups.some(g => texts.some(text => g.units.every(u => has(text, u))))) return [];
+	const missing = groups.flatMap(g => g.units).filter(u => !texts.some(text => has(text, u)));
+	return [...new Set(missing.map(u => u.raw))].slice(0, MAX_UNMATCHED_SHOWN);
+}
+
 function restoreVisibleLines(paths: CluePaths, boot: BootRecord) {
 	if (!boot.coreIds.length && !boot.indexIds.length) return { coreMemories: [], indexMemories: [] };
 	if (!boot.revision || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(boot.revision)) return null;

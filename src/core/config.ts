@@ -75,6 +75,8 @@ export interface ClueConfig {
 	dreamModelAllowlist: readonly string[];
 	/** Optional user-defined bilingual synonym groups for query expansion (`term -> peers`). */
 	synonyms: Readonly<Record<string, readonly string[]>>;
+	/** Further files holding the user's rules, compared with memories during `clue dream`. Relative ones belong to the project. */
+	ruleFiles: readonly string[];
 	recall: ClueRecallConfig;
 }
 
@@ -247,6 +249,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 	let projectAliases: Record<string, string> = {};
 	let dreamModelAllowlist: readonly string[] = [];
 	let synonyms: Record<string, readonly string[]> = {};
+	let ruleFiles: string[] = [];
 	let customSources: CustomRecallSource[] = [];
 	let dispatchedMarkers: string[] = [];
 
@@ -262,6 +265,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 				projectAliases: Record<string, string>;
 				dreamModelAllowlist: string[];
 				synonyms: Record<string, string[]>;
+				ruleFiles: unknown;
 				recall: { customSources?: unknown; dispatchedMarkers?: unknown };
 			}>;
 			if (raw.limits && typeof raw.limits === "object") {
@@ -318,6 +322,9 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 					if (cleanVals.length > 0) synonyms[cleanK] = cleanVals;
 				}
 			}
+			if (raw.ruleFiles) {
+				ruleFiles = [raw.ruleFiles].flat().filter((f): f is string => typeof f === "string").map(f => f.trim()).filter(Boolean);
+			}
 			if (Array.isArray(raw.recall?.dispatchedMarkers)) {
 				dispatchedMarkers = raw.recall.dispatchedMarkers
 					.filter((m): m is string => typeof m === "string")
@@ -360,6 +367,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 		projectAliases,
 		dreamModelAllowlist,
 		synonyms,
+		ruleFiles,
 		recall: { customSources, dispatchedMarkers },
 	};
 }
