@@ -81,7 +81,7 @@ test("dream reports only unrecorded recurring errors; commands stay behind an ex
 	expect(report).toContain("buildpreset42");
 	expect(report).not.toContain("bun install");
 	const input = [
-		{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_dream", arguments: { json: true, project: "alpha" } } },
+		{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "memory_dream", arguments: { format: "json", project: "alpha" } } },
 		{ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_recall", arguments: { query: "buildpreset42", project: "alpha", errorHistory: true } } },
 	].map(req => JSON.stringify(req)).join("\n") + "\n";
 	const output = execFileSync(process.execPath, ["src/cli.ts", "mcp"], { env, encoding: "utf8", input });

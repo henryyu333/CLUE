@@ -11,12 +11,14 @@ import {
 	normalizeExpiresAt,
 	quoteTrailer,
 	readMemoriesStrict,
+	scanMemoryFields,
 	validateMemoryFields,
 	writeAndCommitMemories,
 	type Memory,
 	type MemoryBatchOperation,
 	type MemoryBatchResult,
 	type MemoryBatchSkip,
+	type MemoryContentFields,
 	type MemoryMergeOperation,
 	type MemoryStatus,
 	type MemoryWriteResult,
@@ -236,16 +238,26 @@ export function updateMemory(
 
 		if (!next.title) return { ok: false, message: "title 不能为空。" };
 		if (!next.body) return { ok: false, message: "body 不能为空。" };
-		const valErr = validateMemoryFields(config, {
-			title: next.title,
-			body: next.body,
-			boundary: next.boundary,
-			tags: next.tags,
-			aliases: next.aliases,
-			paths: next.paths,
-			source: next.source,
-			evidence: next.evidence,
-		});
+		const changedFields: MemoryContentFields = {};
+		const untouchedFields: MemoryContentFields = {};
+		if (next.title !== prev.title) changedFields.title = next.title;
+		else untouchedFields.title = next.title;
+		if (next.body !== prev.body) changedFields.body = next.body;
+		else untouchedFields.body = next.body;
+		if ((next.boundary ?? "") !== (prev.boundary ?? "")) changedFields.boundary = next.boundary;
+		else untouchedFields.boundary = next.boundary;
+		if (next.tags.join(",") !== prev.tags.join(",")) changedFields.tags = next.tags;
+		else untouchedFields.tags = next.tags;
+		if ((next.aliases ?? []).join(",") !== (prev.aliases ?? []).join(",")) changedFields.aliases = next.aliases;
+		else untouchedFields.aliases = next.aliases;
+		if ((next.paths ?? []).join(",") !== (prev.paths ?? []).join(",")) changedFields.paths = next.paths;
+		else untouchedFields.paths = next.paths;
+		if (next.source !== prev.source) changedFields.source = next.source;
+		else untouchedFields.source = next.source;
+		if ((next.evidence ?? "") !== (prev.evidence ?? "")) changedFields.evidence = next.evidence;
+		else untouchedFields.evidence = next.evidence;
+
+		const valErr = validateMemoryFields(config, changedFields);
 		if (valErr) return { ok: false, message: valErr };
 
 		// Enforce pinned budget when newly pinning or growing a pinned entry.
@@ -290,11 +302,15 @@ export function updateMemory(
 		);
 		if (!commitRes.ok) return { ok: false, message: commitRes.message };
 
+		const untouchedWarnings = scanMemoryFields(untouchedFields).map(
+			hit => `⚠️ 未改动的旧字段 ${hit.field} 命中安全规则（${hit.rule}）：${hit.reason} 建议一起修改。`,
+		);
+		const summary = `已更新 #${next.id} [${MEMORY_KIND_LABEL[next.kind]} · ${next.scope}] ${next.title}${commitRes.sha ? ` (${commitRes.sha})` : ""}`;
 		return {
 			ok: true,
 			memory: next,
 			commit: commitRes.sha,
-			message: `已更新 #${next.id} [${MEMORY_KIND_LABEL[next.kind]} · ${next.scope}] ${next.title}${commitRes.sha ? ` (${commitRes.sha})` : ""}`,
+			message: untouchedWarnings.length > 0 ? `${summary}\n${untouchedWarnings.join("\n")}` : summary,
 		};
 	});
 }

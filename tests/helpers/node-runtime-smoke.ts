@@ -50,6 +50,7 @@ interface ToolResult {
 }
 interface ToolDefinition {
 	name: string;
+	parameters?: { properties?: Record<string, unknown> };
 	execute(id: string, params: Record<string, unknown>, signal: unknown, onUpdate: unknown, ctx: HostContext): Promise<ToolResult>;
 }
 type EventHandler = (event: Record<string, unknown>, ctx: HostContext) => unknown;
@@ -69,6 +70,12 @@ const host = {
 };
 extension.default(host);
 if (tools.size < 15) throw new Error(`expected at least 15 tools, got ${tools.size}`);
+for (const [name, tool] of tools) {
+	const keys = Object.keys(tool.parameters?.properties ?? {});
+	if (keys.includes("json") || keys.includes("help")) {
+		throw new Error(`pi tool ${name} must not expose reserved top-level json/help parameter`);
+	}
+}
 const ctx = { cwd: sandbox, model: "test", sessionManager: { getSessionId: () => "node-runtime-session" } };
 events.get("session_start")?.({}, ctx);
 const turn = events.get("before_agent_start")?.({ prompt: "hello", systemPrompt: "base" }, ctx);
@@ -83,8 +90,18 @@ const remembered = await tools.get("memory_remember")!.execute("test", {
 	body: "The pi extension writes through the shared core.",
 }, undefined, undefined, ctx);
 if (!remembered.content[0]!.text.includes("已记住")) throw new Error("memory_remember failed");
-const traceResult = await tools.get("memory_trace")!.execute("test", { json: true }, undefined, undefined, ctx);
+const traceResult = await tools.get("memory_trace")!.execute("test", { format: "json" }, undefined, undefined, ctx);
 const trace = JSON.parse(traceResult.content[0]!.text);
+const receiptJsonResult = await tools.get("memory_receipt")!.execute("test", { format: "json" }, undefined, undefined, ctx);
+if (JSON.parse(receiptJsonResult.content[0]!.text).schemaVersion !== 2) {
+	throw new Error("memory_receipt format=json did not return schemaVersion 2");
+}
+const dreamJsonResult = await tools.get("memory_dream")!.execute("test", { action: "plan", format: "json" }, undefined, undefined, ctx);
+if (JSON.parse(dreamJsonResult.content[0]!.text).schemaVersion !== 2) {
+	throw new Error("memory_dream format=json did not return schemaVersion 2");
+}
+const badFormat = await tools.get("memory_dream")!.execute("test", { action: "plan", format: "yaml" }, undefined, undefined, ctx);
+if (!badFormat.isError) throw new Error("memory_dream format=yaml should fail");
 const injection = turn.systemPrompt.slice(turn.systemPrompt.indexOf("<clue-memory"));
 if (trace.boot?.chars !== [...injection].length || !trace.restored || !trace.matchedIds.includes(write.memory.id) || trace.expandedIds.length) {
 	throw new Error("native trace did not preserve the original injection or distinguish search results");

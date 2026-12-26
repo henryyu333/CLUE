@@ -85,7 +85,7 @@ describe("clue stdio MCP server (v0.9)", () => {
 
 			// Structured JSON receipt
 			const recJsonRes = handleMcpRequest(
-				{ jsonrpc: "2.0", id: 55, method: "tools/call", params: { name: "memory_receipt", arguments: { json: true } } },
+				{ jsonrpc: "2.0", id: 55, method: "tools/call", params: { name: "memory_receipt", arguments: { format: "json" } } },
 				ctx,
 			);
 			const parsed = JSON.parse((recJsonRes?.result as { content: Array<{ text: string }> }).content[0]!.text) as {
@@ -287,7 +287,7 @@ describe("clue stdio MCP server (v0.9)", () => {
 				agyCtx,
 			);
 			const dreamPlan = handleMcpRequest(
-				{ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_dream", arguments: { action: "plan", json: true } } },
+				{ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_dream", arguments: { action: "plan", format: "json" } } },
 				agyCtx,
 			);
 			const parsedPlan = JSON.parse((dreamPlan?.result as { content: Array<{ text: string }> }).content[0]!.text) as {
@@ -366,7 +366,7 @@ describe("clue stdio MCP server (v0.9)", () => {
 			expect((searchRes?.result as { content: Array<{ text: string }> }).content[0]!.text).toContain("打包路径含中文导致失败");
 
 			const traceRes = handleMcpRequest(
-				{ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "memory_trace", arguments: { json: true } } },
+				{ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "memory_trace", arguments: { format: "json" } } },
 				src.ctx,
 			);
 			const trace = JSON.parse((traceRes?.result as { content: Array<{ text: string }> }).content[0]!.text) as {
@@ -606,7 +606,7 @@ describe("v0.1.3 MCP protocol upgrades", () => {
 			expect(truncated.endsWith("…")).toBe(true);
 			expect(truncated).toContain("LONG_3_");
 			const trace = handleMcpRequest(
-				{ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_trace", arguments: { json: true } } },
+				{ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_trace", arguments: { format: "json" } } },
 				{ ...ctx, harness: "zed" },
 			);
 			const visible = JSON.parse(toolTextOf(trace));
@@ -967,6 +967,29 @@ main().catch(err => {
 			expect(toolNames(["--profile", "compact"])).toEqual(compactExpected);
 			expect(toolNames([], { CLUE_MCP_TOOLS: "compact" })).toEqual(compactExpected);
 			expect(toolNames(["--profile", "full"], { CLUE_MCP_TOOLS: "compact" })).toHaveLength(15);
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("no MCP tool exposes reserved top-level json/help parameters and invalid format fails", () => {
+		const { ctx, cleanup } = makeTempEnv();
+		try {
+			const listRes = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, ctx);
+			const tools = (listRes?.result as { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown> } }> }).tools;
+			expect(tools.length).toBeGreaterThanOrEqual(15);
+			for (const tool of tools) {
+				const reserved = Object.keys(tool.inputSchema.properties ?? {}).filter(k => k === "json" || k === "help");
+				expect({ tool: tool.name, reserved }).toEqual({ tool: tool.name, reserved: [] });
+			}
+			for (const name of ["memory_dream", "memory_trace", "memory_receipt"]) {
+				const bad = handleMcpRequest(
+					{ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: { format: "yaml" } } },
+					ctx,
+				);
+				expect((bad?.result as { isError?: boolean }).isError).toBe(true);
+				expect(toolTextOf(bad)).toContain('format 仅支持 "text" 或 "json"');
+			}
 		} finally {
 			cleanup();
 		}

@@ -381,11 +381,14 @@ export default function clueMemory(pi: HostApi) {
 			"Inspect the recorded boot mode, injection size, visible memories, search matches and targeted reads. Visibility does not imply use.",
 		loadMode: "discoverable",
 		approval: "read",
-		parameters: z.object({ project: z.string().optional(), json: z.boolean().optional() }),
-		async execute(_id: string, params: { project?: string; json?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
+		parameters: z.object({ project: z.string().optional(), format: z.enum(["text", "json"]).optional() }),
+		async execute(_id: string, params: { project?: string; format?: "text" | "json" }, _s: unknown, _u: unknown, ctx: HostContext) {
+			if (params.format !== undefined && params.format !== "text" && params.format !== "json") {
+				return { isError: true, content: [{ type: "text", text: `format 仅支持 "text" 或 "json"（收到：${String(params.format)}）。` }] };
+			}
 			const proj = params.project?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const trace = buildSessionTrace(config, paths, { project: proj, session: traceSessionKey(HARNESS, sessionId(ctx)) });
-			return { content: [{ type: "text", text: params.json ? JSON.stringify(trace, null, 2) : formatSessionTrace(trace) }] };
+			return { content: [{ type: "text", text: params.format === "json" ? JSON.stringify(trace, null, 2) : formatSessionTrace(trace) }] };
 		},
 	});
 
@@ -662,16 +665,19 @@ export default function clueMemory(pi: HostApi) {
 	registerMemoryTool({
 		name: "memory_receipt",
 		label: "Session receipt (clue)",
-		description: "Return a concise plain-language summary of memory changes made in this session.",
+		description: 'Return a concise plain-language summary of memory changes made in this session (or structured JSON when format="json").',
 		loadMode: "discoverable",
 		approval: "read",
-		parameters: z.object({ json: z.boolean().optional() }),
-		async execute(_id: string, params: { json?: boolean }, _s: unknown, _u: unknown, ctx: HostContext) {
+		parameters: z.object({ format: z.enum(["text", "json"]).optional() }),
+		async execute(_id: string, params: { format?: "text" | "json" }, _s: unknown, _u: unknown, ctx: HostContext) {
+			if (params.format !== undefined && params.format !== "text" && params.format !== "json") {
+				return { isError: true, content: [{ type: "text", text: `format 仅支持 "text" 或 "json"（收到：${String(params.format)}）。` }] };
+			}
 			const data = buildReceiptData(paths, {
 				project: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes),
 				session: sessionId(ctx) || undefined,
 			});
-			return { content: [{ type: "text", text: params.json ? JSON.stringify(data, null, 2) : renderReceiptText(data) }] };
+			return { content: [{ type: "text", text: params.format === "json" ? JSON.stringify(data, null, 2) : renderReceiptText(data) }] };
 		},
 	});
 
@@ -730,7 +736,7 @@ export default function clueMemory(pi: HostApi) {
 			leave: z.array(z.array(z.number())).optional(),
 			markDone: z.boolean().optional(),
 			full: z.boolean().optional(),
-			json: z.boolean().optional(),
+			format: z.enum(["text", "json"]).optional(),
 			summary: z.string().optional(),
 		}),
 		async execute(
@@ -743,7 +749,7 @@ export default function clueMemory(pi: HostApi) {
 				leave?: number[][];
 				markDone?: boolean;
 				full?: boolean;
-				json?: boolean;
+				format?: "text" | "json";
 				summary?: string;
 			},
 			_s: unknown,
@@ -752,9 +758,12 @@ export default function clueMemory(pi: HostApi) {
 		) {
 			const action = params.action ?? "plan";
 			if (action === "plan") {
+				if (params.format !== undefined && params.format !== "text" && params.format !== "json") {
+					return { isError: true, content: [{ type: "text", text: `format 仅支持 "text" 或 "json"（收到：${String(params.format)}）。` }] };
+				}
 				const projectKey = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 				const workspace = { cwd: ctx.cwd, projectKey, allProjects: params.allProjects === true };
-				const text = params.json
+				const text = params.format === "json"
 					? formatDreamJson(buildDreamPlan(config, paths, workspace))
 					: buildDreamPacket(config, paths, { ...workspace, full: params.full === true });
 				return { content: [{ type: "text", text }] };

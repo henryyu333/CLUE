@@ -298,20 +298,26 @@ export function checkWriteGuard(paths: CluePaths): string | null {
 	return null;
 }
 
-export function validateMemoryFields(
-	config: ClueConfig,
-	fields: {
-		title?: string;
-		body?: string;
-		boundary?: string;
-		tags?: string[];
-		aliases?: string[];
-		paths?: string[];
-		source?: string;
-		evidence?: string;
-	},
-): string | null {
-	for (const [label, value] of [
+export interface MemoryContentFields {
+	title?: string;
+	body?: string;
+	boundary?: string;
+	tags?: string[];
+	aliases?: string[];
+	paths?: string[];
+	source?: string;
+	evidence?: string;
+}
+
+export interface FieldSecurityHit {
+	field: keyof MemoryContentFields;
+	rule: string;
+	reason: string;
+}
+
+export function scanMemoryFields(fields: MemoryContentFields): FieldSecurityHit[] {
+	const hits: FieldSecurityHit[] = [];
+	for (const [field, value] of [
 		["title", fields.title],
 		["body", fields.body],
 		["boundary", fields.boundary],
@@ -323,7 +329,18 @@ export function validateMemoryFields(
 	] as const) {
 		if (!value) continue;
 		const sec = scanMemoryContent(value);
-		if (!sec.ok) return `安全安检拦截（${label} / ${sec.rule}）：${sec.reason}`;
+		if (!sec.ok) {
+			hits.push({ field, rule: sec.rule ?? "unknown", reason: sec.reason ?? "命中安全规则。" });
+		}
+	}
+	return hits;
+}
+
+export function validateMemoryFields(config: ClueConfig, fields: MemoryContentFields): string | null {
+	const hits = scanMemoryFields(fields);
+	if (hits.length > 0) {
+		const first = hits[0]!;
+		return `安全安检拦截（${first.field} / ${first.rule}）：${first.reason}`;
 	}
 	if (fields.title && charCount(fields.title) > config.limits.titleChars) {
 		return `标题过长（${charCount(fields.title)}/${config.limits.titleChars} 字），请精简成一眼扫完的短标题。`;

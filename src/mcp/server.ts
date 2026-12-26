@@ -178,7 +178,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 					cwd: { type: "string" },
 					project: { type: "string" },
 					session: { type: "string" },
-					json: { type: "boolean" },
+					format: { type: "string", enum: ["text", "json"], description: 'Output format: "text" (default) or "json"' },
 				},
 			},
 		},
@@ -237,7 +237,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 		},
 		{
 			name: "memory_receipt",
-			description: "Return a concise plain-language summary of memory changes made in this session (or structured JSON when json=true).",
+			description: 'Return a concise plain-language summary of memory changes made in this session (or structured JSON when format="json").',
 			annotations: READ_ONLY_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
@@ -246,7 +246,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 					project: { type: "string" },
 					session: { type: "string" },
 					since: { type: "string", description: 'Fallback window if no session id (e.g. "2h")' },
-					json: { type: "boolean", description: "Return structured JSON (schemaVersion: 2)" },
+					format: { type: "string", enum: ["text", "json"], description: 'Output format: "text" (default) or "json" (schemaVersion: 2)' },
 				},
 			},
 		},
@@ -398,7 +398,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 					leave: { type: "array", items: { type: "array", items: { type: "number" } }, description: "mark_done: groups of related entries the user chose to keep as they are" },
 					markDone: { type: "boolean", description: "Record dream completion timestamp after applying" },
 					full: { type: "boolean", description: "Include all active memories in plan text" },
-					json: { type: "boolean", description: "Return structured JSON plan (schemaVersion: 2)" },
+					format: { type: "string", enum: ["text", "json"], description: 'Output format for action="plan": "text" (default) or "json" (schemaVersion: 2)' },
 					summary: { type: "string", description: "Optional summary when action='mark_done'" },
 					session: { type: "string" },
 				},
@@ -512,6 +512,15 @@ function asBool(v: unknown): boolean {
 	return v === true;
 }
 
+function parseOutputFormat(v: unknown): { ok: true; format: "text" | "json" } | { ok: false; message: string } {
+	if (v === undefined) return { ok: true, format: "text" };
+	if (typeof v === "string") {
+		const normalized = v.trim().toLowerCase();
+		if (normalized === "text" || normalized === "json") return { ok: true, format: normalized };
+	}
+	return { ok: false, message: `format 仅支持 "text" 或 "json"（收到：${String(v)}）。` };
+}
+
 function asStrArray(v: unknown): string[] | undefined {
 	if (!Array.isArray(v)) return undefined;
 	return v.map(x => String(x ?? "").trim()).filter(Boolean);
@@ -564,8 +573,10 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_trace": {
+			const fmt = parseOutputFormat(args.format);
+			if (!fmt.ok) return toolText(fmt.message, true);
 			const trace = buildSessionTrace(config, paths, { project: projectKey, session: traceSession });
-			return toolText(asBool(args.json) ? JSON.stringify(trace, null, 2) : formatSessionTrace(trace));
+			return toolText(fmt.format === "json" ? JSON.stringify(trace, null, 2) : formatSessionTrace(trace));
 		}
 
 		case "memory_context": {
@@ -730,12 +741,14 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_receipt": {
+			const fmt = parseOutputFormat(args.format);
+			if (!fmt.ok) return toolText(fmt.message, true);
 			const data = buildReceiptData(paths, {
 				project: projectKey,
 				session: session || undefined,
 				since: asStr(args.since),
 			});
-			return toolText(asBool(args.json) ? JSON.stringify(data, null, 2) : renderReceiptText(data));
+			return toolText(fmt.format === "json" ? JSON.stringify(data, null, 2) : renderReceiptText(data));
 		}
 
 		case "memory_undo": {
@@ -758,7 +771,9 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			};
 			const action = asStr(args.action)?.toLowerCase() ?? "plan";
 			if (action === "plan") {
-				if (asBool(args.json)) {
+				const fmt = parseOutputFormat(args.format);
+				if (!fmt.ok) return toolText(fmt.message, true);
+				if (fmt.format === "json") {
 					return toolText(formatDreamJson(buildDreamPlan(config, paths, workspace)));
 				}
 				return toolText(buildDreamPacket(config, paths, { full: asBool(args.full), ...workspace }));
