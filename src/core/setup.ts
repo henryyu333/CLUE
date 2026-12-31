@@ -109,7 +109,7 @@ function applySetupLanguage(config: ClueConfig, paths: CluePaths, platform: stri
 	let titles: string[] = [];
 	if (existsSync(paths.memoriesPath)) {
 		try {
-			titles = inspectMemoriesFile(paths).rows.map(row => row.title);
+			titles = inspectMemoriesFile(paths).rows.filter(row => row.status === "active").map(row => row.title);
 		} catch {
 			titles = [];
 		}
@@ -388,7 +388,8 @@ export function formatDiscoveryReport(report: SetupDiscoveryReport): string {
 		lines.push(t("检出的工具：", "Detected tools:"));
 		for (const adapter of report.adapters) {
 			const current = adapter.currentMode ?? t("未接入", "not connected");
-			const recommended = `${adapter.recommendedMode} (${INTEGRATION_MODE_DESCRIPTIONS[adapter.recommendedMode].label})`;
+			const { label } = INTEGRATION_MODE_DESCRIPTIONS[adapter.recommendedMode];
+			const recommended = t(`${adapter.recommendedMode}（${label}）`, `${adapter.recommendedMode} (${label})`);
 			lines.push(
 				t(
 					`- ${adapter.harness}: 当前 ${current} · 推荐 ${recommended} · 可选 ${adapter.supportedModes.join(" / ")}`,
