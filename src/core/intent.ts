@@ -13,8 +13,8 @@ const WRAP_RE = /收尾|收工|\bwrap(?:\s*|-)up\b/i;
 const START_RE = /开工|\bkick\s*off\b|\bstart\s+work\b/i;
 // Match a request at the start of a clause, not an operation mentioned in a report or design discussion.
 const REQUEST_PREFIX_RE = /^(?:(?:请(?:你)?|麻烦(?:你)?|帮我|给我|现在|先|再|然后|顺便|please\b|run\b|执行|运行)\s*)+/i;
-const DREAM_RE = /^(?:(?:做梦整理|(?:做(?:一次|个|一下)?)?记忆体检|体检(?:一下)?(?:个人)?记忆|(?:深度)?整理(?:一下)?(?:个人)?记忆)(?:一下|一次)?(?:吧|下)?|clue\s+dream(?:\s+--[\w-]+)*)$/i;
-const MEMORY_EDIT_RE = /^(?:记住|记下|记一下|记进|写进记忆|写入记忆|存进记忆|更新记忆|改(?:一下)?记忆|删(?:掉|除)?.{0,8}记忆|忘掉|撤掉|撤回记忆|回滚记忆|remember\b|forget\b|clue\s+undo\b)(?!去?了|的|时|功能|机制|流程)/i;
+const DREAM_RE = /^(?:(?:(?:做梦整理|(?:做(?:一次|个|一下)?)?记忆体检|体检(?:一下)?(?:个人)?记忆|(?:深度)?整理(?:一下)?(?:个人)?记忆)(?:一下|一次)?(?:吧|下)?|clue\s+dream(?:\s+--[\w-]+)*)|(?:(?:tidy(?:\s+up)?|clean\s+up|organize|consolidate)\s+(?:(?:my|the|all)\s+)?memor(?:y|ies)\.?))$/i;
+const MEMORY_EDIT_RE = /^(?:记住|记下|记一下|记进|写进记忆|写入记忆|存进记忆|更新记忆|改(?:一下)?记忆|删(?:掉|除)?.{0,8}记忆|忘掉|撤掉|撤回记忆|回滚记忆|remember\b|forget\b|undo\s+(?:that|the|my|last)\s+memory\.?|clue\s+undo\b)(?!去?了|的|时|功能|机制|流程|\s+(?:is|are|was|were|feature|command|name|button|tool)\b)/i;
 const OBJECT_EDIT_RE = /^(?:把|将).+?(?:记住|记下|记进(?:去|来)?|(?:写入|写进|存进|记入|记进)(?:个人|长期)?记忆(?:里|中)?|忘掉|撤掉)(?:吧|一下)?$/;
 
 const NEG_WRAP_RE = /(?:不用|不要|不必|无需|不需要|别|先别|暂不|暂时不)\s*(?:收尾|收工)/;
