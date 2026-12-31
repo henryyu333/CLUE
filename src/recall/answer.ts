@@ -1,4 +1,5 @@
 import type { ClueConfig, CluePaths } from "../core/config.ts";
+import { t } from "../core/i18n.ts";
 import { commitHistoryReport, errorHistoryReport, fileHistoryReport } from "./evidence.ts";
 import { indexRecallSessions, recallIndexOptions } from "./indexer.ts";
 import type { RecallHarness } from "./parsers.ts";
@@ -37,11 +38,16 @@ export function answerRecall(config: ClueConfig, paths: CluePaths, req: RecallRe
 	const file = req.file?.trim() ?? "";
 	const commit = req.commit?.trim() ?? "";
 	const chosen = [query, file, commit].filter(Boolean).length;
-	if (chosen === 0) return { ok: false, text: "memory_recall 需要 query、file 或 commit。" };
+	if (chosen === 0) {
+		return { ok: false, text: t("memory_recall 需要 query、file 或 commit。", "memory_recall needs query, file, or commit.") };
+	}
 	if (chosen > 1) {
 		return {
 			ok: false,
-			text: "query、file 与 commit 只能传一个：file 查哪些会话改过该文件，commit 查哪个会话做了该提交，query 搜索对话原文。",
+			text: t(
+				"query、file 与 commit 只能传一个：file 查哪些会话改过该文件，commit 查哪个会话做了该提交，query 搜索对话原文。",
+				"Pass only one of query, file, or commit: file finds sessions that modified a file, commit finds the session behind a commit, and query searches conversation text.",
+			),
 		};
 	}
 
@@ -64,10 +70,22 @@ export function answerRecall(config: ClueConfig, paths: CluePaths, req: RecallRe
 		synonyms: config.synonyms,
 	});
 	if (hits.length === 0) {
-		const hint = project && !allProjects ? "（当前默认仅检索本项目与全局对话；如需跨项目请传 allProjects: true）" : "";
-		return finish(`未检索到匹配 "${query}" 的历史原话。${hint}`);
+		const hint =
+			project && !allProjects
+				? t(
+						"（当前默认仅检索本项目与全局对话；如需跨项目请传 allProjects: true）",
+						" (currently searches only this project and global conversations; pass allProjects: true to search across projects)",
+					)
+				: "";
+		return finish(t(`未检索到匹配 "${query}" 的历史原话。${hint}`, `No conversation text matches "${query}".${hint}`));
 	}
-	return finish(`命中 ${hits.length} 条历史原话（可用 memory_show 展开）：\n\n${hits.map(formatRecallHit).join("\n\n")}`);
+	const count = hits.length;
+	return finish(
+		t(
+			`命中 ${count} 条历史原话（可用 memory_show 展开）：\n\n${hits.map(formatRecallHit).join("\n\n")}`,
+			`Found ${count} matching ${count === 1 ? "message" : "messages"} (expand with memory_show):\n\n${hits.map(formatRecallHit).join("\n\n")}`,
+		),
+	);
 }
 
 /** Show a session, refreshing the index first only when the session is unknown or its log has grown. */
@@ -78,7 +96,7 @@ export function showCurrentSession(config: ClueConfig, paths: CluePaths, opts: S
 		if (!shown.session || !isSessionSourceStale(paths.recallDbPath, shown.session)) return shown;
 		indexRecallSessions(paths.recallDbPath, { ...indexOptions, harness: String(shown.session.harness) });
 	} else {
-		if (shown.message.includes("属于其他项目")) return shown;
+		if (shown.code === "other_project") return shown;
 		indexRecallSessions(paths.recallDbPath, indexOptions);
 	}
 	return showSessionWindow(paths.recallDbPath, opts);

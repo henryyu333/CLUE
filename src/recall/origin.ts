@@ -1,6 +1,7 @@
 import type { CluePaths } from "../core/config.ts";
 import { traceSessionKey } from "../core/boot-record.ts";
 import { queryMemoryCommits } from "../core/git.ts";
+import { t } from "../core/i18n.ts";
 import { isMergedEntry, readMemories } from "../core/memory-store.ts";
 import type { SqlDatabase } from "../core/sqlite.ts";
 import { openRecallDbForRead, withdrawnMessageIds } from "./db.ts";
@@ -182,14 +183,20 @@ export function readMemorySource(paths: CluePaths, id: number, opts: { window?: 
 }
 
 export function formatMemorySource(source: MemorySource): string {
-	if (!source.origin) return `记忆 #${source.id} 没有可以定位的来源对话。`;
+	if (!source.origin) return t(`记忆 #${source.id} 没有可以定位的来源对话。`, `Memory #${source.id} has no source conversation to locate.`);
 	const where = {
-		quote: `原话在第 ${source.anchorSeq} 条`,
-		moment: `写下时最近的一条用户消息是第 ${source.anchorSeq} 条`,
-		session: "会话没有时间记录，无法定位到具体消息",
+		quote: t(`原话在第 ${source.anchorSeq} 条`, `The quote is at message #${source.anchorSeq}`),
+		moment: t(
+			`写下时最近的一条用户消息是第 ${source.anchorSeq} 条`,
+			`The last user message before it was written is #${source.anchorSeq}`,
+		),
+		session: t("会话没有时间记录，无法定位到具体消息", "The conversation has no timestamps, so the exact message cannot be located"),
 		none: "",
 	}[source.status];
-	const head = `记忆 #${source.id} 写于 ${source.origin.recordedAt.slice(0, 16).replace("T", " ")}，会话 ${source.origin.sessionId}（${source.origin.project}）；${where}。`;
+	const head = t(
+		`记忆 #${source.id} 写于 ${source.origin.recordedAt.slice(0, 16).replace("T", " ")}，会话 ${source.origin.sessionId}（${source.origin.project}）；${where}。`,
+		`Memory #${source.id} written at ${source.origin.recordedAt.slice(0, 16).replace("T", " ")} in session ${source.origin.sessionId} (${source.origin.project}); ${where}.`,
+	);
 	const body = source.messages.map(m => `${m.seq === source.anchorSeq ? "▶ " : ""}[#${m.seq} ${m.role.toUpperCase()}]\n${m.content}`);
 	return [head, ...body].join("\n\n");
 }

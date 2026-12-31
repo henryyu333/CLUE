@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import type { ClueConfig, CluePaths, CustomRecallSource } from "../core/config.ts";
+import { t } from "../core/i18n.ts";
 import { withMemoryLock } from "../core/lock.ts";
 import { tokenizeTextForIndex } from "../core/text.ts";
 import { zstdDecompressSync } from "../core/zstd.ts";
@@ -338,7 +339,12 @@ export function indexRecallSessions(
 							try {
 								records.set(session.id, tools.read(session));
 							} catch (err: unknown) {
-								warnings.push(`${session.id}: 工具记录读取失败（${err instanceof Error ? err.message : String(err)}）`);
+								warnings.push(
+									t(
+										`${session.id}: 工具记录读取失败（${err instanceof Error ? err.message : String(err)}）`,
+										`${session.id}: could not read tool records (${err instanceof Error ? err.message : String(err)})`,
+									),
+								);
 							}
 						}
 						const before = indexedSessions;
@@ -369,7 +375,12 @@ export function indexRecallSessions(
 									const rows = tools.readSqlCommits(unit.harness, session.id, unit.path);
 									replaceCommitRecords(db, session.id, rows);
 								} catch (err: unknown) {
-									warnings.push(`${session.id}: 提交记录读取失败（${err instanceof Error ? err.message : String(err)}）`);
+									warnings.push(
+										t(
+											`${session.id}: 提交记录读取失败（${err instanceof Error ? err.message : String(err)}）`,
+											`${session.id}: could not read commit records (${err instanceof Error ? err.message : String(err)})`,
+										),
+									);
 								}
 							}
 						}
@@ -402,7 +413,12 @@ export function indexRecallSessions(
 								const batch = tools.read(session);
 								if (batch) batches.push({ sessionId: session.id, rows: batch.commits });
 							} catch (err: unknown) {
-								warnings.push(`${session.id}: 提交记录读取失败（${err instanceof Error ? err.message : String(err)}）`);
+								warnings.push(
+									t(
+										`${session.id}: 提交记录读取失败（${err instanceof Error ? err.message : String(err)}）`,
+										`${session.id}: could not read commit records (${err instanceof Error ? err.message : String(err)})`,
+									),
+								);
 							}
 						}
 						if (batches.length === 0) continue;

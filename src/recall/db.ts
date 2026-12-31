@@ -446,7 +446,12 @@ export function openRecallDbForRead(dbPath: string): Database | null {
 				rw.close();
 			}
 		} catch (err) {
-			throw new Error(`无法打开会话索引库：${dbPath}（${err instanceof Error ? err.message : String(err)}）`);
+			throw new Error(
+				t(
+					`无法打开会话索引库：${dbPath}（${err instanceof Error ? err.message : String(err)}）`,
+					`Could not open the session index database: ${dbPath} (${err instanceof Error ? err.message : String(err)})`,
+				),
+			);
 		}
 	}
 	if (current) return current;

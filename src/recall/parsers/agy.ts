@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { t } from "../../core/i18n.ts";
 import { isSameOrSubPath, isWindowsDrivePath, normalizePathForCompare } from "../../core/project.ts";
 import { redactSecrets } from "../../core/security.ts";
 import { openSqliteReadOnlySafe } from "../../core/sqlite.ts";
@@ -850,15 +851,15 @@ export function loadAgyToolTraces(
 	options: { full?: boolean } = {},
 ): { ok: boolean; reason?: string; traces: ToolTraceEntry[] } {
 	if (!sourcePath || !existsSync(sourcePath)) {
-		return { ok: false, reason: "原始日志文件不存在或已被清理", traces: [] };
+		return { ok: false, reason: t("原始日志文件不存在或已被清理", "The original log file is missing or was removed"), traces: [] };
 	}
 	const lines = readAgyTranscriptLines(sourcePath);
 	if (lines.length === 0) {
-		return { ok: false, reason: "原始日志为空或不可读", traces: [] };
+		return { ok: false, reason: t("原始日志为空或不可读", "The original log is empty or unreadable"), traces: [] };
 	}
 	const steps = parseAndOrderAgySteps(lines);
 	if (steps.length === 0) {
-		return { ok: false, reason: "原始日志中未解析到有效步骤", traces: [] };
+		return { ok: false, reason: t("原始日志中未解析到有效步骤", "No valid steps were parsed from the original log"), traces: [] };
 	}
 
 	const compact = basename(sourcePath) === COMPACT_TRANSCRIPT;

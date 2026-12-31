@@ -1,3 +1,4 @@
+import { t } from "../core/i18n.ts";
 import type { Memory } from "../core/memory-store.ts";
 import { cleanLine, normalizeForMatch, normalizeScope, tokenizeTextForIndex } from "../core/text.ts";
 import type { ObservedSession, ToolObservation } from "./observations.ts";
@@ -377,7 +378,7 @@ function buildHistoryHit(
 
 	return {
 		error: errorText,
-		project: normalizeScope(session.project ?? "", "") || "未知项目",
+		project: normalizeScope(session.project ?? "", "") || t("未知项目", "unknown project"),
 		sessionId: session.sessionId ?? "",
 		harness: session.harness ?? "",
 		seq: original.seq,
@@ -447,65 +448,126 @@ export function queryErrorHistory(sessions: Iterable<ObservedSession>, query: st
 	);
 }
 
-const RETRY_LABEL: Record<RetryEvidence, string> = {
-	observed: "观察到原命令重跑",
-	not_observed: "后续未观察到原命令重跑",
-	unknown: "重跑情况未知",
-};
-
-const RECURRENCE_LABEL: Record<RecurrenceEvidence, string> = {
-	recurred: "后续相同错误再现",
-	not_observed: "后续未观察到相同错误（先后顺序不构成因果关系）",
-	unknown: "错误是否再现未知（证据不足）",
-};
-
-const RELATION_LABEL: Record<CommandRelation, string> = {
-	same: "同命令重跑",
-	possible: "可能重跑（命令已脱敏或截断，无法确认）",
-	different: "不同命令",
-};
-
-function exitLabel(exitCode: number | null): string {
-	return exitCode === null ? "退出码未知" : `退出码 ${exitCode}`;
+function retryLabel(evidence: RetryEvidence): string {
+	switch (evidence) {
+		case "observed":
+			return t("观察到原命令重跑", "the original command was observed running again");
+		case "not_observed":
+			return t("后续未观察到原命令重跑", "the original command was not observed running again");
+		default:
+			return t("重跑情况未知", "retry status is unknown");
+	}
 }
 
-/** Compact Chinese dream section: candidate error facts, scope, distribution, session#seq only. */
+function recurrenceLabel(evidence: RecurrenceEvidence): string {
+	switch (evidence) {
+		case "recurred":
+			return t("后续相同错误再现", "the same error appeared again later");
+		case "not_observed":
+			return t(
+				"后续未观察到相同错误（先后顺序不构成因果关系）",
+				"the same error was not observed again (order alone does not imply causation)",
+			);
+		default:
+			return t("错误是否再现未知（证据不足）", "whether the error recurred is unknown (insufficient evidence)");
+	}
+}
+
+function relationLabel(relation: CommandRelation): string {
+	switch (relation) {
+		case "same":
+			return t("同命令重跑", "same command ran again");
+		case "possible":
+			return t(
+				"可能重跑（命令已脱敏或截断，无法确认）",
+				"possibly ran again (command redacted or truncated; cannot confirm)",
+			);
+		default:
+			return t("不同命令", "different command");
+	}
+}
+
+function exitLabel(exitCode: number | null): string {
+	return exitCode === null ? t("退出码未知", "exit code unknown") : t(`退出码 ${exitCode}`, `exit code ${exitCode}`);
+}
+
+/** Compact dream section: candidate error facts, scope, distribution, session#seq only. */
 export function formatRecurringProblems(candidates: readonly RecurringProblem[]): string {
-	if (candidates.length === 0) return "未发现跨独立会话重复出现且尚未被现有踩坑覆盖的问题。";
-	const lines = ["发现以下跨独立会话重复、尚未被现有踩坑覆盖的问题（仅候选，需用户确认，未写入记忆）："];
+	if (candidates.length === 0) {
+		return t(
+			"未发现跨独立会话重复出现且尚未被现有踩坑覆盖的问题。",
+			"No recurring problem across independent sessions was found that is not already covered by an active pitfall.",
+		);
+	}
+	const lines = [
+		t(
+			"发现以下跨独立会话重复、尚未被现有踩坑覆盖的问题（仅候选，需用户确认，未写入记忆）：",
+			"Found these problems recurring across independent sessions and not covered by an active pitfall (candidates only; user confirmation required, nothing written to memory):",
+		),
+	];
 	candidates.forEach((candidate, idx) => {
 		const dist = Object.entries(candidate.harnesses)
 			.sort(([a], [b]) => compareStr(a, b))
-			.map(([harness, count]) => `${harness || "未知来源"} ${count} 场`)
-			.join("、");
-		const refs = candidate.sessions.map(s => `${s.sessionId}#${s.seq}`).join("、");
-		lines.push(`${idx + 1}. [项目 ${candidate.project}] ${cleanLine(candidate.error)}`);
-		lines.push(`   独立会话 ${candidate.sessionCount} 场 | 来源分布：${dist} | 原话位置：${refs}`);
+			.map(([harness, count]) =>
+				t(
+					`${harness || "未知来源"} ${count} 场`,
+					`${harness || "unknown source"} ${count} ${count === 1 ? "session" : "sessions"}`,
+				),
+			)
+			.join(t("、", ", "));
+		const refs = candidate.sessions.map(s => `${s.sessionId}#${s.seq}`).join(t("、", ", "));
+		lines.push(t(`${idx + 1}. [项目 ${candidate.project}] ${cleanLine(candidate.error)}`, `${idx + 1}. [project ${candidate.project}] ${cleanLine(candidate.error)}`));
+		lines.push(
+			t(
+				`   独立会话 ${candidate.sessionCount} 场 | 来源分布：${dist} | 原话位置：${refs}`,
+				`   ${candidate.sessionCount} independent ${candidate.sessionCount === 1 ? "session" : "sessions"} | sources: ${dist} | message refs: ${refs}`,
+			),
+		);
 	});
 	return lines.join("\n");
 }
 
-/** Compact Chinese history output; commands appear only in explicit error-history queries. */
+/** Compact history output; commands appear only in explicit error-history queries. */
 export function formatErrorHistory(hits: readonly ErrorHistoryHit[]): string {
-	if (hits.length === 0) return "未找到匹配的历史错误记录。";
-	const lines = [`匹配到 ${hits.length} 条历史错误记录（仅按记录顺序展示，不推断处理结果）：`];
+	if (hits.length === 0) return t("未找到匹配的历史错误记录。", "No matching error history was found.");
+	const lines = [
+		t(
+			`匹配到 ${hits.length} 条历史错误记录（仅按记录顺序展示，不推断处理结果）：`,
+			`Found ${hits.length} matching error history ${hits.length === 1 ? "entry" : "entries"} (shown in recorded order only; outcomes are not inferred):`,
+		),
+	];
 	hits.forEach((hit, idx) => {
 		lines.push(`${idx + 1}. [${hit.project}] ${cleanLine(hit.error)}`);
 		lines.push(
-			`   来源：${hit.sessionId}#${hit.seq} · ${hit.harness || "未知来源"} · 原命令：${cleanLine(hit.command)}（${exitLabel(hit.exitCode)}）`,
+			t(
+				`   来源：${hit.sessionId}#${hit.seq} · ${hit.harness || "未知来源"} · 原命令：${cleanLine(hit.command)}（${exitLabel(hit.exitCode)}）`,
+				`   Source: ${hit.sessionId}#${hit.seq} · ${hit.harness || "unknown source"} · Original command: ${cleanLine(hit.command)} (${exitLabel(hit.exitCode)})`,
+			),
 		);
-		lines.push(`   重跑：${RETRY_LABEL[hit.retry]}；错误再现：${RECURRENCE_LABEL[hit.recurrence]}`);
+		lines.push(
+			t(
+				`   重跑：${retryLabel(hit.retry)}；错误再现：${recurrenceLabel(hit.recurrence)}`,
+				`   Retry: ${retryLabel(hit.retry)}; recurrence: ${recurrenceLabel(hit.recurrence)}`,
+			),
+		);
 		if (hit.subsequent.length > 0) {
-			lines.push("   后续：");
+			lines.push(t("   后续：", "   Follow-up:"));
 			for (const s of hit.subsequent) {
-				const detail = s.error ? `；错误：${cleanLine(s.error)}` : "；未记录错误";
-				const recur = s.errorRecurred ? "；⚠ 相同错误再现" : "";
 				lines.push(
-					`   - #${s.seq} [${RELATION_LABEL[s.relation]}] ${cleanLine(s.command)}（${exitLabel(s.exitCode)}${detail}${recur}）`,
+					t(
+						`   - #${s.seq} [${relationLabel(s.relation)}] ${cleanLine(s.command)}（${exitLabel(s.exitCode)}${s.error ? `；错误：${cleanLine(s.error)}` : "；未记录错误"}${s.errorRecurred ? "；⚠ 相同错误再现" : ""}）`,
+						`   - #${s.seq} [${relationLabel(s.relation)}] ${cleanLine(s.command)} (${exitLabel(s.exitCode)}${s.error ? `; error: ${cleanLine(s.error)}` : "; no error recorded"}${s.errorRecurred ? "; ⚠ same error appeared again" : ""})`,
+					),
 				);
 			}
 			if (hit.subsequentCount > hit.subsequent.length) {
-				lines.push(`   … 另有 ${hit.subsequentCount - hit.subsequent.length} 条后续记录未展开`);
+				const hidden = hit.subsequentCount - hit.subsequent.length;
+				lines.push(
+					t(
+						`   … 另有 ${hidden} 条后续记录未展开`,
+						`   … ${hidden} more follow-up ${hidden === 1 ? "record" : "records"} not expanded`,
+					),
+				);
 			}
 		}
 	});

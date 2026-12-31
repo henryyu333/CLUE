@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gitExec } from "../core/git.ts";
+import { t } from "../core/i18n.ts";
 import { isWindowsDrivePath } from "../core/project.ts";
 import type { SqlDatabase } from "../core/sqlite.ts";
 import { normalizeCommitSubject } from "./commits.ts";
@@ -43,17 +44,29 @@ function sessionFilter(scope: EvidenceScope): SessionFilter {
 	return { where: where.join(" AND "), params };
 }
 
-function openEvidence(dbPath: string, scope: EvidenceScope, warnings: string[]): SqlDatabase | null {
+function openEvidence(
+	dbPath: string,
+	scope: EvidenceScope,
+	warnings: string[],
+	missingToolsWarnings: string[] = warnings,
+): SqlDatabase | null {
 	const db = openRecallDbForRead(dbPath);
 	if (!db) {
-		warnings.push("尚无会话索引；先运行 clue index。");
+		warnings.push(t("尚无会话索引；先运行 clue index。", "No session index yet; run clue index first."));
 		return null;
 	}
 	const { where, params } = sessionFilter(scope);
 	const missing = db
 		.query<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions s WHERE ${where} AND s.tools_indexed = 0`)
 		.get(...params)!.n;
-	if (missing) warnings.push(`${missing} 场会话没有可用的工具记录（原始日志已删除、来自迁移包，或读取失败）。`);
+	if (missing) {
+		missingToolsWarnings.push(
+			t(
+				`${missing} 场会话没有可用的工具记录（原始日志已删除、来自迁移包，或读取失败）。`,
+				`${missing} ${missing === 1 ? "session has" : "sessions have"} no usable tool records (raw log deleted, imported from a bundle, or failed to read).`,
+			),
+		);
+	}
 	return db;
 }
 
@@ -95,7 +108,7 @@ export function* observedSessions(dbPath: string, scope: EvidenceScope, warnings
 }
 
 export function errorHistoryReport(dbPath: string, query: string, scope: EvidenceScope, json: boolean): string {
-	if (!query.trim()) throw new Error("请提供待核对的报错文本。");
+	if (!query.trim()) throw new Error(t("请提供待核对的报错文本。", "Provide the error text to check."));
 	const warnings: string[] = [];
 	const matched = queryErrorHistory(observedSessions(dbPath, scope, warnings), query.trim());
 	const hits = scope.limit === undefined ? matched : matched.slice(0, Math.max(1, Math.floor(scope.limit)));
@@ -153,7 +166,7 @@ export function queryFileHistory(
 	warnings: string[],
 ): { total: number; hits: FileHistoryHit[] } {
 	const suffix = fileSuffix(file, cwd);
-	if (!suffix || suffix.endsWith("/")) throw new Error("请提供具体的文件路径。");
+	if (!suffix || suffix.endsWith("/")) throw new Error(t("请提供具体的文件路径。", "Provide a specific file path."));
 	// Delegated sub-sessions often make the actual edits, so they count here even though recall hides them.
 	const fullScope = { ...scope, includeNoise: true };
 	const db = openEvidence(dbPath, fullScope, warnings);
@@ -229,26 +242,62 @@ export function fileHistoryReport(
 	scope: EvidenceScope & { dispatchedMarkers?: readonly string[]; currentSession?: string },
 	json: boolean,
 ): string {
-	if (!file.trim()) throw new Error("请提供要查询的文件路径。");
+	if (!file.trim()) throw new Error(t("请提供要查询的文件路径。", "Provide a file path to query."));
 	const warnings: string[] = [];
 	const { total, hits } = queryFileHistory(dbPath, file.trim(), cwd, scope, warnings);
 	if (json) return JSON.stringify({ file: file.trim(), total, hits, warnings }, null, 2);
 	if (hits.length === 0) {
-		const hint = scope.project && !scope.allProjects ? "默认只查本项目与全局会话，跨项目需显式放开。" : "";
-		return [`没有会话记录修改过 ${file.trim()}（不含在命令或脚本里改动的情况）。${hint}`, ...warnings].join("\n");
+		const hint =
+			scope.project && !scope.allProjects
+				? t(
+						"默认只查本项目与全局会话，跨项目需显式放开。",
+						"By default only this project and global sessions are searched; enable cross-project search explicitly.",
+					)
+				: "";
+		return [
+			t(
+				`没有会话记录修改过 ${file.trim()}（不含在命令或脚本里改动的情况）。${hint}`,
+				`No session was recorded modifying ${file.trim()} (changes made inside commands or scripts are not included).${hint ? ` ${hint}` : ""}`,
+			),
+			...warnings,
+		].join("\n");
 	}
-	const shown = hits.length < total ? `，以下是最近 ${hits.length} 场` : "";
-	const lines = [`${total} 场会话修改过 ${file.trim()}${shown}，按最近修改排列（不含在命令或脚本里改动的情况）：`];
+	const shown = hits.length < total ? t(`，以下是最近 ${hits.length} 场`, `; showing the latest ${hits.length}`) : "";
+	const lines = [
+		t(
+			`${total} 场会话修改过 ${file.trim()}${shown}，按最近修改排列（不含在命令或脚本里改动的情况）：`,
+			`${total} ${total === 1 ? "session" : "sessions"} modified ${file.trim()}${shown}, most recent first (changes made inside commands or scripts are not included):`,
+		),
+	];
 	for (const hit of hits) {
 		const range = hit.firstSeq === hit.lastSeq ? `#${hit.firstSeq}` : `#${hit.firstSeq}–#${hit.lastSeq}`;
 		lines.push(
 			"",
-			sessionLabel({ ...hit, isCurrent: hit.sessionId === scope.currentSession }, `修改 ${hit.edits} 次 ${range}`, hit.lastAt),
-			`  标题: ${hit.title}`,
-			`  文件: ${hit.paths.join("、")}`,
+			sessionLabel(
+				{ ...hit, isCurrent: hit.sessionId === scope.currentSession },
+				t(`修改 ${hit.edits} 次 ${range}`, `modified ${hit.edits} ${hit.edits === 1 ? "time" : "times"} ${range}`),
+				hit.lastAt,
+			),
+			t(`  标题: ${hit.title}`, `  Title: ${hit.title}`),
+			t(`  文件: ${hit.paths.join("、")}`, `  Files: ${hit.paths.join(", ")}`),
 		);
-		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) lines.push(`  起因: #${request.seq} ${request.withdrawn ? `（${withdrawnLabel()}）` : ""}${request.text}`);
-		if (hit.requests.length > REQUESTS_SHOWN) lines.push(`  另有 ${hit.requests.length - REQUESTS_SHOWN} 条更早的相关提问`);
+		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) {
+			lines.push(
+				t(
+					`  起因: #${request.seq} ${request.withdrawn ? `（${withdrawnLabel()}）` : ""}${request.text}`,
+					`  Request: #${request.seq} ${request.withdrawn ? `(${withdrawnLabel()}) ` : ""}${request.text}`,
+				),
+			);
+		}
+		if (hit.requests.length > REQUESTS_SHOWN) {
+			const earlier = hit.requests.length - REQUESTS_SHOWN;
+			lines.push(
+				t(
+					`  另有 ${earlier} 条更早的相关提问`,
+					`  ${earlier} earlier related ${earlier === 1 ? "request" : "requests"}`,
+				),
+			);
+		}
 	}
 	return [...lines, ...(warnings.length ? ["", ...warnings] : [])].join("\n");
 }
@@ -320,33 +369,38 @@ export function queryCommitHistory(
 	warnings: string[],
 ): { commit: CommitQueryInfo; total: number; hits: CommitHistoryHit[] } {
 	const input = commit.trim();
-	if (!input) throw new Error("请提供要查询的提交号。");
+	if (!input) throw new Error(t("请提供要查询的提交号。", "Provide a commit to query."));
 	const resolved = resolveGitCommit(cwd, input);
 	const isHexPrefix = /^[0-9a-fA-F]{4,40}$/.test(input);
-	if (!resolved && !isHexPrefix) throw new Error(`找不到提交 ${input}。`);
+	if (!resolved && !isHexPrefix) throw new Error(t(`找不到提交 ${input}。`, `Commit ${input} was not found.`));
 	const info: CommitQueryInfo = {
 		query: input,
 		sha: resolved?.sha ?? null,
 		subject: resolved?.subject ?? null,
 		committedAt: resolved?.committedAt ?? null,
 	};
+	const backfillNote = () =>
+		t(
+			"以前的会话还没有补录提交记录；运行一次 clue index 即可。",
+			"Older sessions have not been backfilled with commit records yet; run clue index once.",
+		);
 	// Delegated sub-sessions often perform the commit, so they count here even though recall hides them.
 	const fullScope = { ...scope, includeNoise: true };
 	const evidenceWarnings: string[] = [];
-	const db = openEvidence(dbPath, fullScope, evidenceWarnings);
+	const deferredWarnings: string[] = [];
+	const db = openEvidence(dbPath, fullScope, evidenceWarnings, deferredWarnings);
 	if (!db) {
-		warnings.push(...evidenceWarnings, "以前的会话还没有补录提交记录；运行一次 clue index 即可。");
+		warnings.push(...evidenceWarnings, backfillNote());
 		return { commit: info, total: 0, hits: [] };
 	}
-	const deferredWarnings = evidenceWarnings.filter(warning => warning.includes("没有可用的工具记录"));
-	for (const warning of evidenceWarnings) if (!deferredWarnings.includes(warning)) warnings.push(warning);
+	warnings.push(...evidenceWarnings);
 	try {
 		const hasRecords =
 			db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commit_records'").get() !== null;
 		const hasScanTable =
 			db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commit_scan'").get() !== null;
 		const scanned = hasScanTable && db.query("SELECT 1 FROM commit_scan LIMIT 1").get() !== null;
-		if (!hasRecords || !scanned) warnings.push("以前的会话还没有补录提交记录；运行一次 clue index 即可。");
+		if (!hasRecords || !scanned) warnings.push(backfillNote());
 		if (!hasRecords) {
 			warnings.push(...deferredWarnings);
 			return { commit: info, total: 0, hits: [] };
@@ -489,37 +543,73 @@ export function commitHistoryReport(
 	json: boolean,
 ): string {
 	const input = commit.trim();
-	if (!input) throw new Error("请提供要查询的提交号。");
+	if (!input) throw new Error(t("请提供要查询的提交号。", "Provide a commit to query."));
 	const warnings: string[] = [];
 	const { commit: info, total, hits } = queryCommitHistory(dbPath, input, cwd, scope, warnings);
 	if (json) return JSON.stringify({ commit: info, total, hits, warnings }, null, 2);
 	if (hits.length === 0) {
 		const label = info.sha ? info.sha.slice(0, 7) : info.query;
-		const hint = info.sha === null && scope.project && !scope.allProjects ? "默认只查本项目与全局会话，跨项目需显式放开。" : "";
+		const hint =
+			info.sha === null && scope.project && !scope.allProjects
+				? t(
+						"默认只查本项目与全局会话，跨项目需显式放开。",
+						"By default only this project and global sessions are searched; enable cross-project search explicitly.",
+					)
+				: "";
 		return [
-			`没有找到提交 ${label} 对应的会话。变基或压缩合并会改变提交号；在编辑器或终端里手动提交的也不在记录内。${hint}`,
+			t(
+				`没有找到提交 ${label} 对应的会话。变基或压缩合并会改变提交号；在编辑器或终端里手动提交的也不在记录内。${hint}`,
+				`No session was found for commit ${label}. Rebasing or squash-merging changes the commit hash; commits made manually in an editor or terminal are not recorded either.${hint ? ` ${hint}` : ""}`,
+			),
 			...warnings,
 		].join("\n");
 	}
 	const label = info.sha ? info.sha.slice(0, 7) : info.query;
-	const subject = info.subject ? `「${info.subject}」` : "";
-	const date = info.committedAt ? `（${info.committedAt.slice(0, 10)}）` : "";
-	const relation = hits[0]!.match === "subject" ? "可能来自" : "来自";
+	const subject = info.subject ? t(`「${info.subject}」`, ` "${info.subject}"`) : "";
+	const date = info.committedAt ? t(`（${info.committedAt.slice(0, 10)}）`, ` (${info.committedAt.slice(0, 10)})`) : "";
+	const relation = hits[0]!.match === "subject" ? t("可能来自", "possibly from") : t("来自", "from");
 	const separator = info.sha ? "" : " ";
-	const shown = hits.length < total ? `，以下是最近 ${hits.length} 场` : "";
-	const lines = [`提交 ${label}${subject}${date}${separator}${relation} ${total} 场会话${shown}：`];
+	const shown = hits.length < total ? t(`，以下是最近 ${hits.length} 场`, ` (showing the latest ${hits.length})`) : "";
+	const lines = [
+		t(
+			`提交 ${label}${subject}${date}${separator}${relation} ${total} 场会话${shown}：`,
+			`Commit ${label}${subject}${date} ${relation} ${total} ${total === 1 ? "session" : "sessions"}${shown}:`,
+		),
+	];
 	for (const hit of hits) {
 		lines.push(
 			"",
-			sessionLabel({ ...hit, isCurrent: hit.sessionId === scope.currentSession }, `提交 #${hit.seq}`, hit.at),
-			`  标题: ${hit.title}`,
-			`  依据: ${hit.match === "sha" ? "提交号一致" : "提交标题一致、时间相近（没有记录到提交号）"}`,
+			sessionLabel(
+				{ ...hit, isCurrent: hit.sessionId === scope.currentSession },
+				t(`提交 #${hit.seq}`, `commit #${hit.seq}`),
+				hit.at,
+			),
+			t(`  标题: ${hit.title}`, `  Title: ${hit.title}`),
+			t(
+				`  依据: ${hit.match === "sha" ? "提交号一致" : "提交标题一致、时间相近（没有记录到提交号）"}`,
+				`  Basis: ${hit.match === "sha" ? "matching commit hash" : "matching commit title and close time (no commit hash recorded)"}`,
+			),
 		);
-		if (hit.requests.length === 0) lines.push("  起因: 这场会话没有保存用户消息");
-		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) {
-			lines.push(`  起因: #${request.seq} ${request.withdrawn ? `（${withdrawnLabel()}）` : ""}${request.text}`);
+		if (hit.requests.length === 0) {
+			lines.push(t("  起因: 这场会话没有保存用户消息", "  Request: this session has no saved user messages"));
 		}
-		if (hit.requests.length > REQUESTS_SHOWN) lines.push(`  另有 ${hit.requests.length - REQUESTS_SHOWN} 条更早的相关提问`);
+		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) {
+			lines.push(
+				t(
+					`  起因: #${request.seq} ${request.withdrawn ? `（${withdrawnLabel()}）` : ""}${request.text}`,
+					`  Request: #${request.seq} ${request.withdrawn ? `(${withdrawnLabel()}) ` : ""}${request.text}`,
+				),
+			);
+		}
+		if (hit.requests.length > REQUESTS_SHOWN) {
+			const earlier = hit.requests.length - REQUESTS_SHOWN;
+			lines.push(
+				t(
+					`  另有 ${earlier} 条更早的相关提问`,
+					`  ${earlier} earlier related ${earlier === 1 ? "request" : "requests"}`,
+				),
+			);
+		}
 	}
 	return [...lines, ...(warnings.length ? ["", ...warnings] : [])].join("\n");
 }

@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { posix } from "node:path";
+import { t } from "../core/i18n.ts";
 import { redactSecrets } from "../core/security.ts";
 import { openSqlite, type SqlDatabase } from "../core/sqlite.ts";
 import { sliceCodePoints } from "../core/text.ts";
@@ -174,8 +175,16 @@ export function loadToolTraces(
 	options: { full?: boolean } = {},
 ): { ok: boolean; reason?: string; traces: ToolTraceEntry[] } {
 	const { harness, id, source_path: path } = session;
-	if (!TOOL_HARNESSES.includes(harness)) return { ok: false, reason: `${harness} 的日志没有可读的工具记录`, traces: [] };
-	if (!path || !existsSync(path)) return { ok: false, reason: "原始日志文件不存在或已被清理", traces: [] };
+	if (!TOOL_HARNESSES.includes(harness)) {
+		return {
+			ok: false,
+			reason: t(`${harness} 的日志没有可读的工具记录`, `${harness} logs have no readable tool records`),
+			traces: [],
+		};
+	}
+	if (!path || !existsSync(path)) {
+		return { ok: false, reason: t("原始日志文件不存在或已被清理", "The original log file is missing or was removed"), traces: [] };
+	}
 	if (harness === "agy") return loadAgyToolTraces(path, options);
 	let calls: RawToolCall[];
 	try {

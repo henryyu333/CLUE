@@ -75,14 +75,14 @@ export function sessionLabel(session: SessionLabel, position: string, ts: string
 		`proj=${session.project}`,
 		position,
 		ts.slice(0, 10),
-		...(session.isCurrent ? ["当前会话"] : []),
-		...(session.isDispatched ? ["派工任务"] : []),
+		...(session.isCurrent ? [t("当前会话", "current session")] : []),
+		...(session.isDispatched ? [t("派工任务", "delegated task")] : []),
 		...(session.isNoise ? ["low-priority"] : []),
 	].join(" | ")}]`;
 }
 
 export function formatRecallHit(hit: RecallHit): string {
-	return `${sessionLabel(hit, `#${hit.seq} ${hit.role}${hit.isWithdrawn ? ` | ${withdrawnLabel()}` : ""}`, hit.ts)}\n  标题: ${hit.title}\n  原话: ${hit.snippet}`;
+	return `${sessionLabel(hit, `#${hit.seq} ${hit.role}${hit.isWithdrawn ? ` | ${withdrawnLabel()}` : ""}`, hit.ts)}\n  ${t("标题", "Title")}: ${hit.title}\n  ${t("原话", "Quote")}: ${hit.snippet}`;
 }
 
 export interface RecentSessionAnchor {
@@ -837,7 +837,9 @@ export function recallSessions(dbPath: string, opts: RecallOptions): RecallHit[]
 			for (let i = 0; i < rows.length; i++) {
 				const row = rows[i]!;
 				if (titleBoostedSessions.has(row.sessionId)) continue;
-				const titleChunkText = row.firstUserMsg ? `[标题命中] ${row.title} | ${row.firstUserMsg}` : `[标题命中] ${row.title}`;
+				const titleChunkText = row.firstUserMsg
+					? t(`[标题命中] ${row.title} | ${row.firstUserMsg}`, `[title match] ${row.title} | ${row.firstUserMsg}`)
+					: t(`[标题命中] ${row.title}`, `[title match] ${row.title}`);
 				const synthetic: RawChunkCandidate = {
 					sessionId: row.sessionId,
 					harness: row.harness,
@@ -921,6 +923,7 @@ function formatToolTraceBlock(trace: ToolTraceEntry, index: number): string {
 export interface ShowResult {
 	ok: boolean;
 	message: string;
+	code?: "other_project";
 	session?: Record<string, unknown>;
 	messages?: Array<{ seq: number; role: string; ts: string; content: string; withdrawn?: true }>;
 	tools?: ToolTraceEntry[];
@@ -929,7 +932,10 @@ export interface ShowResult {
 export function showSessionWindow(dbPath: string, opts: ShowOptions): ShowResult {
 	const db = openRecallDbForRead(dbPath);
 	if (!db) {
-		return { ok: false, message: "尚未建立会话索引，请先运行 `clue index`。" };
+		return {
+			ok: false,
+			message: t("尚未建立会话索引，请先运行 `clue index`。", "No session index yet; run `clue index` first."),
+		};
 	}
 	try {
 		const prefix = opts.idPrefix.trim();
@@ -948,12 +954,18 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): ShowResult
 		}>;
 
 		if (matches.length === 0) {
-			return { ok: false, message: `未找到匹配 "${prefix}" 的历史会话。` };
+			return {
+				ok: false,
+				message: t(`未找到匹配 "${prefix}" 的历史会话。`, `No session matches "${prefix}".`),
+			};
 		}
 		if (matches.length > 1 && matches[0]!.id !== prefix) {
 			return {
 				ok: false,
-				message: `前缀 "${prefix}" 匹配到多个会话，请提供更长前缀：\n${matches.map(m => `- ${m.id} (${m.updated_at.slice(0, 10)}) ${m.title}`).join("\n")}`,
+				message: t(
+					`前缀 "${prefix}" 匹配到多个会话，请提供更长前缀：\n${matches.map(m => `- ${m.id} (${m.updated_at.slice(0, 10)}) ${m.title}`).join("\n")}`,
+					`"${prefix}" matches multiple sessions; provide a longer prefix:\n${matches.map(m => `- ${m.id} (${m.updated_at.slice(0, 10)}) ${m.title}`).join("\n")}`,
+				),
 			};
 		}
 
@@ -964,7 +976,11 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): ShowResult
 			if (sessProj !== projKey && sessProj !== "global") {
 				return {
 					ok: false,
-					message: `会话 ${s.id} 属于其他项目（${s.project}），当前项目为 ${projKey}；如确需跨项目查看原话，请显式传 allProjects: true（CLI 传 --all-projects）。`,
+					code: "other_project",
+					message: t(
+						`会话 ${s.id} 属于其他项目（${s.project}），当前项目为 ${projKey}；如确需跨项目查看原话，请显式传 allProjects: true（CLI 传 --all-projects）。`,
+						`Session ${s.id} belongs to another project (${s.project}); the current project is ${projKey}. To view it across projects, pass allProjects: true explicitly (CLI: --all-projects).`,
+					),
 				};
 			}
 		}
@@ -1004,7 +1020,10 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): ShowResult
 		if (opts.includeTools) {
 			const loaded = loadToolTraces(s, { full: opts.full });
 			if (!loaded.ok) {
-				toolsNote = `Tools: 不可用（${loaded.reason ?? "读取失败"}），以下展示对话正文`;
+				toolsNote = t(
+					`Tools: 不可用（${loaded.reason ?? "读取失败"}），以下展示对话正文`,
+					`Tools: unavailable (${loaded.reason ?? "failed to read"}); showing conversation messages only`,
+				);
 			} else {
 				const shownSeqs = new Set(capped.map(m => m.seq));
 				const includePreFirst = capped.length > 0 && capped[0]!.seq === 1;
