@@ -1,5 +1,7 @@
+import { t } from "./i18n.ts";
+
 /**
- * Pure, zero-dependency text normalization, deterministic CJK + English + code-identifier
+ * Pure, zero-dependency text normalization, deterministic CJK + English code-identifier
  * tokenization, bilingual developer synonym expansion, query parsing, and best-window
  * snippet extraction. Shared identically by `memories.jsonl` BM25F and `recall.db` FTS5
  * across both Bun and Node.js runtimes.
@@ -72,7 +74,12 @@ export function resolveScope(raw: string | null | undefined, projectKey: string 
 	return isCurrentProjectAlias(scope) ? projectKey || null : scope;
 }
 
-export const UNKNOWN_PROJECT_SCOPE = 'scope 写的是「当前项目」，但这里识别不到项目；请写具体项目名或 "global"。';
+export function unknownProjectScope(): string {
+	return t(
+		'scope 写的是「当前项目」，但这里识别不到项目；请写具体项目名或 "global"。',
+		'The scope says "this project", but no project could be identified here; name a specific project or use "global".',
+	);
+}
 
 const TITLE_SENTENCE_END = /[。！？；;\n]/;
 

@@ -71,7 +71,11 @@ import {
 	unpackMemoryBundle,
 	updateMemory,
 	updateProjectBrief,
-	UNKNOWN_PROJECT_SCOPE,
+	unknownProjectScope,
+	currentLanguage,
+	setLanguage,
+	t,
+	writeConfigLanguage,
 	type ClueMode,
 	type MemoryBatchOperation,
 	type MemoryKind,
@@ -304,7 +308,7 @@ function getFlagBool(flags: Record<string, string | boolean>, key: string): bool
 function scopeFlag(flags: Record<string, string | boolean>, projectKey: string | null): string | undefined {
 	const raw = getFlagStr(flags, "scope");
 	if (raw === undefined) return undefined;
-	return resolveScope(raw, projectKey) ?? fail(UNKNOWN_PROJECT_SCOPE);
+	return resolveScope(raw, projectKey) ?? fail(unknownProjectScope());
 }
 
 function hasFlag(flags: Record<string, string | boolean>, key: string): boolean {
@@ -347,6 +351,7 @@ Read:
   clue dream [--full] [--all-projects] [--mark-done [--leave "1,2;3,4"]] [--json] | clue export [--project <key>] | clue log [--limit n]
   clue pack [--out <file.cluepack.gz>] [--include-all-recall] [--no-config] [--json]
   clue unpack <file.cluepack.gz> [--dry-run] [--import-config] [--json]
+  clue lang [zh|en]   (show or switch the interface language)
 
 Write (direct commit to Git; conflict-free logical undo):
   clue remember --kind <preference|decision|pitfall> --title "..." --body "..." [--boundary "..."] [--paths "ui,*.tsx"] [--evidence "agy:id#seq"] [--quote "<user's words>"] [--scope <key>] [--tags "a,b"] [--pinned]
@@ -533,6 +538,7 @@ function parseJsonOrNull(raw: string): Record<string, unknown> | null {
 async function main(): Promise<void> {
 	const { positionals, flags } = parseArgs(process.argv.slice(2));
 	const cmd = positionals[0];
+	loadClueConfig(getFlagStr(flags, "home"));
 
 	if (cmd === "version" || cmd === "--version" || (!cmd && getFlagBool(flags, "version"))) {
 		if (getFlagBool(flags, "json")) {
@@ -555,6 +561,30 @@ async function main(): Promise<void> {
 					? cmd
 					: undefined;
 		printHelp(target);
+		return;
+	}
+	if (cmd === "lang") {
+		const requested = positionals[1]?.trim().toLowerCase();
+		if (positionals.length > 2) fail(t("用法：clue lang [zh|en]", "Usage: clue lang [zh|en]"));
+		if (requested === undefined) {
+			console.log(currentLanguage());
+			return;
+		}
+		if (requested !== "zh" && requested !== "en") {
+			fail(t("用法：clue lang [zh|en]", "Usage: clue lang [zh|en]"));
+		}
+		if (isWorkerRole()) {
+			fail(t("只读执行窗格不能修改界面语言。", "Read-only workers cannot change the interface language."));
+		}
+		const home = resolveClueHome(getFlagStr(flags, "home"));
+		try {
+			writeConfigLanguage(home, requested);
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			fail(t(`无法写入 clue.config.json：${detail}`, `Could not write clue.config.json: ${detail}`));
+		}
+		setLanguage(requested);
+		console.log(t("界面语言已设为中文。请重启已打开的 AI 工具。", "Language set to English. Restart any open AI tools."));
 		return;
 	}
 	if (cmd === "hook") {

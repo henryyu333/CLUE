@@ -10,7 +10,7 @@ import { loadDispatchCheck } from "./dispatch.ts";
 import type { ObservedSession, ToolObservation } from "./observations.ts";
 import { makeAnchorExcerpt } from "./parsers/common.ts";
 import { formatErrorHistory, queryErrorHistory } from "./recurrence.ts";
-import { parseRelativeDate, sessionLabel, WITHDRAWN_LABEL } from "./search.ts";
+import { parseRelativeDate, sessionLabel, withdrawnLabel } from "./search.ts";
 import { TOOL_HARNESSES, toPosixPath } from "./tool-records.ts";
 
 export interface EvidenceScope {
@@ -247,7 +247,7 @@ export function fileHistoryReport(
 			`  标题: ${hit.title}`,
 			`  文件: ${hit.paths.join("、")}`,
 		);
-		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) lines.push(`  起因: #${request.seq} ${request.withdrawn ? `（${WITHDRAWN_LABEL}）` : ""}${request.text}`);
+		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) lines.push(`  起因: #${request.seq} ${request.withdrawn ? `（${withdrawnLabel()}）` : ""}${request.text}`);
 		if (hit.requests.length > REQUESTS_SHOWN) lines.push(`  另有 ${hit.requests.length - REQUESTS_SHOWN} 条更早的相关提问`);
 	}
 	return [...lines, ...(warnings.length ? ["", ...warnings] : [])].join("\n");
@@ -517,7 +517,7 @@ export function commitHistoryReport(
 		);
 		if (hit.requests.length === 0) lines.push("  起因: 这场会话没有保存用户消息");
 		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) {
-			lines.push(`  起因: #${request.seq} ${request.withdrawn ? `（${WITHDRAWN_LABEL}）` : ""}${request.text}`);
+			lines.push(`  起因: #${request.seq} ${request.withdrawn ? `（${withdrawnLabel()}）` : ""}${request.text}`);
 		}
 		if (hit.requests.length > REQUESTS_SHOWN) lines.push(`  另有 ${hit.requests.length - REQUESTS_SHOWN} 条更早的相关提问`);
 	}

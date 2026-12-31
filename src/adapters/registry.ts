@@ -1,25 +1,46 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { t } from "../core/i18n.ts";
 import { isSameOrSubPath } from "../core/project.ts";
 
 export type IntegrationMode = "native" | "mcp" | "mcp-compact" | "cli";
 
 export const INTEGRATION_MODE_DESCRIPTIONS: Record<IntegrationMode, { label: string; summary: string }> = {
-	native: {
-		label: "原生集成（扩展/Hook + MCP）",
-		summary: "会话开场自动注入核心记忆与索引，同时挂载工具，体验最完整。",
+	get native() {
+		return {
+			label: t("原生集成（扩展/Hook + MCP）", "Native integration (extension/hooks + MCP)"),
+			summary: t(
+				"会话开场自动注入核心记忆与索引，同时挂载工具，体验最完整。",
+				"Injects core memories and the index at session start and mounts the tools for the fullest experience.",
+			),
+		};
 	},
-	mcp: {
-		label: "标准 MCP + 通用技能",
-		summary: "写入工具的 MCP 配置并安装通用 Skill，通过 MCP 工具按需读写记忆与召回原话。",
+	get mcp() {
+		return {
+			label: t("标准 MCP + 通用技能", "Standard MCP + shared skill"),
+			summary: t(
+				"写入工具的 MCP 配置并安装通用 Skill，通过 MCP 工具按需读写记忆与召回原话。",
+				"Writes the tool's MCP config and installs the shared skill, using MCP tools for on-demand memory reads, writes, and recall.",
+			),
+		};
 	},
-	"mcp-compact": {
-		label: "精简 MCP（9 工具）+ 通用技能",
-		summary: "只暴露 9 个高频核心 MCP 工具，减少约三分之一上下文占用，适合工具数受限的客户端。",
+	get "mcp-compact"() {
+		return {
+			label: t("精简 MCP（9 工具）+ 通用技能", "Compact MCP (9 tools) + shared skill"),
+			summary: t(
+				"只暴露 9 个高频核心 MCP 工具，减少约三分之一上下文占用，适合工具数受限的客户端。",
+				"Exposes only the 9 most-used MCP tools, cutting context by about a third for clients with tool limits.",
+			),
+		};
 	},
-	cli: {
-		label: "纯 CLI + 通用技能（零配置改动）",
-		summary: "只安装通用 Skill，不改动宿主任何配置文件；AI 通过终端命令调用 clue。",
+	get cli() {
+		return {
+			label: t("纯 CLI + 通用技能（零配置改动）", "CLI only + shared skill (no config changes)"),
+			summary: t(
+				"只安装通用 Skill，不改动宿主任何配置文件；AI 通过终端命令调用 clue。",
+				"Installs only the shared skill without touching host config; the AI calls clue from the terminal.",
+			),
+		};
 	},
 };
 

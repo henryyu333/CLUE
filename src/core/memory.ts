@@ -2,7 +2,6 @@ import { isWorkerRole, type ClueConfig, type CluePaths, type InvokerInfo } from 
 import { withMemoryLock } from "./lock.ts";
 import {
 	MEMORY_KIND_LABEL,
-	WORKER_REFUSAL,
 	checkPinnedBudget,
 	checkUnchanged,
 	checkWriteGuard,
@@ -13,6 +12,7 @@ import {
 	readMemoriesStrict,
 	scanMemoryFields,
 	validateMemoryFields,
+	workerRefusal,
 	writeAndCommitMemories,
 	type Memory,
 	type MemoryBatchOperation,
@@ -27,7 +27,6 @@ import {
 } from "./memory-store.ts";
 import { findRelated } from "./related.ts";
 import {
-	UNKNOWN_PROJECT_SCOPE,
 	cleanLine,
 	normalizeForMatch,
 	normalizePaths,
@@ -35,6 +34,7 @@ import {
 	normalizeTags,
 	resolveScope,
 	textSimilarity,
+	unknownProjectScope,
 } from "./text.ts";
 
 export * from "./memory-store.ts";
@@ -48,7 +48,7 @@ export function rememberMemory(
 	input: RememberInput,
 	ctx: { defaultScope?: string | null; invoker: InvokerInfo },
 ): MemoryWriteResult {
-	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL };
+	if (isWorkerRole()) return { ok: false, message: workerRefusal() };
 	if (!isMemoryKind(input.kind)) {
 		return { ok: false, message: `未知记忆类型：${String(input.kind)}（可选：preference | decision | pitfall）。` };
 	}
@@ -72,7 +72,7 @@ export function rememberMemory(
 	if (valErr) return { ok: false, message: valErr };
 
 	const scope = resolveScope(input.scope, ctx.defaultScope, input.kind === "preference" ? "global" : (ctx.defaultScope ?? "global"));
-	if (!scope) return { ok: false, message: UNKNOWN_PROJECT_SCOPE };
+	if (!scope) return { ok: false, message: unknownProjectScope() };
 
 	return withMemoryLock(paths.lockPath, () => {
 		const guardErr = checkWriteGuard(paths);
@@ -174,9 +174,9 @@ export function updateMemory(
 	input: UpdateMemoryInput,
 	ctx: { defaultScope?: string | null; invoker: InvokerInfo },
 ): MemoryWriteResult {
-	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL };
+	if (isWorkerRole()) return { ok: false, message: workerRefusal() };
 	const nextScope = input.scope === undefined ? undefined : resolveScope(input.scope, ctx.defaultScope, "");
-	if (nextScope === null) return { ok: false, message: UNKNOWN_PROJECT_SCOPE };
+	if (nextScope === null) return { ok: false, message: unknownProjectScope() };
 
 	return withMemoryLock(paths.lockPath, () => {
 		const guardErr = checkWriteGuard(paths);
@@ -323,7 +323,7 @@ export function setMemoryArchived(
 	archived: boolean,
 	ctx: { invoker: InvokerInfo; forcePin?: boolean; reason?: string; supersededBy?: number; ifUpdatedAt?: string },
 ): MemoryWriteResult {
-	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL };
+	if (isWorkerRole()) return { ok: false, message: workerRefusal() };
 
 	return withMemoryLock(paths.lockPath, () => {
 		const guardErr = checkWriteGuard(paths);
@@ -485,7 +485,7 @@ export function applyMemoryBatch(
 	ctx: { invoker: InvokerInfo; forcePin?: boolean; summary?: string },
 ): MemoryBatchResult {
 	const nothing = { applied: 0, skipped: [], skippedItems: [], changedIds: [] };
-	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL, ...nothing };
+	if (isWorkerRole()) return { ok: false, message: workerRefusal(), ...nothing };
 	if (operations.length === 0) return { ok: true, message: "没有需要执行的整理操作。", ...nothing };
 
 	return withMemoryLock(paths.lockPath, () => {
@@ -650,7 +650,7 @@ export function setMemoryPinned(
 	pinned: boolean,
 	ctx: { invoker: InvokerInfo; ifUpdatedAt?: string },
 ): MemoryWriteResult {
-	if (isWorkerRole()) return { ok: false, message: WORKER_REFUSAL };
+	if (isWorkerRole()) return { ok: false, message: workerRefusal() };
 
 	return withMemoryLock(paths.lockPath, () => {
 		const guardErr = checkWriteGuard(paths);

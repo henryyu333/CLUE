@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isWorkerRole, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
 import { commitMemoryGitStrict, detectUnauthorizedChanges, resetMemoryGitIndex } from "./git.ts";
+import { t } from "./i18n.ts";
 import { atomicWriteFileSync } from "./lock.ts";
 import { scanMemoryContent } from "./security.ts";
 import type { HitStat } from "./stats.ts";
@@ -144,16 +145,21 @@ export interface MemoryWriteResult {
 }
 
 export const MEMORY_KIND_LABEL: Record<MemoryKind, string> = {
-	preference: "偏好",
-	decision: "决定",
-	pitfall: "踩坑",
+	get preference() { return t("偏好", "preference"); },
+	get decision() { return t("决定", "decision"); },
+	get pitfall() { return t("踩坑", "pitfall"); },
 };
 
-const MERGED_PREFIX = "合并自 ";
-export const mergedFrom = (ids: readonly number[]): string => MERGED_PREFIX + ids.map(id => `#${id}`).join("、");
-export const isMergedEntry = (m: Pick<Memory, "source">): boolean => m.source.startsWith(MERGED_PREFIX);
+export const mergedFrom = (ids: readonly number[]): string =>
+	t(`合并自 ${ids.map(id => `#${id}`).join("、")}`, `Merged from ${ids.map(id => `#${id}`).join(", ")}`);
+export const isMergedEntry = (m: Pick<Memory, "source">): boolean => /^(?:合并自 |Merged from )/.test(m.source);
 
-export const WORKER_REFUSAL = "当前是只读执行窗格（CLUE_ROLE=worker），不能写入或修改记忆。";
+export function workerRefusal(): string {
+	return t(
+		"当前是只读执行窗格（CLUE_ROLE=worker），不能写入或修改记忆。",
+		"Read-only worker (CLUE_ROLE=worker) cannot write or modify memories.",
+	);
+}
 
 const BASE_COLUMNS: readonly (keyof Memory)[] = [
 	"id",
@@ -290,7 +296,7 @@ export function coreLineCost(m: Pick<Memory, "title" | "body" | "boundary">): nu
 }
 
 export function checkWriteGuard(paths: CluePaths): string | null {
-	if (isWorkerRole()) return WORKER_REFUSAL;
+	if (isWorkerRole()) return workerRefusal();
 	const tampering = detectUnauthorizedChanges(paths.home);
 	if (tampering.dirty) {
 		return `记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），先运行 \`clue restore\`（丢弃）或 \`clue accept "<原因>"\`（保留）再写入。`;

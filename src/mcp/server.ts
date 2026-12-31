@@ -44,7 +44,7 @@ import {
 	unpackMemoryBundle,
 	updateMemory,
 	updateProjectBrief,
-	UNKNOWN_PROJECT_SCOPE,
+	unknownProjectScope,
 	type ClueConfig,
 	type CluePaths,
 	type MemoryBatchOperation,
@@ -556,7 +556,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const kind = kindRaw === "all" || isMemoryKind(kindRaw) ? kindRaw : "all";
 			const wantedScope = asStr(args.scope);
 			const scope = wantedScope ? resolveScope(wantedScope, projectKey) : projectKey;
-			if (wantedScope && !scope) return toolText(UNKNOWN_PROJECT_SCOPE, true);
+			if (wantedScope && !scope) return toolText(unknownProjectScope(), true);
 			const limit = Math.max(1, Math.min(20, Math.floor(asNum(args.limit) ?? 8)));
 			const hits = searchMemories(paths, {
 				query,

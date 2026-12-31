@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
+import { t } from "../core/i18n.ts";
 import {
 	extractBestSnippet,
 	normalizeSearchText,
@@ -61,7 +62,9 @@ export interface RecallHit {
 
 type SessionLabel = Pick<RecallHit, "sessionId" | "harness" | "project" | "isNoise" | "isCurrent" | "isDispatched">;
 
-export const WITHDRAWN_LABEL = "已撤回";
+export function withdrawnLabel(): string {
+	return t("已撤回", "withdrawn");
+}
 
 /** One-line session header shared by every recall surface. */
 export function sessionLabel(session: SessionLabel, position: string, ts: string): string {
@@ -79,7 +82,7 @@ export function sessionLabel(session: SessionLabel, position: string, ts: string
 }
 
 export function formatRecallHit(hit: RecallHit): string {
-	return `${sessionLabel(hit, `#${hit.seq} ${hit.role}${hit.isWithdrawn ? ` | ${WITHDRAWN_LABEL}` : ""}`, hit.ts)}\n  标题: ${hit.title}\n  原话: ${hit.snippet}`;
+	return `${sessionLabel(hit, `#${hit.seq} ${hit.role}${hit.isWithdrawn ? ` | ${withdrawnLabel()}` : ""}`, hit.ts)}\n  标题: ${hit.title}\n  原话: ${hit.snippet}`;
 }
 
 export interface RecentSessionAnchor {
@@ -1031,7 +1034,7 @@ export function showSessionWindow(dbPath: string, opts: ShowOptions): ShowResult
 			for (const t of preTools) blocks.push(formatToolTraceBlock(t, ++toolCounter));
 		}
 		for (const m of capped) {
-			blocks.push(`[#${m.seq} ${m.role.toUpperCase()}${"withdrawn" in m ? ` · ${WITHDRAWN_LABEL}` : ""}${m.ts ? ` @ ${m.ts.slice(0, 19)}` : ""}]\n${m.content}`);
+			blocks.push(`[#${m.seq} ${m.role.toUpperCase()}${"withdrawn" in m ? ` · ${withdrawnLabel()}` : ""}${m.ts ? ` @ ${m.ts.slice(0, 19)}` : ""}]\n${m.content}`);
 			const afterTools = toolsByAfterSeq.get(m.seq);
 			if (afterTools && afterTools.length > 0) {
 				for (const t of afterTools) blocks.push(formatToolTraceBlock(t, ++toolCounter));

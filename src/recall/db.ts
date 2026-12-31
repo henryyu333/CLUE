@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { openSqlite, type Database, type SqlDatabase } from "../core/sqlite.ts";
+import { t } from "../core/i18n.ts";
 import { tokenizeTextForIndex } from "../core/text.ts";
 import { chunkMessageContent } from "./chunker.ts";
 import type { CommitRow } from "./commits.ts";
@@ -26,9 +27,18 @@ export function stampSourceKey(sourceKey: string): string {
 	return sourceKey.startsWith(SOURCE_KEY_PREFIX) ? sourceKey : `${SOURCE_KEY_PREFIX}${sourceKey}`;
 }
 
-const STALE_WRITER_MESSAGE =
-	"会话索引已由新版 clue 升级，当前工具仍在运行旧版 clue。请重启该工具；重启前可在终端用 clue recall 查询";
-const NEWER_SCHEMA_MESSAGE = "会话索引由更新版本的 clue 建立，当前版本只能读取、不能刷新；请升级 clue 或重启当前工具";
+function staleWriterMessage(): string {
+	return t(
+		"会话索引已由新版 clue 升级，当前工具仍在运行旧版 clue。请重启该工具；重启前可在终端用 clue recall 查询",
+		"Session index was upgraded by a newer clue, but this tool still runs an older clue. Restart that tool; until then query sessions in the terminal with clue recall",
+	);
+}
+function newerSchemaMessage(): string {
+	return t(
+		"会话索引由更新版本的 clue 建立，当前版本只能读取、不能刷新；请升级 clue 或重启当前工具",
+		"Session index was created by a newer clue version. This version can only read it and cannot refresh it; upgrade clue or restart the current tool",
+	);
+}
 
 /** Raised instead of writing to an index whose schema this build does not know. Reading stays possible. */
 export class NewerRecallSchemaError extends Error {}
@@ -238,11 +248,11 @@ function runSchemaMigration(db: SqlDatabase): void {
 			DROP TRIGGER IF EXISTS sessions_writer_update;
 			CREATE TRIGGER sessions_writer_insert BEFORE INSERT ON sessions
 			WHEN NEW.source_key NOT GLOB '${SOURCE_KEY_PREFIX}*' BEGIN
-				SELECT RAISE(ABORT, '${STALE_WRITER_MESSAGE}');
+				SELECT RAISE(ABORT, '${staleWriterMessage()}');
 			END;
 			CREATE TRIGGER sessions_writer_update BEFORE UPDATE OF source_key ON sessions
 			WHEN NEW.source_key NOT GLOB '${SOURCE_KEY_PREFIX}*' BEGIN
-				SELECT RAISE(ABORT, '${STALE_WRITER_MESSAGE}');
+				SELECT RAISE(ABORT, '${staleWriterMessage()}');
 			END;
 			DELETE FROM index_sources;
 		`);
@@ -386,7 +396,7 @@ function hasTable(db: SqlDatabase, name: string): boolean {
 export function openRecallDb(dbPath: string): Database {
 	const db = openSqlite(dbPath);
 	try {
-		if (getUserVersion(db) > RECALL_SCHEMA_VERSION) throw new NewerRecallSchemaError(NEWER_SCHEMA_MESSAGE);
+		if (getUserVersion(db) > RECALL_SCHEMA_VERSION) throw new NewerRecallSchemaError(newerSchemaMessage());
 		configureWritePragmas(db);
 		if (getUserVersion(db) < RECALL_SCHEMA_VERSION) {
 			runSchemaMigration(db);

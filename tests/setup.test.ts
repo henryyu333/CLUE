@@ -24,6 +24,7 @@ function setupTestEnv(home: string, memory: string, path?: string): Record<strin
 		XDG_DATA_HOME: join(home, ".local", "share"),
 		APPDATA: join(home, "AppData", "Roaming"),
 		LOCALAPPDATA: join(home, "AppData", "Local"),
+		CLUE_LANG: "zh",
 	};
 	for (const key of ["CLUE_ROLE", "CLUE_HARNESS", "CLUE_CLEAN", "CLUE_MODE"]) delete env[key];
 	for (const key of Object.keys(env)) {

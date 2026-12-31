@@ -4,6 +4,7 @@ import { basename, isAbsolute, resolve } from "node:path";
 import { openRecallDbForRead } from "../recall/db.ts";
 import type { CluePaths } from "./config.ts";
 import type { MemoryKind, MemoryWithStats } from "./memory-store.ts";
+import { t } from "./i18n.ts";
 import { isSameOrSubPath } from "./project.ts";
 import { redactSecrets } from "./security.ts";
 import type { SqlDatabase } from "./sqlite.ts";
@@ -12,9 +13,9 @@ import { localDay } from "./text.ts";
 /** v0.1.7 advisory review signals for `health` / `dream`; never drive automatic changes. */
 export type ReviewSignalType = "version-mismatch" | "implementation-change" | "procedure-requirement";
 export const REVIEW_SIGNAL_LABEL: Record<ReviewSignalType, string> = {
-	"version-mismatch": "版本不一致",
-	"implementation-change": "实现已变更",
-	"procedure-requirement": "流程表述待复核",
+	get "version-mismatch"() { return t("版本不一致", "version mismatch"); },
+	get "implementation-change"() { return t("实现已变更", "implementation changed"); },
+	get "procedure-requirement"() { return t("流程表述待复核", "procedure wording needs review"); },
 };
 export interface ReviewSignalEvidence {
 	source: "manifest" | "git" | "memory" | "recall";

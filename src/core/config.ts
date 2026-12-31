@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { setLanguage, type Language } from "./i18n.ts";
 
 export interface ClueLimits {
 	/** Max characters for a memory's short 1-line title. */
@@ -63,6 +64,7 @@ export interface ClueRecallConfig {
 
 export interface ClueConfig {
 	home: string;
+	language: Language;
 	limits: ClueLimits;
 	projectWorkflows: readonly ProjectWorkflowRule[];
 	readOnlyGuard: boolean;
@@ -118,6 +120,55 @@ export const DEFAULT_LIMITS: ClueLimits = {
 	dreamMaxWrites: 15,
 	coldDays: 60,
 };
+
+export const ENGLISH_LIMITS: ClueLimits = {
+	...DEFAULT_LIMITS,
+	titleChars: 96,
+	bodyChars: 840,
+	boundaryChars: 280,
+	briefChars: 480,
+	bootCoreChars: 2800,
+	bootIndexChars: 4000,
+};
+
+export function parseLanguageValue(raw: unknown): Language | null {
+	if (typeof raw !== "string") return null;
+	const value = raw.trim().toLowerCase();
+	return value === "zh" || value === "en" ? value : null;
+}
+
+/** Read the language explicitly configured for this home, ignoring environment and defaults. */
+export function configuredLanguage(home: string): Language | null {
+	const file = join(home, "clue.config.json");
+	if (!existsSync(file)) return null;
+	try {
+		const parsed = JSON.parse(readFileSync(file, "utf8")) as { language?: unknown };
+		return parseLanguageValue(parsed?.language);
+	} catch {
+		return null;
+	}
+}
+
+/** Persist the interface language while keeping every other field in clue.config.json. */
+export function writeConfigLanguage(home: string, language: Language): void {
+	const file = join(home, "clue.config.json");
+	let config: Record<string, unknown> = {};
+	if (existsSync(file)) {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(readFileSync(file, "utf8"));
+		} catch (error) {
+			throw new Error(error instanceof Error ? error.message : String(error));
+		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			throw new Error("clue.config.json must be a JSON object");
+		}
+		config = parsed as Record<string, unknown>;
+	}
+	config.language = language;
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+}
 
 export const DEFAULT_WORKTREE_SUFFIXES = ["fix", "wt", "worktree", "dev", "tmp"] as const;
 export const DEFAULT_WORKSPACE_ROOTS = ["workspace", "projects", "code", "dev", "src"] as const;
@@ -236,10 +287,35 @@ export function detectInvoker(): InvokerInfo {
 	return { harness: harness || "cli", session };
 }
 
+interface RawClueConfig {
+	language?: unknown;
+	limits?: Partial<ClueLimits>;
+	projectWorkflows?: Array<ProjectWorkflowRule & { intentSkipSlots?: string[]; briefSkipSlots?: string[] }>;
+	readOnlyGuard?: boolean;
+	autoRecall?: boolean;
+	worktreeSuffixes?: string[];
+	workspaceRoots?: string[];
+	projectAliases?: Record<string, string>;
+	dreamModelAllowlist?: string[];
+	synonyms?: Record<string, string[]>;
+	ruleFiles?: unknown;
+	recall?: { customSources?: unknown; dispatchedMarkers?: unknown };
+}
+
 export function loadClueConfig(explicitHome?: string): ClueConfig {
 	const home = resolveClueHome(explicitHome);
 	const configFile = join(home, "clue.config.json");
-	let limits: ClueLimits = { ...DEFAULT_LIMITS };
+	let raw: RawClueConfig | null = null;
+	if (existsSync(configFile)) {
+		try {
+			raw = JSON.parse(readFileSync(configFile, "utf8")) as RawClueConfig;
+		} catch {
+			// Fall back cleanly to defaults if user config JSON is malformed
+		}
+	}
+	const language: Language = parseLanguageValue(process.env.CLUE_LANG) ?? parseLanguageValue(raw?.language) ?? "zh";
+	setLanguage(language);
+	let limits: ClueLimits = { ...(language === "en" ? ENGLISH_LIMITS : DEFAULT_LIMITS) };
 	let projectWorkflows: readonly ProjectWorkflowRule[] = [];
 	let readOnlyGuard = true;
 	// Default false to preserve provider KV prefix cache; enable explicitly in clue.config.json if desired.
@@ -253,31 +329,17 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 	let customSources: CustomRecallSource[] = [];
 	let dispatchedMarkers: string[] = [];
 
-	if (existsSync(configFile)) {
-		try {
-			const raw = JSON.parse(readFileSync(configFile, "utf8")) as Partial<{
-				limits: Partial<ClueLimits>;
-				projectWorkflows: Array<ProjectWorkflowRule & { intentSkipSlots?: string[]; briefSkipSlots?: string[] }>;
-				readOnlyGuard: boolean;
-				autoRecall: boolean;
-				worktreeSuffixes: string[];
-				workspaceRoots: string[];
-				projectAliases: Record<string, string>;
-				dreamModelAllowlist: string[];
-				synonyms: Record<string, string[]>;
-				ruleFiles: unknown;
-				recall: { customSources?: unknown; dispatchedMarkers?: unknown };
-			}>;
-			if (raw.limits && typeof raw.limits === "object") {
-				const validated: Partial<ClueLimits> = {};
-				for (const key of Object.keys(DEFAULT_LIMITS) as (keyof ClueLimits)[]) {
-					const val = raw.limits[key];
-					if (typeof val === "number" && Number.isFinite(val) && val > 0) {
-						validated[key] = Math.floor(val);
-					}
+	if (raw) {
+		if (raw.limits && typeof raw.limits === "object") {
+			const validated: Partial<ClueLimits> = {};
+			for (const key of Object.keys(DEFAULT_LIMITS) as (keyof ClueLimits)[]) {
+				const val = raw.limits[key];
+				if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+					validated[key] = Math.floor(val);
 				}
-				limits = { ...limits, ...validated };
 			}
+			limits = { ...limits, ...validated };
+		}
 			if (Array.isArray(raw.projectWorkflows)) {
 				projectWorkflows = raw.projectWorkflows
 					.filter(w => w && typeof w.detectFile === "string" && w.detectFile.trim())
@@ -351,13 +413,11 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 					customSources.push(source);
 				}
 			}
-		} catch {
-			// Fall back cleanly to defaults if user config JSON is malformed
-		}
 	}
 
 	return {
 		home,
+		language,
 		limits,
 		projectWorkflows,
 		readOnlyGuard,

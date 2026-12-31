@@ -85,6 +85,7 @@ function runCli(
 		HOME: opts.home,
 		USERPROFILE: opts.home,
 		CLUE_HOME: opts.memory,
+		CLUE_LANG: "zh",
 	};
 	delete env.CLUE_ROLE;
 	delete env.CLUE_CLEAN;

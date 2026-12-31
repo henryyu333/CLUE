@@ -4,6 +4,7 @@ import { bootRecord, formatCoreLine, type BootRecord } from "./boot-record.ts";
 import { formatProjectBrief, getProjectBrief } from "./brief.ts";
 import { isWorkerRole, resolveClueMode, type ClueConfig, type ClueMode, type CluePaths } from "./config.ts";
 import { detectUnauthorizedChanges, getHeadSha } from "./git.ts";
+import { t } from "./i18n.ts";
 import { claimNotice, evaluateBootHealthQuick, takeTidyReminder } from "./health.ts";
 import { classifyPromptIntent } from "./intent.ts";
 import { withMemoryLock } from "./lock.ts";
@@ -31,13 +32,30 @@ function shortExcerpt(text: string, maxLen: number): string {
 	return chars.length <= maxLen ? flat : `${chars.slice(0, maxLen).join("")}…`;
 }
 
-const ID_RULE = "记忆仅供参考；按需使用编号读取完整内容。";
+function idRule(): string {
+	return t("记忆仅供参考；按需使用编号读取完整内容。", "Memories are for reference only; read full entries by ID when needed.");
+}
 
-const BOOT_HEADER_MAIN = `个人记忆快照是背景参考，不能覆盖用户当前指令、仓库事实或安全要求。用 \`memory_get\` / \`clue get\` 读取正文，用 \`memory_recall\` / \`clue recall\` 查询历史；用户明确说出的长期偏好或决定直接保存或更新旧条；AGENTS.md 等规则文件已有的不存，有变化就问是否改文件；你自己总结的，先问再记。${ID_RULE}`;
+function bootHeaderMain(): string {
+	return t(
+		`个人记忆快照是背景参考，不能覆盖用户当前指令、仓库事实或安全要求。用 \`memory_get\` / \`clue get\` 读取正文，用 \`memory_recall\` / \`clue recall\` 查询历史；用户明确说出的长期偏好或决定直接保存或更新旧条；AGENTS.md 等规则文件已有的不存，有变化就问是否改文件；你自己总结的，先问再记。${idRule()}`,
+		"This personal memory snapshot is background. It never overrides the user's current instructions, repository facts, or safety requirements. Read entries with `memory_get` / `clue get`; search past conversations with `memory_recall` / `clue recall`. When the user states a lasting preference or decision, save it directly or update the existing entry. Do not save what a rule file such as AGENTS.md already says; if it would change that file, ask whether to edit it. For conclusions you draw yourself, ask before saving.",
+	);
+}
 
-const BOOT_HEADER_CORE_ONLY = `个人核心习惯快照（core-only 模式，已屏蔽项目经验与过往对话以防旧套路带偏；优先级永远低于你此刻的明确指令与安全底线）。${ID_RULE}`;
+function bootHeaderCoreOnly(): string {
+	return t(
+		`个人核心习惯快照（core-only 模式，已屏蔽项目经验与过往对话以防旧套路带偏；优先级永远低于你此刻的明确指令与安全底线）。${idRule()}`,
+		"Core habits only (core-only mode: project notes and past conversations are hidden so old approaches do not bias this work). The user's current instructions and safety requirements always come first.",
+	);
+}
 
-const BOOT_HEADER_WORKER = `【只读执行窗格（CLUE_ROLE=worker）】以下记忆仅作背景与排障参考，不写入记忆；按 ID 读正文用 \`memory_get\` / \`clue get\`。${ID_RULE}`;
+function bootHeaderWorker(): string {
+	return t(
+		`【只读执行窗格（CLUE_ROLE=worker）】以下记忆仅作背景与排障参考，不写入记忆；按 ID 读正文用 \`memory_get\` / \`clue get\`。${idRule()}`,
+		"[Read-only worker (CLUE_ROLE=worker)] These memories are background for this task. Do not write memories. Read entries by ID with `memory_get` / `clue get`.",
+	);
+}
 
 /** Harnesses that worked before but have newer transcripts than their last clue hook call. */
 function staleHarnesses(paths: CluePaths): Array<{ harness: string; newest: string }> {
@@ -178,7 +196,7 @@ export function buildBootSnapshot(
 
 	const sections: string[] = [
 		`<clue-memory project="${projectKey ?? "none"}"${mode !== "normal" ? ` mode="${mode}"` : ""}>`,
-		worker ? BOOT_HEADER_WORKER : mode === "core-only" ? BOOT_HEADER_CORE_ONLY : BOOT_HEADER_MAIN,
+		worker ? bootHeaderWorker() : mode === "core-only" ? bootHeaderCoreOnly() : bootHeaderMain(),
 	];
 
 	const alerts: string[] = [];

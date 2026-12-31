@@ -16,7 +16,16 @@ import {
 import { INTEGRATION_MODE_DESCRIPTIONS, type IntegrationMode } from "../adapters/registry.ts";
 import { inspectAdapterState, type CustomMcpRecord } from "../adapters/state.ts";
 import { indexRecallSessions, recallIndexOptions, type IndexSummary } from "../recall/store.ts";
-import { getCluePaths, loadClueConfig, type ClueConfig, type CluePaths } from "./config.ts";
+import {
+	configuredLanguage,
+	getCluePaths,
+	loadClueConfig,
+	parseLanguageValue,
+	writeConfigLanguage,
+	type ClueConfig,
+	type CluePaths,
+} from "./config.ts";
+import { currentLanguage, setLanguage, t, type Language } from "./i18n.ts";
 import { ensureClueStorage } from "./storage.ts";
 import { detectUnauthorizedChanges, getHeadSha } from "./git.ts";
 import { inspectMemoriesFile } from "./memory.ts";
@@ -46,9 +55,79 @@ export interface SetupCustomMcpResult {
 	notes: string[];
 }
 
+export interface UiLanguageDetectionOptions {
+	platform?: string;
+	env?: Record<string, string | undefined>;
+	run?: (command: string, args: readonly string[]) => string | null;
+	memoryTitles?: readonly string[];
+}
+
+/** Detect the interface language for setup without relying on Intl. */
+export function detectUiLanguage(options: UiLanguageDetectionOptions = {}): Language {
+	const titles = options.memoryTitles ?? [];
+	if (titles.length > 0) {
+		const hanTitles = titles.filter(title => /[\u4e00-\u9fff]/.test(title)).length;
+		if (hanTitles * 2 > titles.length) return "zh";
+	}
+	const platform = options.platform ?? process.platform;
+	const env = options.env ?? process.env;
+	const run =
+		options.run ??
+		((command: string, args: readonly string[]): string | null => {
+			try {
+				return execFileSync(command, [...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+			} catch {
+				return null;
+			}
+		});
+	if (platform === "darwin") {
+		const output = run("defaults", ["read", "-g", "AppleLanguages"]);
+		const match = output?.match(/"([^"]+)"|([A-Za-z][A-Za-z0-9_-]*)/);
+		const locale = (match?.[1] ?? match?.[2] ?? "").toLowerCase();
+		return locale.startsWith("zh") ? "zh" : "en";
+	}
+	if (platform === "win32") {
+		const output = run("reg", ["query", "HKCU\\Control Panel\\International", "/v", "LocaleName"]);
+		const locale = output?.match(/LocaleName\s+REG_SZ\s+(\S+)/i)?.[1]?.toLowerCase() ?? "";
+		return locale.startsWith("zh") ? "zh" : "en";
+	}
+	const locale =
+		[env.LC_ALL, env.LC_MESSAGES, env.LANG]
+			.find(value => typeof value === "string" && value.trim().length > 0)
+			?.trim()
+			.toLowerCase() ?? "";
+	return locale.startsWith("zh") ? "zh" : "en";
+}
+
+function setupLanguageIsExplicit(home: string): boolean {
+	return parseLanguageValue(process.env.CLUE_LANG) !== null || configuredLanguage(home) !== null;
+}
+
+function applySetupLanguage(config: ClueConfig, paths: CluePaths, platform: string): boolean {
+	const explicit = setupLanguageIsExplicit(config.home);
+	if (explicit) return true;
+	let titles: string[] = [];
+	if (existsSync(paths.memoriesPath)) {
+		try {
+			titles = inspectMemoriesFile(paths).rows.map(row => row.title);
+		} catch {
+			titles = [];
+		}
+	}
+	const detected = detectUiLanguage({ platform, memoryTitles: titles });
+	setLanguage(detected);
+	config.language = detected;
+	return false;
+}
+
+function formatLanguageLine(): string {
+	return t("界面语言：中文（改用英文：clue lang en）", "Language: English (switch to Chinese: clue lang zh)");
+}
+
 export interface SetupReport {
 	ok: boolean;
 	home: string;
+	language: Language;
 	dryRun: boolean;
 	strict: boolean;
 	preflight: SetupPreflight;
@@ -85,6 +164,7 @@ export interface SetupGenericOption {
 export interface SetupDiscoveryReport {
 	ok: boolean;
 	home: string;
+	language: Language;
 	preflight: SetupPreflight;
 	adapters: DiscoveredAdapterOption[];
 	customMcp: CustomMcpRecord[];
@@ -211,6 +291,7 @@ export function discoverSetup(options: SetupDiscoveryOptions = {}): SetupDiscove
 	return {
 		ok: preflight.ok,
 		home: config.home,
+		language: currentLanguage(),
 		preflight,
 		adapters,
 		customMcp: state.customMcp,
@@ -220,7 +301,7 @@ export function discoverSetup(options: SetupDiscoveryOptions = {}): SetupDiscove
 }
 
 export function formatDiscoveryReport(report: SetupDiscoveryReport): string {
-	const lines: string[] = ["🔍 clue setup 探测结果（只读）"];
+	const lines: string[] = ["🔍 clue setup 探测结果（只读）", formatLanguageLine()];
 	if (!report.preflight.ok) {
 		lines.push(...report.preflight.errors.map(error => `❌ ${error}`));
 	} else if (report.preflight.warnings.length > 0) {
@@ -281,6 +362,7 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 	const platform = options.platform ?? process.platform;
 	const config = loadClueConfig(options.home);
 	const paths = getCluePaths(config.home);
+	const languageExplicit = applySetupLanguage(config, paths, platform);
 	let preflight: SetupPreflight;
 	try {
 		preflight = preflightSetup(config, paths, homeDir);
@@ -291,6 +373,7 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 	const report: SetupReport = {
 		ok: false,
 		home: config.home,
+		language: currentLanguage(),
 		dryRun: options.dryRun === true,
 		strict: options.strict === true,
 		preflight,
@@ -393,6 +476,18 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 		return report;
 	}
 
+	if (!languageExplicit) {
+		try {
+			writeConfigLanguage(config.home, currentLanguage());
+		} catch (error) {
+			preflight.warnings.push(
+				t(
+					`无法保存界面语言：${error instanceof Error ? error.message : String(error)}`,
+					`Could not save the interface language: ${error instanceof Error ? error.message : String(error)}`,
+				),
+			);
+		}
+	}
 	try {
 		ensureClueStorage(config);
 		report.storage = verifyStorage(paths);
@@ -565,6 +660,7 @@ export function formatSetupReport(report: SetupReport): string {
 	const lines = [
 		report.ok ? "✅ clue setup 完成" : "❌ clue setup 未完成",
 		`记忆库：${report.home}`,
+		formatLanguageLine(),
 		`存储：${report.storage.detail}`,
 	];
 	if (report.preflight.errors.length > 0) lines.push(...report.preflight.errors.map(error => `- ${error}`));
