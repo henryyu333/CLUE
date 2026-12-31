@@ -438,7 +438,10 @@ describe("English prompts and outputs", () => {
 				["xylophone missing term"],
 			);
 			expectNoHan(searchNone);
-			expectNoHan(answerRecall(config, paths, { query: "xylophone missing term", cwd, project: "alpha" }).text);
+			// Recall refreshes the index first, and Bun fixes the home directory at startup: only a separate process stays out of the real one.
+			const recalled = runCli(root, memory, ["recall", "xylophone missing term"]);
+			expect(recalled.stdout).toContain("No past conversation matches");
+			expectNoHan(recalled.stdout);
 			expectNoHan(answerRecall(config, paths, { query: "x", file: "note.txt", cwd, project: "alpha" }).text);
 
 			const receipt = buildReceiptData(paths, { project: "alpha", session: "sess-en" });
