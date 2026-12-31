@@ -396,24 +396,36 @@ export function getRecommendedIntegrationMode(spec: AdapterSpec): { mode: Integr
 	if (spec.tier === "mcp-only") {
 		return {
 			mode: "mcp",
-			reason: "该工具通过 MCP 接入；写入 MCP 配置并安装通用技能即可按需读写记忆与召回原话。",
+			reason: t(
+				"该工具通过 MCP 接入；写入 MCP 配置并安装通用技能即可按需读写记忆与召回原话。",
+				"This tool integrates through MCP; write its MCP config and install the shared skill to read and write memories and recall conversations on demand.",
+			),
 		};
 	}
 	if (spec.tier === "extension") {
 		return {
 			mode: "native",
-			reason: "支持原生扩展，可自动注入核心记忆与工具，无需改动其他配置文件。",
+			reason: t(
+				"支持原生扩展，可自动注入核心记忆与工具，无需改动其他配置文件。",
+				"Supports a native extension that injects core memories and tools automatically without changing other config files.",
+			),
 		};
 	}
 	if (spec.mcpKind === "none") {
 		return {
 			mode: "native",
-			reason: "支持 Hermes 原生 Hook，但需要按提示手动补充 config.yaml；不想改配置时可选择纯 CLI 模式。",
+			reason: t(
+				"支持 Hermes 原生 Hook，但需要按提示手动补充 config.yaml；不想改配置时可选择纯 CLI 模式。",
+				"Supports Hermes native hooks, but config.yaml must be edited manually as instructed; choose CLI-only mode if you do not want to change config.",
+			),
 		};
 	}
 	return {
 		mode: "native",
-		reason: "支持原生 Hook，可自动注入核心记忆，并同时接入 MCP 与技能，体验最完整。",
+		reason: t(
+			"支持原生 Hook，可自动注入核心记忆，并同时接入 MCP 与技能，体验最完整。",
+			"Supports native hooks that inject core memories automatically, plus MCP and the shared skill for the fullest experience.",
+		),
 	};
 }
 

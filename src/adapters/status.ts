@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { t } from "../core/i18n.ts";
 import {
 	hasYamlUncommentedPattern,
 	isRecord,
@@ -323,7 +324,12 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 				"wired",
 				fields.skillWired === true ? "skill OK" : "",
 				fields.mcpWired === true ? "mcp OK" : "",
-				fields.hookApproved === false ? "Codex 尚未批准当前的 clue hook，不会执行；请在 Codex 里输入 /hooks 批准" : "",
+				fields.hookApproved === false
+					? t(
+							"Codex 尚未批准当前的 clue hook，不会执行；请在 Codex 里输入 /hooks 批准",
+							"Codex has not approved the current clue hook, so it will not run; enter /hooks in Codex to approve it",
+						)
+					: "",
 				fields.nativeMemoryDisabled === false ? "warning: native memory is ON" : "",
 				fields.staleGuard ? `obsolete guard hook present (re-run \`clue install ${target}\`)` : "",
 			]

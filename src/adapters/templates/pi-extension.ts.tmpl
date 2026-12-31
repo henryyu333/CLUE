@@ -41,6 +41,7 @@ import {
 	unmatchedTerms,
 	setMemoryArchived,
 	skippedBriefSlots,
+	t,
 	undoMemoryCommit,
 	undoSessionCommits,
 	unpackMemoryBundle,
@@ -184,7 +185,10 @@ export default function clueMemory(pi: HostApi) {
 		compactions += 1;
 		return {
 			context: [
-				"若本段对话里有值得长期记住、尚未写入 clue 的结论（用户偏好、关键决定、踩坑根因、项目停点变化），在摘要末尾单列一节「待记忆线索」。",
+				t(
+					"若本段对话里有值得长期记住、尚未写入 clue 的结论（用户偏好、关键决定、踩坑根因、项目停点变化），在摘要末尾单列一节「待记忆线索」。",
+					"If this conversation has lasting conclusions not yet saved in clue (preferences, decisions, root causes, checkpoint changes), add a separate \"Memory clues\" section at the end of the summary.",
+				),
 			],
 		};
 	});
@@ -254,7 +258,14 @@ export default function clueMemory(pi: HostApi) {
 		const oneShot = ctx.mode === "print" || ctx.mode === "json";
 		const notices = noticesTaken || oneShot ? null : takeUserNotices(config, paths, { modelName: modelNameOf(ctx) });
 		noticesTaken = true;
-		const content = [receipt && `✦ clue 本轮已记下（说「撤掉 #编号」或「撤回记忆」可撤回）\n${receipt}`, notices]
+		const content = [
+			receipt &&
+				t(
+					`✦ clue 本轮已记下（说「撤掉 #编号」或「撤回记忆」可撤回）\n${receipt}`,
+					`✦ clue recorded changes this turn (say "undo #id" or "undo that memory" to undo)\n${receipt}`,
+				),
+			notices,
+		]
 			.filter(Boolean)
 			.join("\n\n");
 		if (!content) return;
@@ -276,7 +287,7 @@ export default function clueMemory(pi: HostApi) {
 		handler: (args, ctx) => {
 			const sub = (args ?? "").trim();
 			if (sub === "wrap") {
-				pi.sendUserMessage?.("收尾");
+				pi.sendUserMessage?.(t("收尾", "wrap up"));
 				return;
 			}
 			const proj = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
@@ -333,7 +344,16 @@ export default function clueMemory(pi: HostApi) {
 		async execute(_id: string, params: { ids: number[] }, _s: unknown, _u: unknown, ctx: HostContext) {
 			const rows = getMemoriesByIds(paths, params.ids, true, traceSessionKey(HARNESS, sessionId(ctx)));
 			for (const r of rows) viewed.add(`mem:${r.id}`);
-			return { content: [{ type: "text", text: rows.length ? formatMemoryList(rows, listMemoryQuotes(paths)) : "未找到对应编号的记忆。" }] };
+			return {
+				content: [
+					{
+						type: "text",
+						text: rows.length
+							? formatMemoryList(rows, listMemoryQuotes(paths))
+							: t("未找到对应编号的记忆。", "No memory found for those IDs."),
+					},
+				],
+			};
 		},
 	});
 
@@ -384,7 +404,18 @@ export default function clueMemory(pi: HostApi) {
 		parameters: z.object({ project: z.string().optional(), format: z.enum(["text", "json"]).optional() }),
 		async execute(_id: string, params: { project?: string; format?: "text" | "json" }, _s: unknown, _u: unknown, ctx: HostContext) {
 			if (params.format !== undefined && params.format !== "text" && params.format !== "json") {
-				return { isError: true, content: [{ type: "text", text: `format 仅支持 "text" 或 "json"（收到：${String(params.format)}）。` }] };
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: t(
+								`format 仅支持 "text" 或 "json"（收到：${String(params.format)}）。`,
+								`format supports only "text" or "json" (got ${String(params.format)}).`,
+							),
+						},
+					],
+				};
 			}
 			const proj = params.project?.trim().toLowerCase() || resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 			const trace = buildSessionTrace(config, paths, { project: proj, session: traceSessionKey(HARNESS, sessionId(ctx)) });
@@ -408,7 +439,10 @@ export default function clueMemory(pi: HostApi) {
 			const m = health.metrics;
 			const out = [
 				`Project: ${projectKey ?? "global"}${identity.remoteKey ? ` (${identity.remoteKey})` : ""}`,
-				`Active: ${m.totalActive} (偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived})`,
+				t(
+					`Active: ${m.totalActive} (偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived})`,
+					`Active: ${m.totalActive} (preferences ${m.byKind.preference} · decisions ${m.byKind.decision} · pitfalls ${m.byKind.pitfall} · pinned ${m.pinned} · archived ${m.archived})`,
+				),
 				`Pinned Budget: ${part.pinnedCharsUsed}/${config.limits.bootCoreChars} chars${part.pinnedOverflow > 0 ? ` (${part.pinnedOverflow} overflow)` : ""}`,
 				`Health: ${health.status}${health.reasons.length ? ` (${health.reasons.join("; ")})` : ""}`,
 				...(brief ? ["", "=== Brief ===", formatProjectBrief(brief)] : []),
@@ -672,7 +706,18 @@ export default function clueMemory(pi: HostApi) {
 		parameters: z.object({ format: z.enum(["text", "json"]).optional() }),
 		async execute(_id: string, params: { format?: "text" | "json" }, _s: unknown, _u: unknown, ctx: HostContext) {
 			if (params.format !== undefined && params.format !== "text" && params.format !== "json") {
-				return { isError: true, content: [{ type: "text", text: `format 仅支持 "text" 或 "json"（收到：${String(params.format)}）。` }] };
+				return {
+					isError: true,
+					content: [
+						{
+							type: "text",
+							text: t(
+								`format 仅支持 "text" 或 "json"（收到：${String(params.format)}）。`,
+								`format supports only "text" or "json" (got ${String(params.format)}).`,
+							),
+						},
+					],
+				};
 			}
 			const data = buildReceiptData(paths, {
 				project: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes),
@@ -760,7 +805,18 @@ export default function clueMemory(pi: HostApi) {
 			const action = params.action ?? "plan";
 			if (action === "plan") {
 				if (params.format !== undefined && params.format !== "text" && params.format !== "json") {
-					return { isError: true, content: [{ type: "text", text: `format 仅支持 "text" 或 "json"（收到：${String(params.format)}）。` }] };
+					return {
+						isError: true,
+						content: [
+							{
+								type: "text",
+								text: t(
+									`format 仅支持 "text" 或 "json"（收到：${String(params.format)}）。`,
+									`format supports only "text" or "json" (got ${String(params.format)}).`,
+								),
+							},
+						],
+					};
 				}
 				const projectKey = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
 				const workspace = { cwd: ctx.cwd, projectKey, allProjects: params.allProjects === true };
@@ -771,9 +827,32 @@ export default function clueMemory(pi: HostApi) {
 			}
 			if (action === "mark_done") {
 				const leave = params.leave ?? [];
-				if (!isIdGroups(leave)) return { isError: true, content: [{ type: "text", text: "leave 必须是编号分组，例如 [[12,34],[56,78]]。" }] };
+				if (!isIdGroups(leave)) {
+					return {
+						isError: true,
+						content: [
+							{
+								type: "text",
+								text: t(
+									"leave 必须是编号分组，例如 [[12,34],[56,78]]。",
+									"leave must be groups of IDs, for example [[12,34],[56,78]].",
+								),
+							},
+						],
+					};
+				}
 				const meta = markDreamDone(paths, params.summary, leave);
-				return { content: [{ type: "text", text: `已记录本次记忆体检完成时间：${meta.lastDreamAt}` }] };
+				return {
+					content: [
+						{
+							type: "text",
+							text: t(
+								`已记录本次记忆体检完成时间：${meta.lastDreamAt}`,
+								`Recorded the memory review completion time: ${meta.lastDreamAt}`,
+							),
+						},
+					],
+				};
 			}
 			const res = executeDreamPlan(config, paths, {
 				invoker: invokerOf(ctx),

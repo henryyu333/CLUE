@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveClueHome } from "../core/config.ts";
+import { t } from "../core/i18n.ts";
 import { normalizePathForCompare } from "../core/project.ts";
 import {
 	deleteGooseYamlMcp,
@@ -463,7 +464,9 @@ function mergeJsoncMcpServer(opts: {
 	let existing: Record<string, unknown> | null = null;
 	if (raw && raw.trim()) {
 		const parsed = parseJsonc(raw);
-		if (!isRecord(parsed)) throw new Error(`${path} 顶层必须是 JSON 对象`);
+		if (!isRecord(parsed)) {
+			throw new Error(t(`${path} 顶层必须是 JSON 对象`, `Top level of ${path} must be a JSON object`));
+		}
 		let cur: unknown = parsed;
 		for (const seg of rootPath) {
 			cur = isRecord(cur) ? cur[seg] : undefined;
@@ -603,7 +606,12 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 	const supportedModes = getSupportedIntegrationModes(spec);
 	const requestedMode = opts.mode ?? getRecommendedIntegrationMode(spec).mode;
 	if (!supportedModes.includes(requestedMode)) {
-		notes.push(`${target} 不支持 ${requestedMode} 模式；支持的模式：${supportedModes.join(", ")}`);
+		notes.push(
+			t(
+				`${target} 不支持 ${requestedMode} 模式；支持的模式：${supportedModes.join(", ")}`,
+				`${target} does not support ${requestedMode} mode; supported modes: ${supportedModes.join(", ")}`,
+			),
+		);
 		return { ok: false, target, mode: requestedMode, changes, notes };
 	}
 	// MCP-only hosts have no hook/extension layer; native is their full MCP mode.
@@ -626,7 +634,10 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 			if (raw && hasYamlUncommentedPattern(raw, CLUE_HOOK_PATTERN)) {
 				manualRequired = true;
 				notes.push(
-					"检测到 ~/.hermes/config.yaml 中仍有手工 clue Hook；请手动移除 hooks.pre_llm_call 中调用 `clue hook` 的条目（纯 CLI 模式不会改写 Hermes 配置）。",
+					t(
+						"检测到 ~/.hermes/config.yaml 中仍有手工 clue Hook；请手动移除 hooks.pre_llm_call 中调用 `clue hook` 的条目（纯 CLI 模式不会改写 Hermes 配置）。",
+						"~/.hermes/config.yaml still has a manual clue hook; remove the hooks.pre_llm_call entry that calls `clue hook` (CLI-only mode does not rewrite Hermes config).",
+					),
 				);
 			}
 		} else if (spec.tier === "mcp-only") {
@@ -657,7 +668,10 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 	if (mode === "mcp" || mode === "mcp-compact") {
 		if (spec.mcpKind === "none" || !spec.mcpConfigPath) {
 			notes.push(
-				`${target} 不支持 ${mode} 模式（没有可写的 MCP 配置文件）；支持的模式：${supportedModes.join(", ")}`,
+				t(
+					`${target} 不支持 ${mode} 模式（没有可写的 MCP 配置文件）；支持的模式：${supportedModes.join(", ")}`,
+					`${target} does not support ${mode} mode (no MCP config file to write); supported modes: ${supportedModes.join(", ")}`,
+				),
 			);
 			return { ok: false, target, mode, changes, notes };
 		}
@@ -1053,7 +1067,12 @@ function sharedSkillUsageReason(opts: {
 		state = inspected.state;
 		reliable = inspected.reliable;
 	}
-	if (!reliable) return ".adapters.json 无法解析，无法确认没有其他接入";
+	if (!reliable) {
+		return t(
+			".adapters.json 无法解析，无法确认没有其他接入",
+			".adapters.json cannot be parsed; cannot confirm no other integrations remain",
+		);
+	}
 	if (state.cliSkillEnabled === true) return "standalone CLI integration enabled";
 	const customPath = activeCustomMcpPath(state);
 	if (customPath) return `custom MCP still uses it: ${customPath}`;
@@ -1106,14 +1125,19 @@ export function installCustomMcpAdapter(opts: CustomMcpInstallOptions): CustomMc
 	const notes: string[] = [];
 	const rawConfigPath = opts.configPath?.trim() ?? "";
 	if (!rawConfigPath) {
-		notes.push("--mcp-config 路径不能为空。");
+		notes.push(t("--mcp-config 路径不能为空。", "--mcp-config path cannot be empty."));
 		return { ok: false, configPath: "", changes, notes };
 	}
 	const configPath = resolveUserConfigPath(rawConfigPath, home);
 	const rootKey = opts.rootKey?.trim() || "mcpServers";
 	const mode = opts.mode ?? "mcp";
 	if (mode !== "mcp" && mode !== "mcp-compact") {
-		notes.push(`自定义 MCP 只支持 mcp 或 mcp-compact 模式（收到 ${String(mode)}）。`);
+		notes.push(
+			t(
+				`自定义 MCP 只支持 mcp 或 mcp-compact 模式（收到 ${String(mode)}）。`,
+				`Custom MCP supports only mcp or mcp-compact mode (got ${String(mode)}).`,
+			),
+		);
 		return { ok: false, configPath, rootKey, changes, notes };
 	}
 	const compiled = opts.compiled ?? isCompiledBinary();
@@ -1173,7 +1197,7 @@ export function uninstallCustomMcpAdapter(opts: CustomMcpUninstallOptions): Cust
 	const notes: string[] = [];
 	const rawConfigPath = opts.configPath?.trim() ?? "";
 	if (!rawConfigPath) {
-		notes.push("--mcp-config 路径不能为空。");
+		notes.push(t("--mcp-config 路径不能为空。", "--mcp-config path cannot be empty."));
 		return { ok: false, configPath: "", changes, notes };
 	}
 	const configPath = resolveUserConfigPath(rawConfigPath, home);
@@ -1282,7 +1306,10 @@ export function uninstallHarnessAdapter(opts: UninstallOptions): UninstallResult
 			const removedSkill = removeSkillFile(join(home, ".hermes", "skills", "clue", "SKILL.md"), home, dryRun, changes, notes);
 			if (removedSkill || existsSync(join(home, ".hermes", "config.yaml"))) {
 				notes.push(
-					"请手动清理 ~/.hermes/config.yaml 中 clue 的 hooks.pre_llm_call 条目；如需恢复 Hermes 原生记忆，也请移除 memory.memory_enabled: false。",
+					t(
+						"请手动清理 ~/.hermes/config.yaml 中 clue 的 hooks.pre_llm_call 条目；如需恢复 Hermes 原生记忆，也请移除 memory.memory_enabled: false。",
+						"Remove clue's hooks.pre_llm_call entry from ~/.hermes/config.yaml manually; to re-enable Hermes native memory, also remove memory.memory_enabled: false.",
+					),
 				);
 			}
 		} else if (spec.tier === "extension") {

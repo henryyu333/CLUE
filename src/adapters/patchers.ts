@@ -3,6 +3,7 @@
  * JSON/JSONC (Cursor, VS Code, Zed, Claude, Windsurf, Gemini CLI, Qwen, Cline, Roo, OpenCode),
  * TOML (Codex), YAML (Goose, Hermes), and sentinel-marked Markdown blocks.
  */
+import { t } from "../core/i18n.ts";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -263,7 +264,9 @@ export function patchJsoncObjectKey(
 	const currentRaw = raw ?? "";
 	const normalizedRaw = currentRaw.charCodeAt(0) === 0xfeff ? currentRaw.slice(1) : currentRaw;
 	const parsed = normalizedRaw.trim() ? parseJsonc(normalizedRaw) : {};
-	if (!isRecord(parsed)) throw new Error("目标 JSON/JSONC 顶层必须是对象。");
+	if (!isRecord(parsed)) {
+		throw new Error(t("目标 JSON/JSONC 顶层必须是对象。", "Target JSON/JSONC top level must be an object."));
+	}
 
 	const parentObj = getNestedRecord(parsed, rootPath);
 	if (parentObj && Object.prototype.hasOwnProperty.call(parentObj, entryKey) && deepEqualJson(parentObj[entryKey], value)) {
