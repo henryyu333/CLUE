@@ -280,7 +280,7 @@ test("an index built before v0.3.0 gets its marks once, when asked", () => {
 	expect(recallSessions(db, { query: "旧稿" })[0]).toMatchObject({ isWithdrawn: false });
 	expect(indexRecallSessions(db, { homeDir: root }).indexedSessions).toBe(0);
 	expect(dump(db).withdrawn).toEqual([]);
-	expect(indexRecallSessions(db, { homeDir: root, findWithdrawn: true }).indexedSessions).toBe(1);
+	expect(indexRecallSessions(db, { homeDir: root, backfill: true }).indexedSessions).toBe(1);
 	expect(dump(db).withdrawn).toEqual([1]);
-	expect(indexRecallSessions(db, { homeDir: root, findWithdrawn: true }).indexedSessions).toBe(0);
+	expect(indexRecallSessions(db, { homeDir: root, backfill: true }).indexedSessions).toBe(0);
 });

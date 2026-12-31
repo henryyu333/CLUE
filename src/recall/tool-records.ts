@@ -3,6 +3,7 @@ import { posix } from "node:path";
 import { redactSecrets } from "../core/security.ts";
 import { openSqlite, type SqlDatabase } from "../core/sqlite.ts";
 import { sliceCodePoints } from "../core/text.ts";
+import { extractCommits, type CommitRow } from "./commits.ts";
 import { readFileToolCalls } from "./file-events.ts";
 import { toObservations, type RawToolCall } from "./observations.ts";
 import { loadAgyToolTraces } from "./parsers/agy.ts";
@@ -10,7 +11,7 @@ import { readLinesFlexible } from "./parsers/common.ts";
 import type { ParsedSession, ToolTraceEntry } from "./parsers/types.ts";
 import { readSqlToolCalls } from "./sql-events.ts";
 
-const SQL_HARNESSES: readonly string[] = ["opencode", "hermes"];
+export const SQL_HARNESSES: readonly string[] = ["opencode", "hermes"];
 /** Harnesses whose logs record tool calls clue can read. */
 export const TOOL_HARNESSES: readonly string[] = ["omp", "pi", "claude", "codex", "agy", ...SQL_HARNESSES];
 
@@ -32,6 +33,12 @@ export interface ToolEventRow {
 	error: string | null;
 	eventId: string;
 	path: string | null;
+}
+
+/** Everything one parse of a session's tool calls yields. */
+export interface ToolRecordBatch {
+	events: ToolEventRow[] | null;
+	commits: CommitRow[];
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -120,22 +127,34 @@ export function createToolReader() {
 	};
 	return {
 		/** Null when this harness records no readable tool calls. */
-		read(session: ParsedSession): ToolEventRow[] | null {
+		read(session: ParsedSession): ToolRecordBatch | null {
 			if (!TOOL_HARNESSES.includes(session.harness)) return null;
 			const calls = SQL_HARNESSES.includes(session.harness)
 				? readSqlToolCalls(sqlConnection(session.sourcePath), session.harness, session.id)
 				: (session.toolCalls ?? readFileToolCalls(session.harness, session.rawLines ?? []));
 			const rows = toEventRows(calls, session.cwd);
-			return rows.some(row => row.error) ? rows : rows.filter(row => row.path);
+			return {
+				events: rows.some(row => row.error) ? rows : rows.filter(row => row.path),
+				commits: extractCommits(calls),
+			};
 		},
 		/**
 		 * Rows for the calls a resumed session gained. Null when they contain the session's first error:
 		 * its earlier commands were not stored, so the whole log has to be read again.
 		 */
-		readAppended(session: ParsedSession, hadError: boolean): ToolEventRow[] | null {
-			const rows = toEventRows(session.toolCalls ?? [], session.cwd);
-			if (hadError) return rows;
-			return rows.some(row => row.error) ? null : rows.filter(row => row.path);
+		readAppended(session: ParsedSession, hadError: boolean): ToolRecordBatch | null {
+			const calls = session.toolCalls ?? [];
+			const rows = toEventRows(calls, session.cwd);
+			if (!hadError && rows.some(row => row.error)) return null;
+			return {
+				events: hadError ? rows : rows.filter(row => row.path),
+				commits: extractCommits(calls),
+			};
+		},
+		/** Commit rows from one stored SQL session, reusing this reader's connection. */
+		readSqlCommits(harness: string, sessionId: string, sourcePath: string): CommitRow[] {
+			if (!SQL_HARNESSES.includes(harness)) return [];
+			return extractCommits(readSqlToolCalls(sqlConnection(sourcePath), harness, sessionId));
 		},
 		close(): void {
 			for (const db of connections.values()) db.close();

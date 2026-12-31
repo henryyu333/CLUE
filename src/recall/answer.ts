@@ -1,5 +1,5 @@
 import type { ClueConfig, CluePaths } from "../core/config.ts";
-import { errorHistoryReport, fileHistoryReport } from "./evidence.ts";
+import { commitHistoryReport, errorHistoryReport, fileHistoryReport } from "./evidence.ts";
 import { indexRecallSessions, recallIndexOptions } from "./indexer.ts";
 import type { RecallHarness } from "./parsers.ts";
 import {
@@ -16,6 +16,8 @@ export interface RecallRequest {
 	query?: string;
 	/** Look up sessions that modified this file instead of searching text. */
 	file?: string;
+	/** Look up the session behind this Git commit instead of searching text. */
+	commit?: string;
 	errorHistory?: boolean;
 	cwd: string;
 	project: string | null;
@@ -33,8 +35,15 @@ export interface RecallRequest {
 export function answerRecall(config: ClueConfig, paths: CluePaths, req: RecallRequest): { ok: boolean; text: string } {
 	const query = req.query?.trim() ?? "";
 	const file = req.file?.trim() ?? "";
-	if (!query && !file) return { ok: false, text: "memory_recall 需要 query 或 file。" };
-	if (query && file) return { ok: false, text: "query 与 file 只能传一个：file 查哪些会话改过该文件，query 搜索对话原文。" };
+	const commit = req.commit?.trim() ?? "";
+	const chosen = [query, file, commit].filter(Boolean).length;
+	if (chosen === 0) return { ok: false, text: "memory_recall 需要 query、file 或 commit。" };
+	if (chosen > 1) {
+		return {
+			ok: false,
+			text: "query、file 与 commit 只能传一个：file 查哪些会话改过该文件，commit 查哪个会话做了该提交，query 搜索对话原文。",
+		};
+	}
 
 	const summary = indexRecallSessions(paths.recallDbPath, { ...recallIndexOptions(config, paths), harness: req.harness });
 	const limit = Math.max(1, Math.min(30, Math.floor(req.limit ?? 8)));
@@ -44,6 +53,7 @@ export function answerRecall(config: ClueConfig, paths: CluePaths, req: RecallRe
 	const finish = (text: string) => ({ ok: true, text: [text, ...summary.warnings.map(w => `⚠️ ${w}`)].join("\n") });
 
 	if (file) return finish(fileHistoryReport(paths.recallDbPath, file, req.cwd, { ...scope, dispatchedMarkers, currentSession }, false));
+	if (commit) return finish(commitHistoryReport(paths.recallDbPath, commit, req.cwd, { ...scope, dispatchedMarkers, currentSession }, false));
 	if (req.errorHistory) return finish(errorHistoryReport(paths.recallDbPath, query, scope, false));
 	const hits = recallSessions(paths.recallDbPath, {
 		...scope,

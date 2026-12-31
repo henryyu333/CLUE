@@ -422,12 +422,13 @@ export default function clueMemory(pi: HostApi) {
 		name: "memory_recall",
 		label: "Recall past conversations (clue)",
 		description:
-			"Search verbatim past conversations across all installed harnesses, or pass file to list the sessions that modified a file and the requests behind each change. Defaults to current project + global; set allProjects=true to search across other projects.",
+			"Search verbatim past conversations across all installed harnesses, or pass file to list the sessions that modified a file and the requests behind each change, or pass commit to find the conversation behind a Git commit. Defaults to current project + global; set allProjects=true to search across other projects.",
 		loadMode: "always",
 		approval: "read",
 		parameters: z.object({
 			query: z.string().optional(),
 			file: z.string().optional(),
+			commit: z.string().optional(),
 			errorHistory: z.boolean().optional(),
 			harness: z.enum(["omp", "claude", "codex", "agy", "pi", "opencode", "hermes"]).optional(),
 			project: z.string().optional(),
@@ -438,7 +439,7 @@ export default function clueMemory(pi: HostApi) {
 		}),
 		async execute(
 			_id: string,
-			params: { query?: string; file?: string; errorHistory?: boolean; harness?: RecallHarness; project?: string; allProjects?: boolean; includeNoise?: boolean; since?: string; limit?: number },
+			params: { query?: string; file?: string; commit?: string; errorHistory?: boolean; harness?: RecallHarness; project?: string; allProjects?: boolean; includeNoise?: boolean; since?: string; limit?: number },
 			_s: unknown,
 			_u: unknown,
 			ctx: HostContext,

@@ -1,23 +1,34 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import type { ClueConfig, CluePaths, CustomRecallSource } from "../core/config.ts";
 import { withMemoryLock } from "../core/lock.ts";
 import { tokenizeTextForIndex } from "../core/text.ts";
+import { zstdDecompressSync } from "../core/zstd.ts";
 import { chunkMessageContent } from "./chunker.ts";
 import {
+	appendCommitRecords,
 	appendToolEvents,
 	insertMessageWithChunks,
 	NewerRecallSchemaError,
 	openRecallDb,
 	openRecallDbForRead,
+	replaceCommitRecords,
 	replaceToolEvents,
 	stampSourceKey,
 } from "./db.ts";
+import type { CommitRow } from "./commits.ts";
 import { getRecallParsers } from "./parsers.ts";
 import { cleanMessageText, extractAgyUserText, makeAnchorExcerpt } from "./parsers/common.ts";
 import type { TranscriptTail } from "./parsers/pi-transcript.ts";
 import type { HarnessLogParser, ParsedSession, ProjectDerivationOptions, RecallHarness, SourceUnit } from "./parsers.ts";
-import { createToolReader, type ToolEventRow } from "./tool-records.ts";
+import { createToolReader, SQL_HARNESSES, TOOL_HARNESSES, type ToolRecordBatch } from "./tool-records.ts";
+
+/** Cheap pre-check before fully parsing an unchanged log during commit backfill. */
+function fileContainsCommitWord(path: string): boolean {
+	const raw = readFileSync(path);
+	const text = (path.endsWith(".zst") ? Buffer.from(zstdDecompressSync(raw)) : raw).toString("latin1");
+	return /\bcommit\b/.test(text);
+}
 
 export interface IndexSummary {
 	scannedFiles: number;
@@ -113,8 +124,8 @@ export function indexRecallSessions(
 	options: {
 		harness?: RecallHarness;
 		rebuild?: boolean;
-		/** Check transcripts indexed before v0.3.0 for withdrawn messages. Reads them all, but only once. */
-		findWithdrawn?: boolean;
+		/** Check transcripts indexed before the side tables for withdrawn messages and commits. Reads each source once. */
+		backfill?: boolean;
 		homeDir?: string;
 		lockPath?: string;
 		worktreeSuffixes?: readonly string[];
@@ -221,20 +232,23 @@ export function indexRecallSessions(
 				indexedSessions++;
 				indexedMessages += s.messages.length;
 			};
-			const writeSessionBatch = db.transaction((sessions: ParsedSession[], events: ReadonlyMap<string, ToolEventRow[] | null>) => {
+			const writeSessionBatch = db.transaction((sessions: ParsedSession[], records: ReadonlyMap<string, ToolRecordBatch | null>) => {
 				for (const s of sessions) {
 					reindexedSessionIds.add(s.id);
 					// ON DELETE CASCADE + chunks_ad trigger clean up chunks & FTS rows automatically.
 					deleteOldMsgs.run(s.id);
 					writeSession(s, s.messages.length);
-					const rows = events.get(s.id) ?? null;
+					const batch = records.get(s.id) ?? null;
+					const rows = batch?.events ?? null;
 					replaceToolEvents(db, s.id, rows);
+					replaceCommitRecords(db, s.id, batch?.commits ?? []);
 					finishSession(s, rows && rows.some(row => row.error));
 				}
 			});
-			const appendToSession = db.transaction((s: ParsedSession, rows: ToolEventRow[], msgCount: number, hadError: boolean) => {
+			const appendToSession = db.transaction((s: ParsedSession, batch: ToolRecordBatch, msgCount: number, hadError: boolean) => {
 				writeSession(s, msgCount);
-				appendToolEvents(db, s.id, rows);
+				appendToolEvents(db, s.id, batch.events ?? []);
+				appendCommitRecords(db, s.id, batch.commits);
 				finishSession(s, hadError);
 			});
 
@@ -269,20 +283,24 @@ export function indexRecallSessions(
 				const tail = JSON.parse(row.tail) as TranscriptTail;
 				if (tail.state.msgCount !== row.msg_count) return false;
 				let session: ParsedSession | null;
-				let rows: ToolEventRow[] | null;
+				let batch: ToolRecordBatch | null;
 				try {
 					session = parser.resumeUnit!(unit, tail, parseOpts);
-					rows = session && tools.readAppended(session, row.had_error === 1);
+					batch = session && tools.readAppended(session, row.had_error === 1);
 				} catch {
 					// The full parse that follows reports whatever is wrong with this file.
 					return false;
 				}
-				if (!session || !rows || session.id !== row.session_id) return false;
-				appendToSession(session, rows, row.msg_count + session.messages.length, row.had_error === 1);
+				if (!session || !batch || session.id !== row.session_id) return false;
+				appendToSession(session, batch, row.msg_count + session.messages.length, row.had_error === 1);
 				return true;
 			};
 
-			const checkOld = options.findWithdrawn === true && db.query("SELECT 1 FROM withdrawn_scan").get() === null;
+			const needWithdrawnBackfill = options.backfill === true && db.query("SELECT 1 FROM withdrawn_scan").get() === null;
+			const needCommitBackfill = options.backfill === true && db.query("SELECT 1 FROM commit_scan").get() === null;
+			const fullWrittenSources = new Set<string>();
+			const failedSources = new Set<string>();
+			const discoveredUnits = new Map<HarnessLogParser, SourceUnit[]>();
 			const parsers = getRecallParsers(options.customSources).filter(
 				parser => !options.harness || parser.name === options.harness,
 			);
@@ -290,6 +308,7 @@ export function indexRecallSessions(
 				let units: SourceUnit[] = [];
 				try {
 					units = parser.discover(homeDir, parseOpts);
+					discoveredUnits.set(parser, units);
 				} catch (err: unknown) {
 					warnings.push(`${parser.name}: ${err instanceof Error ? err.message : String(err)}`);
 					continue;
@@ -300,7 +319,7 @@ export function indexRecallSessions(
 					const sourceKey = stampSourceKey(unit.sourceKey);
 					const existing = sources.get(sourceKey);
 					const unchanged = existing && existing.mtimeMs === unit.mtimeMs && existing.sizeBytes === unit.sizeBytes;
-					if (unchanged && !(checkOld && parser.hasWithdrawn?.(unit))) {
+					if (unchanged && !(needWithdrawnBackfill && parser.hasWithdrawn?.(unit))) {
 						skippedUnchanged++;
 						continue;
 					}
@@ -309,20 +328,22 @@ export function indexRecallSessions(
 					try {
 						parsed = parser.parseUnit(unit, getExistingUpdatedMap(unit.harness), parseOpts);
 					} catch (err: unknown) {
+						failedSources.add(sourceKey);
 						warnings.push(`${unit.harness}: ${err instanceof Error ? err.message : String(err)}`);
 						continue;
 					}
 					if (parsed.sessions.length > 0) {
-						const events = new Map<string, ToolEventRow[] | null>();
+						const records = new Map<string, ToolRecordBatch | null>();
 						for (const session of parsed.sessions) {
 							try {
-								events.set(session.id, tools.read(session));
+								records.set(session.id, tools.read(session));
 							} catch (err: unknown) {
 								warnings.push(`${session.id}: 工具记录读取失败（${err instanceof Error ? err.message : String(err)}）`);
 							}
 						}
 						const before = indexedSessions;
-						writeSessionBatch(parsed.sessions, events);
+						writeSessionBatch(parsed.sessions, records);
+						fullWrittenSources.add(sourceKey);
 						if (Math.floor(before / COMPACT_EVERY_SESSIONS) !== Math.floor(indexedSessions / COMPACT_EVERY_SESSIONS)) {
 							db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES ('optimize')");
 						}
@@ -332,11 +353,76 @@ export function indexRecallSessions(
 				}
 			}
 
+			if (needCommitBackfill) {
+				const existingIds = new Set(db.query<{ id: string }>("SELECT id FROM sessions").all().map(row => row.id));
+				for (const parser of parsers) {
+					const units = discoveredUnits.get(parser) ?? [];
+					if (SQL_HARNESSES.includes(parser.name)) {
+						for (const unit of units) {
+							if (options.harness && unit.harness !== options.harness) continue;
+							const sessions = db
+								.query<{ id: string }>("SELECT id FROM sessions WHERE harness = ?")
+								.all(unit.harness);
+							for (const session of sessions) {
+								if (!existingIds.has(session.id)) continue;
+								try {
+									const rows = tools.readSqlCommits(unit.harness, session.id, unit.path);
+									replaceCommitRecords(db, session.id, rows);
+								} catch (err: unknown) {
+									warnings.push(`${session.id}: 提交记录读取失败（${err instanceof Error ? err.message : String(err)}）`);
+								}
+							}
+						}
+						continue;
+					}
+					if (!TOOL_HARNESSES.includes(parser.name)) continue;
+					for (const unit of units) {
+						if (options.harness && unit.harness !== options.harness) continue;
+						const sourceKey = stampSourceKey(unit.sourceKey);
+						if (fullWrittenSources.has(sourceKey) || failedSources.has(sourceKey)) continue;
+						let containsCommit = false;
+						try {
+							containsCommit = fileContainsCommitWord(unit.path);
+						} catch (err: unknown) {
+							warnings.push(`${unit.harness}: ${err instanceof Error ? err.message : String(err)}`);
+							continue;
+						}
+						if (!containsCommit) continue;
+						let parsed: { sessions: ParsedSession[]; skippedSessions: number };
+						try {
+							parsed = parser.parseUnit(unit, getExistingUpdatedMap(unit.harness), parseOpts);
+						} catch (err: unknown) {
+							warnings.push(`${unit.harness}: ${err instanceof Error ? err.message : String(err)}`);
+							continue;
+						}
+						const batches: Array<{ sessionId: string; rows: CommitRow[] }> = [];
+						for (const session of parsed.sessions) {
+							if (!existingIds.has(session.id)) continue;
+							try {
+								const batch = tools.read(session);
+								if (batch) batches.push({ sessionId: session.id, rows: batch.commits });
+							} catch (err: unknown) {
+								warnings.push(`${session.id}: 提交记录读取失败（${err instanceof Error ? err.message : String(err)}）`);
+							}
+						}
+						if (batches.length === 0) continue;
+						try {
+							db.transaction(() => {
+								for (const item of batches) replaceCommitRecords(db, item.sessionId, item.rows);
+							})();
+						} catch (err: unknown) {
+							warnings.push(`${unit.harness}: ${err instanceof Error ? err.message : String(err)}`);
+						}
+					}
+				}
+			}
+
 			if ((options.rebuild || firstAgyPass) && (!options.harness || options.harness === "agy")) {
 				sanitizeArchivedAgySessions(db, reindexedSessionIds);
 			}
 
-			if (checkOld && !options.harness) db.query("INSERT INTO withdrawn_scan (finished_at) VALUES (?)").run(new Date().toISOString());
+			if (needWithdrawnBackfill && !options.harness) db.query("INSERT INTO withdrawn_scan (finished_at) VALUES (?)").run(new Date().toISOString());
+			if (needCommitBackfill && !options.harness) db.query("INSERT INTO commit_scan (finished_at) VALUES (?)").run(new Date().toISOString());
 
 			if (indexedSessions >= COMPACT_EVERY_SESSIONS) db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES ('optimize')");
 

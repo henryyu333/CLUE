@@ -185,7 +185,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 		{
 			name: "memory_recall",
 			description:
-				"Search verbatim past conversations across all installed AI harnesses, or pass `file` to list the sessions that modified a file and the requests behind each change. Defaults to current project + global for privacy; pass allProjects=true only when cross-project recall is explicitly needed.",
+				"Search verbatim past conversations across all installed AI harnesses, or pass `file` to list the sessions that modified a file and the requests behind each change, or pass commit to find the conversation behind a Git commit. Defaults to current project + global for privacy; pass allProjects=true only when cross-project recall is explicitly needed.",
 			_meta: HOT_TOOL_META,
 			annotations: READ_ONLY_ANNOTATIONS,
 			inputSchema: {
@@ -193,6 +193,7 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 				properties: {
 					query: { type: "string", description: "Search query in past conversations (fast indexed search for both CJK and English)" },
 					file: { type: "string", description: "Instead of query: file path (absolute or relative to cwd) whose past edits to look up" },
+					commit: { type: "string", description: "Instead of query: commit SHA, tag, or ref to find the session that made it" },
 					errorHistory: { type: "boolean", description: "Only on explicit request: look up recorded commands and reruns following this error instead of chat text." },
 					harness: {
 						type: "string",
@@ -611,6 +612,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const answer = answerRecall(config, paths, {
 				query: asStr(args.query),
 				file: asStr(args.file),
+				commit: asStr(args.commit),
 				errorHistory: asBool(args.errorHistory),
 				cwd,
 				project: projectKey,

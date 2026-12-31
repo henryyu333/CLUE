@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { openSqlite, type Database, type SqlDatabase } from "../core/sqlite.ts";
 import { tokenizeTextForIndex } from "../core/text.ts";
 import { chunkMessageContent } from "./chunker.ts";
+import type { CommitRow } from "./commits.ts";
 import type { ToolEventRow } from "./tool-records.ts";
 
 /**
@@ -351,6 +352,29 @@ export function withdrawnMessageIds(db: SqlDatabase, sessionId?: string): Set<nu
 	return new Set(rows.map(row => row.id));
 }
 
+/**
+ * Commit records already extracted from tool calls. Like `withdrawn_messages`, this stays a side table so
+ * hosts running an older clue keep writing the main schema. `commit_scan` gets a row once old transcripts
+ * have been checked for commits.
+ */
+function ensureCommitTables(db: SqlDatabase): void {
+	if (hasTable(db, "commit_records") && hasTable(db, "commit_scan")) return;
+	db.exec(`
+		CREATE TABLE IF NOT EXISTS commit_records (
+			id INTEGER PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			ts TEXT NOT NULL,
+			sha TEXT,
+			subject TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_commit_records_session ON commit_records(session_id);
+		CREATE INDEX IF NOT EXISTS idx_commit_records_sha ON commit_records(sha) WHERE sha IS NOT NULL;
+		CREATE INDEX IF NOT EXISTS idx_commit_records_subject ON commit_records(subject);
+		CREATE TABLE IF NOT EXISTS commit_scan (finished_at TEXT NOT NULL);
+	`);
+}
+
 function hasTable(db: SqlDatabase, name: string): boolean {
 	return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
 }
@@ -371,6 +395,7 @@ export function openRecallDb(dbPath: string): Database {
 		ensureChunkRefs(db);
 		ensureRefreshTables(db);
 		ensureWithdrawnMessages(db);
+		ensureCommitTables(db);
 		return db;
 	} catch (err) {
 		db.close();
@@ -473,6 +498,17 @@ export function appendToolEvents(db: SqlDatabase, sessionId: string, rows: reado
 		const fileName = e.path ? e.path.slice(e.path.lastIndexOf("/") + 1).toLowerCase() : null;
 		insert.run(sessionId, e.seq, e.ts, e.tool, e.command, e.exitCode, e.error, e.eventId, e.path, fileName);
 	}
+}
+
+/** Replace a session's commit records after a full transcript rewrite. */
+export function replaceCommitRecords(db: SqlDatabase, sessionId: string, rows: readonly CommitRow[]): void {
+	db.query("DELETE FROM commit_records WHERE session_id = ?").run(sessionId);
+	appendCommitRecords(db, sessionId, rows);
+}
+
+export function appendCommitRecords(db: SqlDatabase, sessionId: string, rows: readonly CommitRow[]): void {
+	const insert = db.query("INSERT INTO commit_records (session_id, seq, ts, sha, subject) VALUES (?, ?, ?, ?, ?)");
+	for (const row of rows) insert.run(sessionId, row.seq, row.ts, row.sha, row.subject);
 }
 
 /** Remember that a session ran as a delegated worker (`CLUE_ROLE=worker`), so recall can label and rank it lower. */

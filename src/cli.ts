@@ -77,6 +77,7 @@ import {
 	type MemoryKind,
 } from "./core/index.ts";
 import {
+	commitHistoryReport,
 	errorHistoryReport,
 	fileHistoryReport,
 	formatMemorySource,
@@ -121,7 +122,7 @@ import { runMcpStdioServer } from "./mcp/server.ts";
 const VERSION = packageJson.version;
 
 /** Capabilities other programs can check before calling newer commands. */
-const FEATURES = ["changes", "source", "undo-commit", "if-updated-at", "retitle", "dream-if-updated-at", "merge", "dream-rules"] as const;
+const FEATURES = ["changes", "source", "undo-commit", "if-updated-at", "retitle", "dream-if-updated-at", "merge", "dream-rules", "commit-history"] as const;
 
 const PURE_BOOLEAN_FLAGS = new Set([
 	"version",
@@ -338,6 +339,7 @@ Read:
   clue brief [--project <key>] [--json]
   clue recall "<query>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--all]
   clue recall --file <path> [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--json]   (sessions that modified a file, and why)
+  clue recall --commit <commit> [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--json]   (the session that made a commit, and why)
   clue recall --error "<error text>" [--harness <name>] [--all-projects] [--since 30d] [--limit n] [--json]
   clue show <id-prefix> [--around <seq>] [--window 4] [--full] [--include-tools]
   clue index [--harness <name>] [--rebuild] | clue sources
@@ -1315,7 +1317,7 @@ async function main(): Promise<void> {
 			const summary = indexRecallSessions(paths.recallDbPath, {
 				harness: getFlagStr(flags, "harness")?.toLowerCase() as RecallHarness | undefined,
 				rebuild: getFlagBool(flags, "rebuild"),
-				findWithdrawn: true,
+				backfill: true,
 				...recallIndexOptions(config, paths),
 			});
 			if (json) {
@@ -1354,9 +1356,14 @@ async function main(): Promise<void> {
 		case "recall": {
 			const harnessFlag = getFlagStr(flags, "harness")?.toLowerCase() as RecallHarness | undefined;
 			const errorQuery = getFlagStr(flags, "error")?.trim();
-			if (hasFlag(flags, "error") && (!errorQuery || positionals.length > 1)) fail('用法：clue recall --error "<报错原文>"');
+			const commitPresent = hasFlag(flags, "commit");
+			const commitQuery = getFlagStr(flags, "commit")?.trim();
+			const filePresent = hasFlag(flags, "file");
 			const fileQuery = getFlagStr(flags, "file")?.trim();
-			if (hasFlag(flags, "file") && (!fileQuery || errorQuery || positionals.length > 1)) fail("用法：clue recall --file <文件路径>");
+			if (errorQuery && commitPresent) fail("用法：clue recall --error <报错原文> 与 --commit 不能同时使用");
+			if (hasFlag(flags, "error") && (!errorQuery || positionals.length > 1)) fail('用法：clue recall --error "<报错原文>"');
+			if (commitPresent && (!commitQuery || errorQuery || fileQuery || positionals.length > 1)) fail("用法：clue recall --commit <提交号>");
+			if (filePresent && (!fileQuery || errorQuery || commitPresent || positionals.length > 1)) fail("用法：clue recall --file <文件路径>");
 			if (!getFlagBool(flags, "no-refresh")) {
 				const { warnings } = indexRecallSessions(paths.recallDbPath, { ...recallIndexOptions(config, paths), harness: harnessFlag });
 				for (const w of warnings) console.error(`⚠️ ${w}`);
@@ -1376,6 +1383,10 @@ async function main(): Promise<void> {
 			}
 			const { dispatchedMarkers } = config.recall;
 			const currentSession = traceSessionKey(invoker.harness, invoker.session) || undefined;
+			if (commitQuery) {
+				console.log(commitHistoryReport(paths.recallDbPath, commitQuery, cwd, { ...scope, dispatchedMarkers, currentSession }, json));
+				return;
+			}
 			if (fileQuery) {
 				console.log(fileHistoryReport(paths.recallDbPath, fileQuery, cwd, { ...scope, dispatchedMarkers, currentSession }, json));
 				return;

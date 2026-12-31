@@ -529,7 +529,7 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
 	try {
 		const summary = indexRecallSessions(paths.recallDbPath, {
 			homeDir,
-			findWithdrawn: true,
+			backfill: true,
 			...recallIndexOptions(config, paths),
 		});
 		report.index = {

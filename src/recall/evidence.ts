@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { gitExec } from "../core/git.ts";
 import { isWindowsDrivePath } from "../core/project.ts";
 import type { SqlDatabase } from "../core/sqlite.ts";
+import { normalizeCommitSubject } from "./commits.ts";
 import { openRecallDbForRead, withdrawnMessageIds } from "./db.ts";
 import { loadDispatchCheck } from "./dispatch.ts";
 import type { ObservedSession, ToolObservation } from "./observations.ts";
@@ -246,6 +248,254 @@ export function fileHistoryReport(
 			`  文件: ${hit.paths.join("、")}`,
 		);
 		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) lines.push(`  起因: #${request.seq} ${request.withdrawn ? `（${WITHDRAWN_LABEL}）` : ""}${request.text}`);
+		if (hit.requests.length > REQUESTS_SHOWN) lines.push(`  另有 ${hit.requests.length - REQUESTS_SHOWN} 条更早的相关提问`);
+	}
+	return [...lines, ...(warnings.length ? ["", ...warnings] : [])].join("\n");
+}
+
+/* ------------------------------- commit history ------------------------------ */
+
+export interface CommitHistoryHit {
+	sessionId: string;
+	harness: string;
+	project: string;
+	title: string;
+	isNoise: boolean;
+	isDispatched: boolean;
+	match: "sha" | "subject";
+	seq: number;
+	at: string;
+	/** User messages after the session's previous commit record through this commit. */
+	requests: Array<{ seq: number; text: string; withdrawn?: true }>;
+}
+
+export interface CommitQueryInfo {
+	query: string;
+	sha: string | null;
+	subject: string | null;
+	committedAt: string | null;
+}
+
+interface ResolvedCommit {
+	sha: string;
+	subject: string;
+	authorAt: string;
+	committedAt: string;
+}
+
+function resolveGitCommit(cwd: string, input: string): ResolvedCommit | null {
+	try {
+		const full = gitExec(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${input}^{commit}`]).trim().toLowerCase();
+		if (!/^[0-9a-f]{40,64}$/.test(full)) return null;
+		const raw = gitExec(cwd, ["--no-pager", "show", "-s", "--format=%H%x00%s%x00%aI%x00%cI", full]);
+		const [sha, subject, authorAt, committedAt] = raw.split("\0");
+		if (!sha || !authorAt || !committedAt) return null;
+		return {
+			sha: sha.trim().toLowerCase(),
+			subject: normalizeCommitSubject(subject ?? ""),
+			authorAt: authorAt.trim(),
+			committedAt: committedAt.trim(),
+		};
+	} catch {
+		return null;
+	}
+}
+
+function closeToCommitTime(recordTs: string, authorAt: string, committedAt: string): boolean {
+	const ts = Date.parse(recordTs);
+	if (!Number.isFinite(ts)) return false;
+	const windowMs = 15 * 60 * 1000;
+	return [authorAt, committedAt].some(at => {
+		const commitMs = Date.parse(at);
+		return Number.isFinite(commitMs) && Math.abs(ts - commitMs) <= windowMs;
+	});
+}
+
+/** Sessions whose tool calls recorded this commit, newest first. */
+export function queryCommitHistory(
+	dbPath: string,
+	commit: string,
+	cwd: string,
+	scope: EvidenceScope & { dispatchedMarkers?: readonly string[] },
+	warnings: string[],
+): { commit: CommitQueryInfo; total: number; hits: CommitHistoryHit[] } {
+	const input = commit.trim();
+	if (!input) throw new Error("请提供要查询的提交号。");
+	const resolved = resolveGitCommit(cwd, input);
+	const isHexPrefix = /^[0-9a-fA-F]{4,40}$/.test(input);
+	if (!resolved && !isHexPrefix) throw new Error("找不到这个提交");
+	const info: CommitQueryInfo = {
+		query: input,
+		sha: resolved?.sha ?? null,
+		subject: resolved?.subject ?? null,
+		committedAt: resolved?.committedAt ?? null,
+	};
+	// Delegated sub-sessions often perform the commit, so they count here even though recall hides them.
+	const fullScope = { ...scope, includeNoise: true };
+	const db = openEvidence(dbPath, fullScope, warnings);
+	if (!db) {
+		warnings.push("以前的会话还没有补录提交记录；运行一次 clue index 即可。");
+		return { commit: info, total: 0, hits: [] };
+	}
+	try {
+		const hasRecords =
+			db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commit_records'").get() !== null;
+		const hasScanTable =
+			db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commit_scan'").get() !== null;
+		const scanned = hasScanTable && db.query("SELECT 1 FROM commit_scan LIMIT 1").get() !== null;
+		if (!hasRecords || !scanned) warnings.push("以前的会话还没有补录提交记录；运行一次 clue index 即可。");
+		if (!hasRecords) return { commit: info, total: 0, hits: [] };
+
+		const { where, params } = sessionFilter(fullScope);
+		const since = parseRelativeDate(scope.since);
+		const until = parseRelativeDate(scope.until);
+		interface Row {
+			id: number;
+			sessionId: string;
+			harness: string;
+			project: string;
+			title: string;
+			isNoise: number;
+			first: string;
+			seq: number;
+			ts: string;
+			rawTs: string;
+			sha: string | null;
+			subject: string;
+		}
+		const baseSelect = `SELECT r.id, r.session_id AS sessionId, s.harness, s.project, s.title, s.is_noise AS isNoise,
+		        s.first_user_msg AS first, r.seq, COALESCE(NULLIF(r.ts, ''), s.updated_at) AS ts, r.ts AS rawTs, r.sha, r.subject
+		 FROM commit_records r JOIN sessions s ON s.id = r.session_id
+		 WHERE ${where}`;
+		let match: "sha" | "subject" = "sha";
+		let rows: Row[] = [];
+		if (resolved) {
+			rows = (
+				db
+					.query(
+						`${baseSelect} AND r.sha IS NOT NULL AND substr(?, 1, length(r.sha)) = r.sha
+						 ORDER BY r.ts DESC, r.seq DESC, r.id DESC`,
+					)
+					.all(...params, resolved.sha) as Row[]
+			).filter(row => inWindow(row.ts, since, until));
+			if (rows.length === 0 && resolved.subject) {
+				match = "subject";
+				rows = (
+					db
+						.query(`${baseSelect} AND r.subject = ? ORDER BY r.ts DESC, r.seq DESC, r.id DESC`)
+						.all(...params, resolved.subject) as Row[]
+				).filter(row => inWindow(row.ts, since, until) && closeToCommitTime(row.rawTs, resolved.authorAt, resolved.committedAt));
+			}
+		} else {
+			const hex = input.toLowerCase();
+			rows = (
+				db
+					.query(
+						`${baseSelect} AND r.sha IS NOT NULL AND (r.sha LIKE ? || '%' OR ? LIKE r.sha || '%')
+						 ORDER BY r.ts DESC, r.seq DESC, r.id DESC`,
+					)
+					.all(...params, hex, hex) as Row[]
+			).filter(row => inWindow(row.ts, since, until));
+		}
+		if (rows.length === 0) return { commit: info, total: 0, hits: [] };
+
+		const bySession = new Map<string, Row[]>();
+		for (const row of rows) {
+			const list = bySession.get(row.sessionId);
+			if (list) list.push(row);
+			else bySession.set(row.sessionId, [row]);
+		}
+		const isDispatched = loadDispatchCheck(db, scope.dispatchedMarkers);
+		const recordSeqsOf = db.query<{ seq: number }>("SELECT seq FROM commit_records WHERE session_id = ? ORDER BY seq ASC");
+		const usersInRange = db.query<{ id: number; seq: number; content: string }>(
+			"SELECT id, seq, content FROM messages WHERE session_id = ? AND role = 'user' AND seq > ? AND seq <= ? ORDER BY seq ASC",
+		);
+		const userAtOrBefore = db.query<{ id: number; seq: number; content: string }>(
+			"SELECT id, seq, content FROM messages WHERE session_id = ? AND role = 'user' AND seq <= ? ORDER BY seq DESC LIMIT 1",
+		);
+		const hits: CommitHistoryHit[] = [];
+		for (const [sessionId, matches] of bySession) {
+			const firstRow = matches[0]!;
+			const allSeqs = (recordSeqsOf.all(sessionId) as Array<{ seq: number }>).map(row => row.seq);
+			const withdrawn = withdrawnMessageIds(db, sessionId);
+			const requests = new Map<number, CommitHistoryHit["requests"][number]>();
+			let latest = matches[0]!;
+			for (const row of matches) {
+				const prevSeq = allSeqs.filter(seq => seq < row.seq).reduce((max, seq) => Math.max(max, seq), 0);
+				let messages = usersInRange.all(sessionId, prevSeq, row.seq) as Array<{ id: number; seq: number; content: string }>;
+				if (messages.length === 0) {
+					messages = userAtOrBefore.all(sessionId, row.seq) as Array<{ id: number; seq: number; content: string }>;
+				}
+				for (const message of messages) {
+					const text = makeAnchorExcerpt(message.content);
+					if (!text || requests.has(message.seq)) continue;
+					requests.set(message.seq, {
+						seq: message.seq,
+						text,
+						...(withdrawn.has(message.id) ? { withdrawn: true } : {}),
+					});
+				}
+				if (row.seq > latest.seq || (row.seq === latest.seq && row.ts > latest.ts)) latest = row;
+			}
+			hits.push({
+				sessionId,
+				harness: firstRow.harness,
+				project: firstRow.project,
+				title: firstRow.title,
+				isNoise: firstRow.isNoise === 1,
+				isDispatched: isDispatched(sessionId, firstRow.first),
+				match,
+				seq: latest.seq,
+				at: latest.ts,
+				requests: [...requests.values()].sort((a, b) => a.seq - b.seq),
+			});
+		}
+		const total = hits.length;
+		hits.sort((a, b) => b.at.localeCompare(a.at) || b.seq - a.seq || a.sessionId.localeCompare(b.sessionId));
+		const limit = Math.max(1, Math.min(30, Math.floor(scope.limit ?? 8)));
+		return { commit: info, total, hits: hits.slice(0, limit) };
+	} finally {
+		db.close();
+	}
+}
+
+export function commitHistoryReport(
+	dbPath: string,
+	commit: string,
+	cwd: string,
+	scope: EvidenceScope & { dispatchedMarkers?: readonly string[]; currentSession?: string },
+	json: boolean,
+): string {
+	const input = commit.trim();
+	if (!input) throw new Error("请提供要查询的提交号。");
+	const warnings: string[] = [];
+	const { commit: info, total, hits } = queryCommitHistory(dbPath, input, cwd, scope, warnings);
+	if (json) return JSON.stringify({ commit: info, total, hits, warnings }, null, 2);
+	if (hits.length === 0) {
+		const label = info.sha ? info.sha.slice(0, 7) : info.query;
+		const hint = scope.project && !scope.allProjects ? "默认只查本项目与全局会话，跨项目需显式放开。" : "";
+		return [
+			`没有找到提交 ${label} 对应的会话。变基或压缩合并会改变提交号；在编辑器或终端里手动提交的也不在记录内。${hint}`,
+			...warnings,
+		].join("\n");
+	}
+	const label = info.sha ? info.sha.slice(0, 7) : info.query;
+	const subject = info.subject ? `「${info.subject}」` : "";
+	const date = info.committedAt ? `（${info.committedAt.slice(0, 10)}）` : "";
+	const relation = hits[0]!.match === "subject" ? "可能来自" : "来自";
+	const separator = info.sha ? "" : " ";
+	const shown = hits.length < total ? `，以下是最近 ${hits.length} 场` : "";
+	const lines = [`提交 ${label}${subject}${date}${separator}${relation} ${total} 场会话${shown}：`];
+	for (const hit of hits) {
+		lines.push(
+			"",
+			sessionLabel({ ...hit, isCurrent: hit.sessionId === scope.currentSession }, `提交 #${hit.seq}`, hit.at),
+			`  标题: ${hit.title}`,
+			`  依据: ${hit.match === "sha" ? "提交号一致" : "提交标题一致、时间相近（没有记录到提交号）"}`,
+		);
+		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) {
+			lines.push(`  起因: #${request.seq} ${request.withdrawn ? `（${WITHDRAWN_LABEL}）` : ""}${request.text}`);
+		}
 		if (hit.requests.length > REQUESTS_SHOWN) lines.push(`  另有 ${hit.requests.length - REQUESTS_SHOWN} 条更早的相关提问`);
 	}
 	return [...lines, ...(warnings.length ? ["", ...warnings] : [])].join("\n");
