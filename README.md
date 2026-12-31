@@ -43,6 +43,7 @@ Start a new session and just talk:
 - “Remember: this project uses tabs for indentation.”
 - “How did I fix that build error before? Find the original conversation.”
 - “Which conversation changed this file, and why?”
+- “Why was this commit made? Find the original conversation.”
 - “Tidy up my memories.”
 - “Undo that memory.”
 
