@@ -1,5 +1,7 @@
 # CLUE
 
+**Memory should be a clue, not the source of truth.**
+
 One memory for all your AI coding tools, and a way back to what was actually said.
 
 English | [简体中文](./README.zh-CN.md)

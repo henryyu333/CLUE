@@ -21,7 +21,8 @@ If I like an idea, I may build it myself and credit you in the release notes.
 - No hidden memory collection. Every memory change is visible and can be undone.
 - No growing startup context. Prefer lookup on demand.
 - No personal workflows, model preferences or private paths in the code.
-- Past preferences never override what the user says now.
+- Memory should inform an agent's judgment, never replace it. Past preferences
+  never override what the user says now.
 
 ## Pull requests
 
