@@ -154,6 +154,37 @@ describe("findRecurringProblems", () => {
 		expect(findRecurringProblems(sessions, [pitfall("demo", "SQLite 锁超时", "增大 busy_timeout 重试")])).toHaveLength(1);
 		expect(formatRecurringProblems([])).toContain("未发现");
 	});
+
+	test("skips ordinary assertion failures and tool boilerplate while keeping specific constraints", () => {
+		const noise = [
+			"error: expect(received).toBe(expected)",
+			"error: expect(received).not.toEqual(expected)",
+			"error: expect(received).resolves.toBe(expected)",
+			"error: expect(received).rejects.toThrow(expected)",
+			"AssertionError",
+			"AssertionError [ERR_ASSERTION]:",
+			"3 tests failed:",
+			"2 fail",
+			"There were sandbox errors that may or may not be related to the failure…",
+		];
+		for (const [index, error] of noise.entries()) {
+			const a = session(`noise-a-${index}`, "demo", [ev(`evt-noise-a-${index}`, 2, "bun test", error)]);
+			const b = session(`noise-b-${index}`, "demo", [ev(`evt-noise-b-${index}`, 2, "bun test", error)]);
+			expect(findRecurringProblems([a, b], [])).toEqual([]);
+		}
+		const specific = "AssertionError: ledger version is missing";
+		const a = session("specific-a", "demo", [ev("evt-specific-a", 2, "bun test", specific)]);
+		const b = session("specific-b", "demo", [ev("evt-specific-b", 2, "bun test", specific)]);
+		expect(findRecurringProblems([a, b], []).map(problem => problem.error)).toEqual([specific]);
+
+		// Explicit error history still finds what recurring-problem discovery hides.
+		const noisy = session("noisy-history", "demo", [
+			ev("evt-noise-history", 2, "bun test", "error: expect(received).toBe(expected)"),
+			ev("evt-summary-history", 3, "bun test", "2 tests failed"),
+		]);
+		expect(queryErrorHistory([noisy], "expect(received)")).toHaveLength(1);
+		expect(queryErrorHistory([noisy], "tests failed")).toHaveLength(1);
+	});
 });
 
 describe("queryErrorHistory", () => {

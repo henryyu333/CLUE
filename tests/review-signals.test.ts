@@ -100,8 +100,11 @@ describe("v0.1.7 review signals", () => {
 			gitCommit(f.projectDir, "release: bump 0.1.7", "2021-01-01T00:00:00Z");
 			const head = execFileSync("git", ["-C", f.projectDir, "rev-parse", "HEAD"], { encoding: "utf8", env: GIT_ENV }).trim();
 
-			const mVersion = f.remember({
+			const mOld = f.remember({
 				kind: "decision", scope: "clue", title: "构建脚本旧版本兼容", body: "CLUE v0.1.5 使用旧打包参数。",
+			});
+			const mVersion = f.remember({
+				kind: "decision", scope: "clue", title: "当前版本号记录", body: "当前版本是 v0.1.5，使用旧打包参数。",
 			});
 			const mSame = f.remember({
 				kind: "decision", scope: "clue", title: "当前发布版本记录", body: "CLUE v0.1.7 使用当前打包参数。",
@@ -115,7 +118,8 @@ describe("v0.1.7 review signals", () => {
 			const health = evaluateMemoryHealth(f.config, f.paths, { cwd: f.projectDir, projectKey: "clue" });
 			const versions = health.metrics.reviewSignals.filter(s => s.type === "version-mismatch");
 			expect(versions.map(s => s.id)).toEqual([mVersion]);
-			expect(versions[0]!.reason).toContain("CLUE v0.1.5");
+			expect(versions.some(s => s.id === mOld)).toBe(false);
+			expect(versions[0]!.reason).toContain("v0.1.5");
 			expect(versions[0]!.reason).toContain("0.1.7");
 			expect(versions[0]!.evidence.some(e => e.source === "manifest" && e.path === "package.json" && e.detail.includes("0.1.7"))).toBe(true);
 			expect(versions[0]!.evidence.some(e => e.source === "memory" && e.detail.includes("v0.1.5"))).toBe(true);
@@ -125,7 +129,7 @@ describe("v0.1.7 review signals", () => {
 
 			const plan = buildDreamPlan(f.config, f.paths, { cwd: f.projectDir, projectKey: "clue" });
 			expect(plan.reviewSignals.map(s => s.id)).toEqual([mVersion]);
-			for (const id of [mVersion, mSame, mOther]) expect(plan.actions.some(a => a.id === id)).toBe(false);
+			for (const id of [mOld, mVersion, mSame, mOther]) expect(plan.actions.some(a => a.id === id)).toBe(false);
 			const packet = buildDreamPacket(f.config, f.paths, { cwd: f.projectDir, projectKey: "clue" });
 			expect(packet).toContain("需人工复核的版本/实现变化与流程表述");
 			expect(packet).toContain("版本不一致");
@@ -134,6 +138,38 @@ describe("v0.1.7 review signals", () => {
 			const quick = evaluateBootHealthQuick(f.config, f.paths, { modelName: "test-model" });
 			expect("reviewSignals" in quick).toBe(false);
 			expect(quick.hint ?? "").not.toContain("复核提示");
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	test("only flags version mismatches when the same clause explicitly calls the version current", () => {
+		const f = makeFixture();
+		try {
+			writeFileSync(join(f.projectDir, "package.json"), `${JSON.stringify({ name: "clue", version: "0.1.7" })}\n`, "utf8");
+			const historical = [
+				"clue 从 v0.2.7 起采用 MIT 许可。",
+				"解法：clue v0.7.1 改用直接读取。",
+				"clue v0.3.0 只在 Mac 测过。",
+				"CLUE v0.1.5 使用旧打包参数。",
+				"clue v0.1.5 是旧版本。当前项目继续使用新参数。",
+				"clue v0.1.5 was old. now is different.",
+			].map((body, index) => f.remember({
+				kind: "decision", scope: "clue", title: `历史版本说法 ${index}`, body,
+			}));
+			const current = [
+				"CLUE v0.1.5 是当前版本。",
+				"CLUE 目前版本是 v0.1.5。",
+				"The current version is v0.1.5.",
+				"clue latest version is v0.1.5.",
+			].map((body, index) => f.remember({
+				kind: "decision", scope: "clue", title: `当前版本说法 ${index}`, body,
+			}));
+			f.ageAll("2020-01-01T00:00:00.000Z");
+			const health = evaluateMemoryHealth(f.config, f.paths, { cwd: f.projectDir, projectKey: "clue" });
+			const versions = health.metrics.reviewSignals.filter(s => s.type === "version-mismatch").map(s => s.id);
+			for (const id of historical) expect(versions).not.toContain(id);
+			for (const id of current) expect(versions).toContain(id);
 		} finally {
 			f.cleanup();
 		}

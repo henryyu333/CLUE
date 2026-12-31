@@ -62,6 +62,32 @@ function errorSignature(error: string): string {
 	return cleanLine(error).normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+/** Ordinary test assertion noise and tool boilerplate stay searchable but do not become recurring problems. */
+function isAssertionOrToolNoise(error: string): boolean {
+	const text = cleanLine(error).trim();
+	if (
+		/^(?:(?:error|AssertionError)\s*[:：]\s*)?expect\s*\([^)]*\)(?:\s*\.\s*[A-Za-z_$][\w$]*)+(?:\s*\()?/i.test(text)
+	) {
+		return true;
+	}
+	const assertion = /^AssertionError\b(?:\s*[:：]\s*|\s*\[ERR_ASSERTION\]\s*[:：]?\s*)?(.*)$/i.exec(text);
+	if (assertion) {
+		const detail = assertion[1]?.trim() ?? "";
+		if (!detail || /^(?:assertion\s+failed|failed|error)$/i.test(detail)) return true;
+	}
+	if (
+		/^(?:(?:error|tests?)\s*[:：]\s*)?\d+\s+(?:tests?\s+)?(?:failed|fail|failures?)(?:\s*[:：.,](?:\s.*)?|\s*\|.*)?$/i.test(
+			text,
+		)
+	) {
+		return true;
+	}
+	if (/^(?:error\s*[:：]\s*)?there\s+were\s+sandbox\s+errors\s+that\s+may\s+or\s+may\s+not\s+be\s+related\s+to\s+the\s+failure\b/i.test(text)) {
+		return true;
+	}
+	return false;
+}
+
 function normalizeCommand(command: string): string {
 	return cleanLine(command).replace(/\s+/g, " ").trim();
 }
@@ -232,7 +258,7 @@ export function findRecurringProblems(
 		if (!project || !session.sessionId) continue;
 		for (const [index, ev] of session.events.entries()) {
 			const error = cleanErrorText(ev.error);
-			if (!error) continue;
+			if (!error || isAssertionOrToolNoise(error)) continue;
 			const key = `${project}\0${errorSignature(error)}`;
 			let group = groups.get(key);
 			if (!group) {

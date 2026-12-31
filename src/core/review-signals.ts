@@ -155,19 +155,42 @@ function commitsAfter(ctx: ProjectCtx, rel: string, updatedAt: string, cache: Ma
 	}
 	return all.filter(c => Date.parse(c.date) > updatedMs);
 }
+function clauseAround(text: string, index: number): string {
+	const isDelimiter = (i: number): boolean => {
+		const ch = text[i]!;
+		return ch === "。" || ch === "；" || ch === ";" || ch === "，" || ch === "," || ch === "\n" || (ch === "." && /\s/.test(text[i + 1] ?? ""));
+	};
+	let start = 0;
+	for (let i = 0; i < index; i++) if (isDelimiter(i)) start = i + 1;
+	let end = text.length;
+	for (let i = index; i < text.length; i++) {
+		if (isDelimiter(i)) {
+			end = i;
+			break;
+		}
+	}
+	return text.slice(start, end);
+}
+const CURRENT_VERSION_CUE = /(?:当前|目前|现在|现行|最新|\b(?:current|currently|latest|now)\b)/i;
+const NON_LABEL_WORDS: Record<string, true> = {
+	is: true, are: true, was: true, were: true, be: true, been: true, being: true,
+	use: true, uses: true, using: true, used: true, with: true, version: true, versions: true,
+};
 function detectVersionMismatch(m: MemoryWithStats, ctx: ProjectCtx, manifest: Manifest, cache: Map<string, CommitInfo[]>): ReviewSignal | null {
 	const current = manifest.version;
 	if (!current) return null;
 	const text = `${m.title}\n${m.body}${m.boundary ? `\n${m.boundary}` : ""}`;
 	for (const mention of extractVersionMentions(text)) {
-		const key = mention.label ? norm(mention.label) : "";
+		const rawKey = mention.label ? norm(mention.label) : "";
+		const key = NON_LABEL_WORDS[rawKey] === true ? "" : rawKey;
 		const window = text.slice(Math.max(0, mention.index - 48), Math.min(text.length, mention.index + 180)).toLowerCase();
 		const nearNorm = norm(window);
-		const projectRef = mention.label
+		const projectRef = key
 			? key === "project" || key === "package" || key === "app" || manifest.names.has(key)
 			: [...manifest.names].some(n => n.length >= 4 && nearNorm.includes(n)) ||
 				/(?:当前|项目|本项目|应用|软件|package|app|project|current|release)\s*(?:版本|version)/i.test(window);
 		if (!projectRef) continue;
+		if (!CURRENT_VERSION_CUE.test(clauseAround(text, mention.index))) continue;
 		let differs = false;
 		for (let i = 0; i < Math.min(mention.parts.length, current.parts.length); i++) {
 			if (mention.parts[i] !== current.parts[i]) differs = true;
