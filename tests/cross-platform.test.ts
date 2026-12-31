@@ -331,11 +331,20 @@ describe("cross-platform adapter wiring and standalone binary behavior", () => {
 			const binPath = process.platform === "win32" ? `${outBase}.exe` : outBase;
 			mkdirSync(home, { recursive: true });
 
+			const existingBunBuilds = new Set(readdirSync(REPO_ROOT));
 			try {
-				execFileSync(process.execPath, ["run", "build"], {
-					cwd: REPO_ROOT,
-					encoding: "utf8",
-				});
+				try {
+					execFileSync(process.execPath, ["run", "build"], {
+						cwd: REPO_ROOT,
+						encoding: "utf8",
+					});
+				} finally {
+					// Bun leaves its hidden .*.bun-build compile intermediate in cwd; remove only files this build made.
+					for (const name of readdirSync(REPO_ROOT)) {
+						if (!/^\..+\.bun-build$/.test(name) || existingBunBuilds.has(name)) continue;
+						rmSync(join(REPO_ROOT, name), { recursive: true, force: true });
+					}
+				}
 				copyFileSync(join(REPO_ROOT, "dist", process.platform === "win32" ? "clue.exe" : "clue"), binPath);
 				expect(existsSync(binPath)).toBe(true);
 

@@ -323,8 +323,8 @@ function finishWrite(res: { ok: boolean; message: string }, json: boolean): void
 	if (!res.ok) process.exitCode = 1;
 }
 
-function printHelp(): void {
-	console.log(`clue v${VERSION} — local-first, unified personal memory & cross-harness recall
+function fullHelpText(): string {
+	return `clue v${VERSION} — local-first, unified personal memory & cross-harness recall
 
 Read:
   clue boot [--cwd <dir>] [--mode normal|core-only|clean] [--model <name>] [--refresh] [--format text|agy|claude|json] [--session <id>]
@@ -375,7 +375,24 @@ Environment:
   CLUE_ROLE    "worker" makes this process read-only
   CLUE_MODE    "normal" (default) | "core-only" | "clean" (blank-slate testing mode)
   CLUE_MODEL   optional current model name for flagship dream gating
-  CLUE_MCP_TOOLS  "compact" exposes the 9-tool compact MCP profile (default: full)`);
+  CLUE_MCP_TOOLS  "compact" exposes the 9-tool compact MCP profile (default: full)`;
+}
+
+function printHelp(command?: string): void {
+	const target = command?.trim().toLowerCase() ?? "";
+	const text = fullHelpText();
+	if (!target) {
+		console.log(text);
+		return;
+	}
+	const lines = text.split("\n").filter(line => {
+		if (!line.startsWith("  clue ")) return false;
+		return line.split("|").some(part => {
+			const words = part.trim().split(/\s+/);
+			return words[0] === "clue" && words[1]?.toLowerCase() === target;
+		});
+	});
+	console.log(lines.length > 0 ? lines.join("\n") : text);
 }
 
 async function runHookCommand(sub: string, flags: Record<string, string | boolean>): Promise<void> {
@@ -531,7 +548,13 @@ async function main(): Promise<void> {
 		fail("只读执行窗格不能修改工具接入配置。");
 	}
 	if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h" || getFlagBool(flags, "help")) {
-		printHelp();
+		const target =
+			cmd === "help"
+				? positionals[1]
+				: getFlagBool(flags, "help") && cmd && cmd !== "--help" && cmd !== "-h"
+					? cmd
+					: undefined;
+		printHelp(target);
 		return;
 	}
 	if (cmd === "hook") {
