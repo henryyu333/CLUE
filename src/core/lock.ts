@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { hostname, uptime } from "node:os";
 import { dirname, join } from "node:path";
+import { t } from "./i18n.ts";
 
 const LOCK_OWNER_GRACE_MS = 2_500;
 const LOCK_FALLBACK_STALE_MS = 5 * 60 * 1000;
@@ -196,7 +197,12 @@ export function withMemoryLock<T>(lockDir: string, fn: () => T, timeoutMs = LOCK
 				continue;
 			}
 			if (Date.now() >= deadline) {
-				throw new Error(`无法获取记忆目录写入锁（${lockDir}），可能有另一个进程正在写入，请稍后重试。`);
+				throw new Error(
+					t(
+						`无法获取记忆目录写入锁（${lockDir}），可能有另一个进程正在写入，请稍后重试。`,
+						`Could not acquire the memory directory write lock (${lockDir}); another process may be writing. Try again later.`,
+					),
+				);
 			}
 			const jitter = Math.floor(Math.random() * 15);
 			const remaining = Math.max(1, deadline - Date.now());

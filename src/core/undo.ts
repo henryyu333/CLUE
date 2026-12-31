@@ -15,6 +15,7 @@ import {
 	resetMemoryGitIndex,
 	type ParsedMemoryCommit,
 } from "./git.ts";
+import { plural, t } from "./i18n.ts";
 import { atomicWriteFileSync, lockFilesReadOnly, unlockFilesWritable, withMemoryLock } from "./lock.ts";
 import { findUnpackManifest, removeUnpackManifest } from "./unpack-manifest.ts";
 
@@ -79,11 +80,16 @@ export interface UndoResult {
 	code?: "changed_since";
 }
 
-const CHANGED_SINCE: UndoResult = {
-	ok: false,
-	code: "changed_since",
-	message: "这条内容后来又被改过，单独撤回会覆盖后来的改动；请先撤回较新的那次。",
-};
+function changedSince(): UndoResult {
+	return {
+		ok: false,
+		code: "changed_since",
+		message: t(
+			"这条内容后来又被改过，单独撤回会覆盖后来的改动；请先撤回较新的那次。",
+			"This entry was changed later; undoing it alone would overwrite those newer changes. Undo the newer change first.",
+		),
+	};
+}
 
 function readCommit(memDir: string, ref: string): ParsedMemoryCommit | null {
 	return parseRawCommitRecord(gitExec(memDir, ["log", "-1", "--format=%H%x1f%aI%x1f%s%x1f%B", ref]));
@@ -106,7 +112,14 @@ function tryLogicalUndo(
 	const parentRef = `${targetCommit.sha}^`;
 	const action = effectiveAction(memDir, targetCommit);
 	if (action === "unpack" && !targetCommit.action) {
-		return { handled: true, ok: false, message: "整包导入撤回后不能再恢复；需要的话请重新导入迁移包。" };
+		return {
+			handled: true,
+			ok: false,
+			message: t(
+				"整包导入撤回后不能再恢复；需要的话请重新导入迁移包。",
+				"An undone bundle import cannot be restored this way; import the bundle again if needed.",
+			),
+		};
 	}
 
 	// 1. Compound full-bundle unpack undo (Scheme B: memories + briefs + config backup + recall.db sessions)
@@ -132,7 +145,10 @@ function tryLogicalUndo(
 				return {
 					handled: true,
 					ok: false,
-					message: `memories.jsonl 第 ${current.corruptLine} 行 JSON 损坏，已中止撤回；请先运行 \`clue restore\`。`,
+					message: t(
+						`memories.jsonl 第 ${current.corruptLine} 行 JSON 损坏，已中止撤回；请先运行 \`clue restore\`。`,
+						`memories.jsonl has corrupt JSON on line ${current.corruptLine}; undo stopped. Run \`clue restore\` first.`,
+					),
 				};
 			}
 			const parentRaw = readFileAtGitRef(memDir, parentRef, "memories.jsonl");
@@ -155,7 +171,11 @@ function tryLogicalUndo(
 		if (targetBriefScopes.length > 0) {
 			const currentObj = parseBriefObj(prevBriefRaw);
 			if (!currentObj) {
-				return { handled: true, ok: false, message: "briefs.json 损坏，已中止撤回；请先运行 `clue restore`。" };
+				return {
+					handled: true,
+					ok: false,
+					message: t("briefs.json 损坏，已中止撤回；请先运行 `clue restore`。", "briefs.json is corrupt; undo stopped. Run `clue restore` first."),
+				};
 			}
 			const parentObj = parseBriefObj(readFileAtGitRef(memDir, parentRef, "briefs.json")) ?? {};
 			const nextObj: Record<string, unknown> = { ...currentObj };
@@ -182,7 +202,10 @@ function tryLogicalUndo(
 			return {
 				handled: true,
 				ok: false,
-				message: "该迁移包导入的记忆、现状卡、配置与原话均已与导入前一致，无需重复撤回。",
+				message: t(
+					"该迁移包导入的记忆、现状卡、配置与原话均已与导入前一致，无需重复撤回。",
+					"The memories, project briefs, config, and conversations imported by this bundle already match their pre-import state; nothing to undo.",
+				),
 			};
 		}
 
@@ -206,7 +229,14 @@ function tryLogicalUndo(
 				if (touchedMems > 0) atomicWriteFileSync(memPath, prevMemRaw, { readOnly });
 				if (touchedBriefs > 0) atomicWriteFileSync(briefsPath, prevBriefRaw, { readOnly });
 				resetMemoryGitIndex(memDir, ["memories.jsonl", "briefs.json"]);
-				return { handled: true, ok: false, message: `撤回提交失败（已自动回滚文件）：${res.error ?? "未知错误"}` };
+				return {
+					handled: true,
+					ok: false,
+					message: t(
+						`撤回提交失败（已自动回滚文件）：${res.error ?? t("未知错误", "unknown error")}`,
+						`Undo commit failed (files were rolled back): ${res.error ?? t("未知错误", "unknown error")}`,
+					),
+				};
 			}
 			commitSha = res.sha ?? undefined;
 		} else {
@@ -262,20 +292,40 @@ function tryLogicalUndo(
 		}
 
 		const parts: string[] = [];
-		if (touchedMems > 0) parts.push(`还原 ${touchedMems} 条记忆`);
-		if (touchedBriefs > 0) parts.push(`还原 ${touchedBriefs} 张现状卡`);
-		if (configRestored) parts.push("还原个人配置");
-		if (recallRemoved > 0 || recallRestored > 0) {
+		if (touchedMems > 0) {
 			parts.push(
-				`回滚原话（移除 ${recallRemoved} 场${recallRestored > 0 ? `、恢复 ${recallRestored} 场` : ""}）`,
+				t(
+					`还原 ${touchedMems} 条记忆`,
+					`restored ${touchedMems} ${plural(touchedMems, "memory", "memories")}`,
+				),
 			);
 		}
-		const detail = parts.length > 0 ? `：${parts.join("、")}` : "";
+		if (touchedBriefs > 0) {
+			parts.push(
+				t(
+					`还原 ${touchedBriefs} 张现状卡`,
+					`restored ${touchedBriefs} project ${plural(touchedBriefs, "brief", "briefs")}`,
+				),
+			);
+		}
+		if (configRestored) parts.push(t("还原个人配置", "restored personal config"));
+		if (recallRemoved > 0 || recallRestored > 0) {
+			parts.push(
+				t(
+					`回滚原话（移除 ${recallRemoved} 场${recallRestored > 0 ? `、恢复 ${recallRestored} 场` : ""}）`,
+					`rolled back conversations (removed ${recallRemoved}, restored ${recallRestored})`,
+				),
+			);
+		}
+		const detail = parts.length > 0 ? t(`：${parts.join("、")}`, `: ${parts.join(", ")}`) : "";
 		return {
 			handled: true,
 			ok: true,
 			commit: commitSha,
-			message: `已整包撤回迁移导入（${targetCommit.shortSha}）${detail}，生成回滚提交 ${commitSha ?? "(无变更)"}（历史完整保留）。`,
+			message: t(
+				`已整包撤回迁移导入（${targetCommit.shortSha}）${detail}，生成回滚提交 ${commitSha ?? "(无变更)"}（历史完整保留）。`,
+				`Undid the bundle import (${targetCommit.shortSha})${detail}; created rollback commit ${commitSha ?? "(no changes)"} (full history preserved).`,
+			),
 		};
 	}
 
@@ -295,7 +345,10 @@ function tryLogicalUndo(
 			return {
 				handled: true,
 				ok: false,
-				message: `memories.jsonl 第 ${current.corruptLine} 行 JSON 损坏，已中止撤回以避免覆盖数据；请先运行 \`clue restore\`。`,
+				message: t(
+					`memories.jsonl 第 ${current.corruptLine} 行 JSON 损坏，已中止撤回以避免覆盖数据；请先运行 \`clue restore\`。`,
+					`memories.jsonl has corrupt JSON on line ${current.corruptLine}; undo stopped to avoid overwriting data. Run \`clue restore\` first.`,
+				),
 			};
 		}
 
@@ -304,7 +357,7 @@ function tryLogicalUndo(
 
 		if (guardLater) {
 			const written = parseJsonlById(readFileAtGitRef(memDir, targetCommit.sha, "memories.jsonl") ?? "");
-			if (targetIds.some(id => current.byId.get(id) !== written.byId.get(id))) return { handled: true, ...CHANGED_SINCE };
+			if (targetIds.some(id => current.byId.get(id) !== written.byId.get(id))) return { handled: true, ...changedSince() };
 		}
 
 		const nextMap = new Map(current.byId);
@@ -322,7 +375,13 @@ function tryLogicalUndo(
 			return {
 				handled: true,
 				ok: false,
-				message: targetIds.length === 1 ? `记忆 #${targetIds[0]} 已无需重复撤回。` : "该整理提交涉及的记忆已与提交前一致，无需重复撤回。",
+				message:
+					targetIds.length === 1
+						? t(`记忆 #${targetIds[0]} 已无需重复撤回。`, `Memory #${targetIds[0]} is already back to its pre-commit state; nothing to undo.`)
+						: t(
+								"该整理提交涉及的记忆已与提交前一致，无需重复撤回。",
+								"The memories in this tidy commit already match their pre-commit state; nothing to undo.",
+							),
 			};
 		}
 
@@ -345,13 +404,23 @@ function tryLogicalUndo(
 		if (!res.ok) {
 			atomicWriteFileSync(memPath, currentRaw, { readOnly });
 			resetMemoryGitIndex(memDir, ["memories.jsonl"]);
-			return { handled: true, ok: false, message: `撤回提交失败（已自动回滚文件）：${res.error ?? "未知错误"}` };
+			return {
+				handled: true,
+				ok: false,
+				message: t(
+					`撤回提交失败（已自动回滚文件）：${res.error ?? t("未知错误", "unknown error")}`,
+					`Undo commit failed (files were rolled back): ${res.error ?? t("未知错误", "unknown error")}`,
+				),
+			};
 		}
 		return {
 			handled: true,
 			ok: true,
 			commit: res.sha ?? undefined,
-			message: `已撤回记忆提交（${targetCommit.shortSha} ${targetCommit.subject}），生成回滚提交 ${res.sha ?? "(无变更)"}（历史完整保留）。`,
+			message: t(
+				`已撤回记忆提交（${targetCommit.shortSha} ${targetCommit.subject}），生成回滚提交 ${res.sha ?? "(无变更)"}（历史完整保留）。`,
+				`Undid memory commit (${targetCommit.shortSha} ${targetCommit.subject}); created rollback commit ${res.sha ?? "(no changes)"} (full history preserved).`,
+			),
 		};
 	}
 
@@ -361,19 +430,30 @@ function tryLogicalUndo(
 		const currentRaw = existsSync(briefsPath) ? readFileSync(briefsPath, "utf8") : "{}\n";
 		const currentObj = parseBriefObj(currentRaw);
 		if (!currentObj) {
-			return { handled: true, ok: false, message: "briefs.json 损坏，已中止撤回；请先运行 `clue restore`。" };
+			return {
+				handled: true,
+				ok: false,
+				message: t("briefs.json 损坏，已中止撤回；请先运行 `clue restore`。", "briefs.json is corrupt; undo stopped. Run `clue restore` first."),
+			};
 		}
 		const parentObj = parseBriefObj(readFileAtGitRef(memDir, parentRef, "briefs.json")) ?? {};
 		if (guardLater) {
 			const written = parseBriefObj(readFileAtGitRef(memDir, targetCommit.sha, "briefs.json")) ?? {};
 			if (JSON.stringify(currentObj[targetCommit.scope]) !== JSON.stringify(written[targetCommit.scope])) {
-				return { handled: true, ...CHANGED_SINCE };
+				return { handled: true, ...changedSince() };
 			}
 		}
 		const hasParent = Object.prototype.hasOwnProperty.call(parentObj, targetCommit.scope);
 		const prevVal = hasParent ? parentObj[targetCommit.scope] : undefined;
 		if (JSON.stringify(currentObj[targetCommit.scope]) === JSON.stringify(prevVal)) {
-			return { handled: true, ok: false, message: `项目 [${targetCommit.scope}] 现状卡已与提交前一致，无需重复撤回。` };
+			return {
+				handled: true,
+				ok: false,
+				message: t(
+					`项目 [${targetCommit.scope}] 现状卡已与提交前一致，无需重复撤回。`,
+					`Project [${targetCommit.scope}] brief already matches its pre-commit state; nothing to undo.`,
+				),
+			};
 		}
 
 		const nextObj: Record<string, unknown> = { ...currentObj };
@@ -393,13 +473,23 @@ function tryLogicalUndo(
 		if (!res.ok) {
 			atomicWriteFileSync(briefsPath, currentRaw, { readOnly });
 			resetMemoryGitIndex(memDir, ["briefs.json"]);
-			return { handled: true, ok: false, message: `撤回提交失败（已自动回滚文件）：${res.error ?? "未知错误"}` };
+			return {
+				handled: true,
+				ok: false,
+				message: t(
+					`撤回提交失败（已自动回滚文件）：${res.error ?? t("未知错误", "unknown error")}`,
+					`Undo commit failed (files were rolled back): ${res.error ?? t("未知错误", "unknown error")}`,
+				),
+			};
 		}
 		return {
 			handled: true,
 			ok: true,
 			commit: res.sha ?? undefined,
-			message: `已撤回项目现状卡提交（${targetCommit.shortSha} ${targetCommit.subject}），生成回滚提交 ${res.sha ?? "(无变更)"}（历史完整保留）。`,
+			message: t(
+				`已撤回项目现状卡提交（${targetCommit.shortSha} ${targetCommit.subject}），生成回滚提交 ${res.sha ?? "(无变更)"}（历史完整保留）。`,
+				`Undid project brief commit (${targetCommit.shortSha} ${targetCommit.subject}); created rollback commit ${res.sha ?? "(no changes)"} (full history preserved).`,
+			),
 		};
 	}
 
@@ -418,17 +508,26 @@ function undoCommitUnlocked(
 	const readOnly = options?.restoreReadOnly === true;
 	try {
 		if (!existsSync(join(memDir, ".git")) || !hasMemoryHead(memDir)) {
-			return { ok: false, message: "记忆目录尚未初始化 Git，无可撤回记录。" };
+			return { ok: false, message: t("记忆目录尚未初始化 Git，无可撤回记录。", "The memory directory has no Git history yet; nothing to undo.") };
 		}
 		const tampering = detectUnauthorizedChanges(memDir);
 		if (tampering.dirty) {
 			return {
 				ok: false,
-				message: `记忆文件有绕过 clue 的未提交改动（${tampering.files.join(", ")}），请先 \`clue restore\` 或 \`clue accept\` 再撤回。`,
+				message: t(
+					`记忆文件有绕过 clue 的未提交改动（${tampering.files.join(", ")}），请先 \`clue restore\` 或 \`clue accept\` 再撤回。`,
+					`Memory files have uncommitted changes made outside clue (${tampering.files.join(", ")}); run \`clue restore\` or \`clue accept\` before undoing.`,
+				),
 			};
 		}
 		if (countCommitsSince(memDir, null) <= 1) {
-			return { ok: false, message: "当前仅剩初始提交，为防止清空记忆，不允许继续 undo。" };
+			return {
+				ok: false,
+				message: t(
+					"当前仅剩初始提交，为防止清空记忆，不允许继续 undo。",
+					"Only the initial commit remains; undo is blocked to protect the memory store from being emptied.",
+				),
+			};
 		}
 
 		const parsed = readCommit(memDir, target);
@@ -445,7 +544,10 @@ function undoCommitUnlocked(
 		return {
 			ok: true,
 			commit: newSha,
-			message: `已撤回记忆提交（${targetLine}），生成回滚提交 ${newSha}（历史完整保留）。`,
+			message: t(
+				`已撤回记忆提交（${targetLine}），生成回滚提交 ${newSha}（历史完整保留）。`,
+				`Undid memory commit (${targetLine}); created rollback commit ${newSha} (full history preserved).`,
+			),
 		};
 	} catch (err: unknown) {
 		try {
@@ -453,7 +555,10 @@ function undoCommitUnlocked(
 		} catch {
 			// ignore
 		}
-		return { ok: false, message: `撤回失败：${err instanceof Error ? err.message : String(err)}` };
+		return {
+			ok: false,
+			message: t(`撤回失败：${err instanceof Error ? err.message : String(err)}`, `Undo failed: ${err instanceof Error ? err.message : String(err)}`),
+		};
 	} finally {
 		if (readOnly && guarded.length > 0) lockFilesReadOnly(guarded);
 	}
@@ -495,7 +600,9 @@ function findForeignEdits(memDir: string, newestFirst: readonly ParsedMemoryComm
 			const written = readBriefs(c.sha);
 			const before = readBriefs(`${c.sha}^`);
 			for (const scope of scopes) {
-				if (JSON.stringify(briefs[scope]) !== JSON.stringify(written[scope])) out.add(`[${scope}] 现状卡`);
+				if (JSON.stringify(briefs[scope]) !== JSON.stringify(written[scope])) {
+					out.add(t(`[${scope}] 现状卡`, `[${scope}] project brief`));
+				}
 				briefs[scope] = before[scope];
 			}
 		}
@@ -509,11 +616,24 @@ export function undoSessionCommits(
 	session: string,
 	options?: { guardedFiles?: readonly string[]; restoreReadOnly?: boolean },
 ): { ok: boolean; message: string; reverted: number; code?: "changed_since" } {
-	if (!session.trim()) return { ok: false, message: "未检测到当前会话 ID，请使用 `clue undo` 撤回最近一条提交。", reverted: 0 };
+	if (!session.trim()) {
+		return {
+			ok: false,
+			message: t(
+				"未检测到当前会话 ID，请使用 `clue undo` 撤回最近一条提交。",
+				"No current session id was detected; use `clue undo` to undo the latest commit.",
+			),
+			reverted: 0,
+		};
+	}
 	return withMemoryLock(join(memDir, ".clue.lock"), () => {
 		const commits = queryMemoryCommits(memDir, { session, excludeReverted: true, limit: 0 });
 		if (commits.length === 0) {
-			return { ok: false, message: "本次对话没有可撤回的记忆提交。", reverted: 0 };
+			return {
+				ok: false,
+				message: t("本次对话没有可撤回的记忆提交。", "This conversation has no memory commits to undo."),
+				reverted: 0,
+			};
 		}
 		const newestFirst = [...commits].reverse();
 		const foreign = findForeignEdits(memDir, newestFirst);
@@ -521,7 +641,10 @@ export function undoSessionCommits(
 			return {
 				ok: false,
 				code: "changed_since",
-				message: `${foreign.join("、")} 还被其他对话改过，整批撤回会覆盖那些改动，所以没有撤回任何内容；请用 \`clue changes\` 查看后逐条撤回。`,
+				message: t(
+					`${foreign.join("、")} 还被其他对话改过，整批撤回会覆盖那些改动，所以没有撤回任何内容；请用 \`clue changes\` 查看后逐条撤回。`,
+					`Other conversations also changed ${foreign.join(", ")}; undoing the whole batch would overwrite those changes, so nothing was undone. Inspect with \`clue changes\` and undo one by one.`,
+				),
 				reverted: 0,
 			};
 		}
@@ -531,12 +654,26 @@ export function undoSessionCommits(
 			const res = undoCommitUnlocked(memDir, { targetSha: c.sha, guardedFiles: guarded, restoreReadOnly: false });
 			if (!res.ok) {
 				if (options?.restoreReadOnly && guarded.length > 0) lockFilesReadOnly(guarded);
-				return { ok: false, message: `已撤回 ${count} 条，但在撤回 ${c.shortSha} 时失败：${res.message}`, reverted: count };
+				return {
+					ok: false,
+					message: t(
+						`已撤回 ${count} 条，但在撤回 ${c.shortSha} 时失败：${res.message}`,
+						`Undid ${count} ${plural(count, "commit", "commits")}, but undoing ${c.shortSha} failed: ${res.message}`,
+					),
+					reverted: count,
+				};
 			}
 			count++;
 		}
 		if (options?.restoreReadOnly && guarded.length > 0) lockFilesReadOnly(guarded);
-		return { ok: true, message: `已整批撤回本次对话的 ${count} 条记忆提交（Git 历史完整保留）。`, reverted: count };
+		return {
+			ok: true,
+			message: t(
+				`已整批撤回本次对话的 ${count} 条记忆提交（Git 历史完整保留）。`,
+				`Undid all ${count} memory ${plural(count, "commit", "commits")} from this conversation (full Git history preserved).`,
+			),
+			reverted: count,
+		};
 	});
 }
 

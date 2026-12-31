@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ClueMode } from "./config.ts";
+import { t } from "./i18n.ts";
 import { charCount } from "./text.ts";
 import type { Memory } from "./memory-store.ts";
 
@@ -10,7 +11,7 @@ export function traceSessionKey(harness: string | undefined, session: string | u
 }
 
 export function formatCoreLine(m: Memory, mcp = false): string {
-	const boundary = !m.boundary ? "" : mcp ? ` (when: ${m.boundary})` : `（适用：${m.boundary}）`;
+	const boundary = !m.boundary ? "" : mcp ? ` (when: ${m.boundary})` : t(`（适用：${m.boundary}）`, ` (applies to: ${m.boundary})`);
 	return `- [#${m.id}] ${m.body}${boundary}`;
 }
 

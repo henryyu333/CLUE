@@ -13,3 +13,7 @@ export function currentLanguage(): Language {
 export function t(zh: string, en: string): string {
 	return language === "zh" ? zh : en;
 }
+
+export function plural(count: number, singular: string, pluralForm: string): string {
+	return count === 1 ? singular : pluralForm;
+}

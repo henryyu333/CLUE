@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { DEFAULT_LIMITS, type CluePaths } from "./config.ts";
 import { commitMemoryGit } from "./git.ts";
+import { t } from "./i18n.ts";
 import { setFileWritable, withMemoryLock } from "./lock.ts";
 import { writeMemories, type Memory, type MemoryKind } from "./memory.ts";
 import { cleanLine, completeTitle, normalizeScope, normalizeTags } from "./text.ts";
@@ -17,7 +18,7 @@ const TITLE_CHARS = DEFAULT_LIMITS.titleChars;
  */
 function deriveShortTitle(raw: string): string {
 	const flat = cleanLine(raw).replace(/^\[pin\]\s*/i, "");
-	if (!flat) return "未命名记忆";
+	if (!flat) return t("未命名记忆", "Untitled memory");
 	// Split on Chinese fullwidth colon `：` or ASCII colon followed by space `: ` (never inside `$VAR:r` or URLs).
 	const colonMatch = flat.match(/^([^：。.；;]{2,22})(?:：|:\s+)/);
 	if (colonMatch) {
@@ -184,7 +185,7 @@ export function migrateToUnifiedStore(paths: CluePaths, readOnly: boolean): Migr
 						kind: "decision",
 						title: deriveShortTitle(b.entry),
 						body: b.entry,
-						tags: ["项目定位"],
+						tags: [t("项目定位", "project positioning")],
 						pinned: true,
 						source: "migrated:PROJECTS.md",
 					});
@@ -194,7 +195,7 @@ export function migrateToUnifiedStore(paths: CluePaths, readOnly: boolean): Migr
 						kind: "preference",
 						title: deriveShortTitle(b.entry),
 						body: b.entry,
-						tags: b.heading ? [b.heading] : ["工程习惯"],
+						tags: b.heading ? [b.heading] : [t("工程习惯", "engineering habits")],
 						pinned: true,
 						source: "migrated:PROJECTS.md",
 					});
@@ -211,15 +212,15 @@ export function migrateToUnifiedStore(paths: CluePaths, readOnly: boolean): Migr
 			const hint = cleanLine(String(r.rethink_hint ?? ""));
 			const bodyParts = [
 				rootCause || symptom,
-				symptom && rootCause && symptom !== rootCause ? `现象：${symptom}` : "",
-				fix ? `解法：${fix}` : "",
-				hint && hint !== fix ? `提示：${hint}` : "",
+				symptom && rootCause && symptom !== rootCause ? t(`现象：${symptom}`, `Symptom: ${symptom}`) : "",
+				fix ? t(`解法：${fix}`, `Fix: ${fix}`) : "",
+				hint && hint !== fix ? t(`提示：${hint}`, `Hint: ${hint}`) : "",
 			].filter(Boolean);
 			pushMemory({
 				scope: String(r.project ?? "global"),
 				kind: "pitfall",
 				title: deriveShortTitle(rootCause || symptom),
-				body: bodyParts.join("；"),
+				body: bodyParts.join(t("；", "; ")),
 				tags: normalizeTags(typeof r.tags === "string" ? r.tags : []),
 				pinned: r.pinned === true,
 				status: r.status === "active" || !r.status ? "active" : "archived",
@@ -239,15 +240,15 @@ export function migrateToUnifiedStore(paths: CluePaths, readOnly: boolean): Migr
 			const revisit = cleanLine(String(r.revisit_when ?? ""));
 			const bodyParts = [
 				decision,
-				rationale ? `原因：${rationale}` : "",
-				revisit ? `推翻条件：${revisit}` : "",
+				rationale ? t(`原因：${rationale}`, `Reason: ${rationale}`) : "",
+				revisit ? t(`推翻条件：${revisit}`, `Revisit when: ${revisit}`) : "",
 			].filter(Boolean);
 			const readableTopic = topic && !/^[a-z0-9_-]+$/i.test(topic) ? topic : "";
 			pushMemory({
 				scope: String(r.project ?? "global"),
 				kind: "decision",
 				title: readableTopic ? deriveShortTitle(readableTopic) : deriveShortTitle(decision),
-				body: bodyParts.join("；"),
+				body: bodyParts.join(t("；", "; ")),
 				tags: normalizeTags(typeof r.tags === "string" ? r.tags : []),
 				pinned: r.pinned === true,
 				status: r.status === "active" || !r.status ? "active" : "archived",

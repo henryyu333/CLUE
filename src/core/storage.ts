@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { GITIGNORE_LINES, getCluePaths, isWorkerRole, type ClueConfig, type CluePaths } from "./config.ts";
 import { commitMemoryGitStrict, ensureMemoryGit, TRUTH_FILENAMES } from "./git.ts";
+import { t } from "./i18n.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import { migrateToUnifiedStore } from "./migrate.ts";
 
@@ -43,7 +44,12 @@ export function ensureClueStorage(config: ClueConfig): CluePaths {
 	// A worker must not initialize truth files or auto-migrate an older store, even on reads.
 	if (isWorkerRole()) {
 		if (!existsSync(paths.memoriesPath) || !existsSync(paths.briefsPath)) {
-			throw new Error("只读执行窗格不能初始化或迁移记忆库，请先在主会话完成初始化。");
+			throw new Error(
+				t(
+					"只读执行窗格不能初始化或迁移记忆库，请先在主会话完成初始化。",
+					"Read-only workers cannot initialize or migrate the memory store; finish initialization in the main session first.",
+				),
+			);
 		}
 		return paths;
 	}
@@ -81,7 +87,12 @@ export function ensureClueStorage(config: ClueConfig): CluePaths {
 				[".gitignore", ...TRUTH_FILENAMES],
 			);
 			if (!baseline.ok) {
-				throw new Error(`无法初始化记忆库 Git 仓库（${paths.home}）：${baseline.error ?? "未知错误"}`);
+				throw new Error(
+					t(
+						`无法初始化记忆库 Git 仓库（${paths.home}）：${baseline.error ?? t("未知错误", "unknown error")}`,
+						`Could not initialize the memory store Git repository (${paths.home}): ${baseline.error ?? t("未知错误", "unknown error")}`,
+					),
+				);
 			}
 		}
 		return paths;

@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { expandPattern } from "../recall/parsers/custom.ts";
+import { t } from "./i18n.ts";
 import { redactSecrets } from "./security.ts";
 
 /** Instruction files the supported tools load in every project. */
@@ -74,8 +75,21 @@ export function listRuleFiles(configured: readonly string[], cwd: string | undef
 		seen.add(real);
 		const { size } = statSync(real);
 		if (size === 0) return;
-		if (size > MAX_RULE_BYTES) problems.push(`${path}：超过 ${MAX_RULE_BYTES / 1024} KB，没有列入`);
-		else if (files.length >= MAX_RULE_FILES) problems.push(`${path}：规则文件超过 ${MAX_RULE_FILES} 个，没有列入`);
+		if (size > MAX_RULE_BYTES) {
+			problems.push(
+				t(
+					`${path}：超过 ${MAX_RULE_BYTES / 1024} KB，没有列入`,
+					`${path}: over ${MAX_RULE_BYTES / 1024} KB, not included`,
+				),
+			);
+		} else if (files.length >= MAX_RULE_FILES) {
+			problems.push(
+				t(
+					`${path}：规则文件超过 ${MAX_RULE_FILES} 个，没有列入`,
+					`${path}: more than ${MAX_RULE_FILES} rule files, not included`,
+				),
+			);
+		}
 		else files.push({ path, bytes: size });
 	};
 
@@ -93,9 +107,15 @@ export function listRuleFiles(configured: readonly string[], cwd: string | undef
 		const bases = anywhere ? [pattern] : roots.map(root => join(root, pattern));
 		const found = bases.map(base => expandPattern(base, homeDir, "markdown-turns")).find(paths => paths.length > 0);
 		if (found) found.sort().forEach(add);
-		else if (anywhere) problems.push(`${pattern}：没有找到`);
+		else if (anywhere) problems.push(t(`${pattern}：没有找到`, `${pattern}: not found`));
 	}
-	return { files, problems: problems.length > 8 ? [...problems.slice(0, 8), `另有 ${problems.length - 8} 个没有列入`] : problems };
+	return {
+		files,
+		problems:
+			problems.length > 8
+				? [...problems.slice(0, 8), t(`另有 ${problems.length - 8} 个没有列入`, `${problems.length - 8} more not included`)]
+				: problems,
+	};
 }
 
 /**

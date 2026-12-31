@@ -198,16 +198,30 @@ function detectVersionMismatch(m: MemoryWithStats, ctx: ProjectCtx, manifest: Ma
 		}
 		if (!differs) continue;
 		const evidence: ReviewSignalEvidence[] = [
-			{ source: "manifest", path: "package.json", detail: `package.json 当前项目版本为 ${current.raw}` },
-			{ source: "memory", detail: `记忆提到「${clip(mention.raw, 80)}」` },
+			{
+				source: "manifest",
+				path: "package.json",
+				detail: t(
+					`package.json 当前项目版本为 ${current.raw}`,
+					`package.json current project version is ${current.raw}`,
+				),
+			},
+			{ source: "memory", detail: t(`记忆提到「${clip(mention.raw, 80)}」`, `Memory mentions "${clip(mention.raw, 80)}"`) },
 			...commitsAfter(ctx, "package.json", m.updated_at, cache).slice(0, 2).map((c): ReviewSignalEvidence => ({
 				source: "git", path: "package.json", commit: c.sha, date: c.date,
-				detail: `package.json 在记忆更新后有提交 ${c.sha.slice(0, 7)} (${c.date.slice(0, 10)})`,
+				detail: t(
+					`package.json 在记忆更新后有提交 ${c.sha.slice(0, 7)} (${c.date.slice(0, 10)})`,
+					`package.json was committed after the memory update: ${c.sha.slice(0, 7)} (${c.date.slice(0, 10)})`,
+				),
 			})),
 		];
 		return {
 			id: m.id, kind: m.kind, scope: m.scope, title: m.title, type: "version-mismatch",
-			reason: `记忆引用「${clip(mention.raw, 80)}」，但 package.json 当前项目版本为 ${current.raw}`, evidence,
+			reason: t(
+				`记忆引用「${clip(mention.raw, 80)}」，但 package.json 当前项目版本为 ${current.raw}`,
+				`Memory cites "${clip(mention.raw, 80)}", but package.json current project version is ${current.raw}`,
+			),
+			evidence,
 		};
 	}
 	return null;
@@ -222,14 +236,26 @@ function detectImplementationChange(m: MemoryWithStats, ctx: ProjectCtx, cache: 
 	const shown = changed.slice(0, 3);
 	return {
 		id: m.id, kind: m.kind, scope: m.scope, title: m.title, type: "implementation-change",
-		reason: `关联实现文件在记忆更新后发生 Git 变更：${shown.map(s => s.path).join("、")}${changed.length > shown.length ? ` 等 ${changed.length} 个文件` : ""}`,
+		reason: t(
+			`关联实现文件在记忆更新后发生 Git 变更：${shown.map(s => s.path).join("、")}${changed.length > shown.length ? ` 等 ${changed.length} 个文件` : ""}`,
+			`Linked implementation files changed in Git after the memory update: ${shown.map(s => s.path).join(", ")}${changed.length > shown.length ? ` and ${changed.length} files in total` : ""}`,
+		),
 		evidence: [
-			{ source: "memory", detail: `记忆更新于 ${localDay(m.updated_at)}，关联路径：${valid.join(", ")}` },
+			{
+				source: "memory",
+				detail: t(
+					`记忆更新于 ${localDay(m.updated_at)}，关联路径：${valid.join(", ")}`,
+					`Memory updated on ${localDay(m.updated_at)}, linked paths: ${valid.join(", ")}`,
+				),
+			},
 			...shown.map(({ path, commits }): ReviewSignalEvidence => {
 				const latest = commits[0]!;
 				return {
 					source: "git", path, commit: latest.sha, date: latest.date,
-					detail: `${path} 最近提交：${latest.date.slice(0, 10)} ${latest.sha.slice(0, 7)}`,
+					detail: t(
+						`${path} 最近提交：${latest.date.slice(0, 10)} ${latest.sha.slice(0, 7)}`,
+						`${path} latest commit: ${latest.date.slice(0, 10)} ${latest.sha.slice(0, 7)}`,
+					),
 				};
 			}),
 		],
@@ -299,10 +325,22 @@ export function collectReviewSignals(paths: CluePaths, active: readonly MemoryWi
 			if (ATTRIBUTION_CUE.test(row.content) || !PROCEDURE_CUE.test(row.content)) continue;
 			out.push({
 				id: m.id, kind: m.kind, scope: m.scope, title: m.title, type: "procedure-requirement",
-				reason: "疑似把单次/辅助操作写成长期要求；证据原话来自助手且未见用户明确指定该流程，请复核",
+				reason: t(
+					"疑似把单次/辅助操作写成长期要求；证据原话来自助手且未见用户明确指定该流程，请复核",
+					"May turn a one-off or auxiliary action into a standing requirement; the quoted evidence comes from the assistant and no explicit user request for this procedure was found.",
+				),
 				evidence: [
-					{ source: "memory", detail: `记忆表述：${clip(text, 110)}` },
-					{ source: "recall", role: "assistant", sessionId: row.sessionId, seq: row.seq, detail: `证据原话 #${row.seq} 来自助手，请对照当时的用户要求。` },
+					{ source: "memory", detail: t(`记忆表述：${clip(text, 110)}`, `Memory wording: ${clip(text, 110)}`) },
+					{
+						source: "recall",
+						role: "assistant",
+						sessionId: row.sessionId,
+						seq: row.seq,
+						detail: t(
+							`证据原话 #${row.seq} 来自助手，请对照当时的用户要求。`,
+							`Quoted evidence #${row.seq} comes from the assistant; compare it with the user's request at the time.`,
+						),
+					},
 				],
 			});
 		}

@@ -1,5 +1,6 @@
 import { recallSessions, type RecallHit } from "../recall/store.ts";
 import { resolveClueMode, type ClueConfig, type CluePaths } from "./config.ts";
+import { t } from "./i18n.ts";
 import { MEMORY_KIND_LABEL, listActiveMemories, partitionBootMemories } from "./memory.ts";
 import { tokenizeQuery } from "./text.ts";
 
@@ -143,7 +144,10 @@ export function buildProactiveFlashback(
 				key,
 				kind: "session",
 				score: 3,
-				line: `• [过往对话 ${shortId} | ${h.harness} | ${h.ts.slice(0, 10)}] "${truncate(h.snippet, 64)}" → \`memory_show ${shortId} --around ${h.seq}\``,
+				line: t(
+					`• [过往对话 ${shortId} | ${h.harness} | ${h.ts.slice(0, 10)}] "${truncate(h.snippet, 64)}" → \`memory_show ${shortId} --around ${h.seq}\``,
+					`• [past conversation ${shortId} | ${h.harness} | ${h.ts.slice(0, 10)}] "${truncate(h.snippet, 64)}" → \`memory_show ${shortId} --around ${h.seq}\``,
+				),
 			});
 			break;
 		}
@@ -151,7 +155,7 @@ export function buildProactiveFlashback(
 
 	if (picked.length === 0) return { notice: null, items: [] };
 	return {
-		notice: ["【clue 记忆闪回（仅供参考）】", ...picked.map(x => x.line)].join("\n"),
+		notice: [t("【clue 记忆闪回（仅供参考）】", "[clue memory flashback (for reference only)]"), ...picked.map(x => x.line)].join("\n"),
 		items: picked,
 	};
 }

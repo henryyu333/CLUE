@@ -11,6 +11,7 @@ import {
 import { readBriefStore, writeBriefStore, type BriefStore } from "./brief.ts";
 import { isWorkerRole, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
 import { commitMemoryGitStrict, detectUnauthorizedChanges, getHeadSha, gitExec, resetMemoryGitIndex } from "./git.ts";
+import { plural, t } from "./i18n.ts";
 import { atomicWriteFileSync, withMemoryLock } from "./lock.ts";
 import {
 	inspectMemoriesFile,
@@ -127,7 +128,10 @@ export function packMemoryBundle(
 	if (inspected.corruptLines.length > 0) {
 		return {
 			ok: false,
-			message: `memories.jsonl 第 ${inspected.corruptLines.join(", ")} 行损坏，已中止打包；请先运行 \`clue doctor\` 或 \`clue restore\`。`,
+			message: t(
+				`memories.jsonl 第 ${inspected.corruptLines.join(", ")} 行损坏，已中止打包；请先运行 \`clue doctor\` 或 \`clue restore\`。`,
+				`memories.jsonl has corrupt content on line ${inspected.corruptLines.join(", ")}; packing stopped. Run \`clue doctor\` or \`clue restore\` first.`,
+			),
 			memoryCount: 0,
 			briefCount: 0,
 			sessionCount: 0,
@@ -175,7 +179,10 @@ export function packMemoryBundle(
 	if (requested && existsSync(outputPath)) {
 		return {
 			ok: false,
-			message: `目标文件已存在，没有覆盖：${outputPath}；请换一个文件名。`,
+			message: t(
+				`目标文件已存在，没有覆盖：${outputPath}；请换一个文件名。`,
+				`Target file already exists and was not overwritten: ${outputPath}; choose another filename.`,
+			),
 			memoryCount: 0,
 			briefCount: 0,
 			sessionCount: 0,
@@ -199,27 +206,37 @@ export function packMemoryBundle(
 	const messageCount = sessions.reduce((sum, s) => sum + s.messages.length, 0);
 	const kb = (bytes / 1024).toFixed(1);
 	const recallNote = includeAllRecall
-		? `含全部 ${sessions.length} 场非噪音历史原话`
+		? t(
+				`含全部 ${sessions.length} 场非噪音历史原话`,
+				`includes all ${sessions.length} non-noise conversations`,
+			)
 		: sessions.length > 0
-			? `含 ${sessions.length} 场被记忆引用的关键原话（已跳过无关杂聊）`
-			: "无被引用的历史原话（已跳过无关杂聊）";
+			? t(
+					`含 ${sessions.length} 场被记忆引用的关键原话（已跳过无关杂聊）`,
+					`includes ${sessions.length} key ${plural(sessions.length, "conversation", "conversations")} referenced by memories (unrelated chats skipped)`,
+				)
+			: t("无被引用的历史原话（已跳过无关杂聊）", "no referenced conversations (unrelated chats skipped)");
 
+	const briefCount = Object.keys(briefs).length;
 	return {
 		ok: true,
 		outputPath,
 		bytes,
 		memoryCount: memories.length,
-		briefCount: Object.keys(briefs).length,
+		briefCount,
 		sessionCount: sessions.length,
 		messageCount,
-		message: `已打包记忆迁移包 -> ${outputPath}（${kb} KB；${memories.length} 条记忆、${Object.keys(briefs).length} 张项目现状卡，${recallNote}）。`,
+		message: t(
+			`已打包记忆迁移包 -> ${outputPath}（${kb} KB；${memories.length} 条记忆、${briefCount} 张项目现状卡，${recallNote}）。`,
+			`Packed memory bundle -> ${outputPath} (${kb} KB; ${memories.length} ${plural(memories.length, "memory", "memories")}, ${briefCount} project ${plural(briefCount, "brief", "briefs")}, ${recallNote}).`,
+		),
 	};
 }
 
 function readMigrationBundle(bundlePath: string): { ok: true; bundle: ClueMigrationBundle } | { ok: false; message: string } {
 	const absPath = resolve(bundlePath);
 	if (!existsSync(absPath)) {
-		return { ok: false, message: `未找到迁移包文件：${absPath}` };
+		return { ok: false, message: t(`未找到迁移包文件：${absPath}`, `Bundle file not found: ${absPath}`) };
 	}
 	let rawText: string;
 	try {
@@ -227,22 +244,40 @@ function readMigrationBundle(bundlePath: string): { ok: true; bundle: ClueMigrat
 		const isGzip = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
 		rawText = (isGzip ? gunzipSync(buf) : buf).toString("utf8");
 	} catch (err) {
-		return { ok: false, message: `读取或解压迁移包失败：${err instanceof Error ? err.message : String(err)}` };
+		return {
+			ok: false,
+			message: t(
+				`读取或解压迁移包失败：${err instanceof Error ? err.message : String(err)}`,
+				`Could not read or decompress the bundle: ${err instanceof Error ? err.message : String(err)}`,
+			),
+		};
 	}
 
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(rawText);
 	} catch (err) {
-		return { ok: false, message: `迁移包 JSON 解析失败：${err instanceof Error ? err.message : String(err)}` };
+		return {
+			ok: false,
+			message: t(
+				`迁移包 JSON 解析失败：${err instanceof Error ? err.message : String(err)}`,
+				`Could not parse bundle JSON: ${err instanceof Error ? err.message : String(err)}`,
+			),
+		};
 	}
 
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-		return { ok: false, message: "迁移包格式无效。" };
+		return { ok: false, message: t("迁移包格式无效。", "Invalid bundle format.") };
 	}
 	const obj = parsed as Partial<ClueMigrationBundle>;
 	if (obj.format !== "clue-migration-bundle" || !Array.isArray(obj.memories)) {
-		return { ok: false, message: "这不是有效的 clue 迁移包（缺少 format=clue-migration-bundle 或 memories）。" };
+		return {
+			ok: false,
+			message: t(
+				"这不是有效的 clue 迁移包（缺少 format=clue-migration-bundle 或 memories）。",
+				"This is not a valid clue bundle (missing format=clue-migration-bundle or memories).",
+			),
+		};
 	}
 	return {
 		ok: true,
@@ -287,7 +322,13 @@ export function unpackMemoryBundle(
 		configImported: false,
 	};
 	if (isWorkerRole()) {
-		return { ...empty, message: "当前是只读执行窗格（CLUE_ROLE=worker），不能导入记忆包。" };
+		return {
+			...empty,
+			message: t(
+				"当前是只读执行窗格（CLUE_ROLE=worker），不能导入记忆包。",
+				"Read-only worker (CLUE_ROLE=worker) cannot import memory bundles.",
+			),
+		};
 	}
 
 	const loaded = readMigrationBundle(bundlePath);
@@ -299,7 +340,10 @@ export function unpackMemoryBundle(
 		if (tampering.dirty) {
 			return {
 				...empty,
-				message: `记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），请先 \`clue restore\` 或 \`clue accept\` 再导入。`,
+				message: t(
+					`记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），请先 \`clue restore\` 或 \`clue accept\` 再导入。`,
+					`Memory files have changes made outside clue (${tampering.files.join(", ")}); run \`clue restore\` or \`clue accept\` before importing.`,
+				),
 			};
 		}
 
@@ -307,7 +351,10 @@ export function unpackMemoryBundle(
 		if (inspected.corruptLines.length > 0) {
 			return {
 				...empty,
-				message: `memories.jsonl 第 ${inspected.corruptLines.join(", ")} 行损坏，已拒绝导入；请先运行 \`clue restore\`。`,
+				message: t(
+					`memories.jsonl 第 ${inspected.corruptLines.join(", ")} 行损坏，已拒绝导入；请先运行 \`clue restore\`。`,
+					`memories.jsonl has corrupt content on line ${inspected.corruptLines.join(", ")}; import refused. Run \`clue restore\` first.`,
+				),
 			};
 		}
 
@@ -396,7 +443,10 @@ export function unpackMemoryBundle(
 				skippedSessions: 0,
 				importedMessages: bundle.sessions.reduce((sum, s) => sum + s.messages.length, 0),
 				configImported: shouldImportConfig,
-				message: `[试运行] 预计导入 ${remappedAdd.length} 条记忆（跳过重复 ${skippedMemories} 条${blockedMemories > 0 ? `、安检拦截 ${blockedMemories} 条` : ""}）、合并 ${mergedBriefs} 张项目现状卡、导入 ${bundle.sessions.length} 场关键原话${shouldImportConfig ? "，并还原个人配置" : ""}。`,
+				message: t(
+					`[试运行] 预计导入 ${remappedAdd.length} 条记忆（跳过重复 ${skippedMemories} 条${blockedMemories > 0 ? `、安检拦截 ${blockedMemories} 条` : ""}）、合并 ${mergedBriefs} 张项目现状卡、导入 ${bundle.sessions.length} 场关键原话${shouldImportConfig ? "，并还原个人配置" : ""}。`,
+					`[Dry run] Would import ${remappedAdd.length} ${plural(remappedAdd.length, "memory", "memories")} (${skippedMemories} duplicates skipped${blockedMemories > 0 ? `, ${blockedMemories} blocked by the safety check` : ""}), merge ${mergedBriefs} project ${plural(mergedBriefs, "brief", "briefs")}, import ${bundle.sessions.length} key ${plural(bundle.sessions.length, "conversation", "conversations")}${shouldImportConfig ? ", and restore personal config" : ""}.`,
+				),
 			};
 		}
 
@@ -434,7 +484,10 @@ export function unpackMemoryBundle(
 					...(remappedAdd.length > 0 ? { "Clue-Ids": remappedAdd.map(m => m.id).join(",") } : {}),
 					...(touchedBriefScopes.length > 0 ? { "Clue-Briefs": touchedBriefScopes.join(",") } : {}),
 					"Clue-Scope": "global",
-					"Clue-Title": `导入 ${remappedAdd.length} 条记忆${mergedBriefs > 0 ? `、${mergedBriefs} 张现状卡` : ""}`,
+					"Clue-Title": t(
+						`导入 ${remappedAdd.length} 条记忆${mergedBriefs > 0 ? `、${mergedBriefs} 张现状卡` : ""}`,
+						`Imported ${remappedAdd.length} ${plural(remappedAdd.length, "memory", "memories")}${mergedBriefs > 0 ? ` and ${mergedBriefs} ${plural(mergedBriefs, "brief", "briefs")}` : ""}`,
+					),
 					"Clue-Harness": ctx.invoker.harness,
 					"Clue-Session": ctx.invoker.session,
 				},
@@ -455,7 +508,10 @@ export function unpackMemoryBundle(
 				);
 				return {
 					...empty,
-					message: `Git 提交失败，已自动回滚导入文件（${res.error ?? "请检查 git 状态"}）。`,
+					message: t(
+						`Git 提交失败，已自动回滚导入文件（${res.error ?? t("请检查 git 状态", "check git status")}）。`,
+						`Git commit failed; imported files were rolled back (${res.error ?? t("请检查 git 状态", "check git status")}).`,
+					),
 				};
 			}
 			commitSha = res.sha;
@@ -470,7 +526,7 @@ export function unpackMemoryBundle(
 					"",
 					"Clue-Action: unpack",
 					"Clue-Scope: global",
-					`Clue-Title: 导入 ${recallRes.imported} 场原话${configActuallyWritten ? "与配置" : ""}`,
+					`Clue-Title: ${t(`导入 ${recallRes.imported} 场原话${configActuallyWritten ? "与配置" : ""}`, `imported ${recallRes.imported} ${plural(recallRes.imported, "conversation", "conversations")}${configActuallyWritten ? " and config" : ""}`)}`,
 					...(ctx.invoker.harness ? [`Clue-Harness: ${ctx.invoker.harness}`] : []),
 					...(ctx.invoker.session ? [`Clue-Session: ${ctx.invoker.session}`] : []),
 				].join("\n");
@@ -512,7 +568,10 @@ export function unpackMemoryBundle(
 			importedMessages: recallRes.messages,
 			configImported: configActuallyWritten,
 			commit: commitSha,
-			message: `已导入迁移包：新增 ${remappedAdd.length} 条记忆（跳过重复 ${skippedMemories} 条${blockedMemories > 0 ? `、安检拦截 ${blockedMemories} 条` : ""}）、合并 ${mergedBriefs} 张项目现状卡、接入 ${recallRes.imported} 场原话（${recallRes.messages} 条消息）${configActuallyWritten ? "、已还原个人配置" : ""}${commitSha ? ` (${commitSha})` : ""}。`,
+			message: t(
+				`已导入迁移包：新增 ${remappedAdd.length} 条记忆（跳过重复 ${skippedMemories} 条${blockedMemories > 0 ? `、安检拦截 ${blockedMemories} 条` : ""}）、合并 ${mergedBriefs} 张项目现状卡、接入 ${recallRes.imported} 场原话（${recallRes.messages} 条消息）${configActuallyWritten ? "、已还原个人配置" : ""}${commitSha ? ` (${commitSha})` : ""}。`,
+				`Imported bundle: added ${remappedAdd.length} ${plural(remappedAdd.length, "memory", "memories")} (${skippedMemories} duplicates skipped${blockedMemories > 0 ? `, ${blockedMemories} blocked by the safety check` : ""}), merged ${mergedBriefs} project ${plural(mergedBriefs, "brief", "briefs")}, imported ${recallRes.imported} ${plural(recallRes.imported, "conversation", "conversations")} (${recallRes.messages} ${plural(recallRes.messages, "message", "messages")})${configActuallyWritten ? ", and restored personal config" : ""}${commitSha ? ` (${commitSha})` : ""}.`,
+			),
 		};
 	});
 }

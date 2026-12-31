@@ -252,7 +252,10 @@ export function readMemoriesStrict(paths: CluePaths): { ok: true; rows: Memory[]
 	if (corruptLines.length > 0) {
 		return {
 			ok: false,
-			message: `memories.jsonl 第 ${corruptLines.join(", ")} 行格式损坏，已拒绝写入以防覆盖丢失数据；请先运行 \`clue doctor\` 检查或 \`clue restore\` 从 Git 恢复。`,
+			message: t(
+				`memories.jsonl 第 ${corruptLines.join(", ")} 行格式损坏，已拒绝写入以防覆盖丢失数据；请先运行 \`clue doctor\` 检查或 \`clue restore\` 从 Git 恢复。`,
+				`memories.jsonl has corrupt content on line ${corruptLines.join(", ")}. Writing was refused to avoid losing data; run \`clue doctor\` or restore from Git with \`clue restore\`.`,
+			),
 		};
 	}
 	return { ok: true, rows };
@@ -291,7 +294,7 @@ export function recencyKey(m: MemoryWithStats): string {
 }
 
 export function coreLineCost(m: Pick<Memory, "title" | "body" | "boundary">): number {
-	const boundaryPart = m.boundary ? `（适用：${m.boundary}）` : "";
+	const boundaryPart = m.boundary ? t(`（适用：${m.boundary}）`, ` (applies to: ${m.boundary})`) : "";
 	return charCount((m.body || m.title) + boundaryPart) + 12;
 }
 
@@ -299,7 +302,10 @@ export function checkWriteGuard(paths: CluePaths): string | null {
 	if (isWorkerRole()) return workerRefusal();
 	const tampering = detectUnauthorizedChanges(paths.home);
 	if (tampering.dirty) {
-		return `记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），先运行 \`clue restore\`（丢弃）或 \`clue accept "<原因>"\`（保留）再写入。`;
+		return t(
+			`记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），先运行 \`clue restore\`（丢弃）或 \`clue accept "<原因>"\`（保留）再写入。`,
+			`Memory files have changes made outside clue (${tampering.files.join(", ")}). Run \`clue restore\` to discard them or \`clue accept "<reason>"\` to keep them before writing.`,
+		);
 	}
 	return null;
 }
@@ -336,7 +342,7 @@ export function scanMemoryFields(fields: MemoryContentFields): FieldSecurityHit[
 		if (!value) continue;
 		const sec = scanMemoryContent(value);
 		if (!sec.ok) {
-			hits.push({ field, rule: sec.rule ?? "unknown", reason: sec.reason ?? "命中安全规则。" });
+			hits.push({ field, rule: sec.rule ?? "unknown", reason: sec.reason ?? t("命中安全规则。", "Blocked by a security rule.") });
 		}
 	}
 	return hits;
@@ -346,16 +352,28 @@ export function validateMemoryFields(config: ClueConfig, fields: MemoryContentFi
 	const hits = scanMemoryFields(fields);
 	if (hits.length > 0) {
 		const first = hits[0]!;
-		return `安全安检拦截（${first.field} / ${first.rule}）：${first.reason}`;
+		return t(
+			`安全安检拦截（${first.field} / ${first.rule}）：${first.reason}`,
+			`Blocked by the safety check (${first.field} / ${first.rule}): ${first.reason}`,
+		);
 	}
 	if (fields.title && charCount(fields.title) > config.limits.titleChars) {
-		return `标题过长（${charCount(fields.title)}/${config.limits.titleChars} 字），请精简成一眼扫完的短标题。`;
+		return t(
+			`标题过长（${charCount(fields.title)}/${config.limits.titleChars} 字），请精简成一眼扫完的短标题。`,
+			`Title is too long (${charCount(fields.title)}/${config.limits.titleChars} characters). Shorten it to a scannable title.`,
+		);
 	}
 	if (fields.body && charCount(fields.body) > config.limits.bodyChars) {
-		return `正文过长（${charCount(fields.body)}/${config.limits.bodyChars} 字），请压缩到 1~3 句核心结论。`;
+		return t(
+			`正文过长（${charCount(fields.body)}/${config.limits.bodyChars} 字），请压缩到 1~3 句核心结论。`,
+			`Body is too long (${charCount(fields.body)}/${config.limits.bodyChars} characters). Compress it to 1-3 key sentences.`,
+		);
 	}
 	if (fields.boundary && charCount(fields.boundary) > config.limits.boundaryChars) {
-		return `适用边界过长（${charCount(fields.boundary)}/${config.limits.boundaryChars} 字），请用一句说清适用范围与例外。`;
+		return t(
+			`适用边界过长（${charCount(fields.boundary)}/${config.limits.boundaryChars} 字），请用一句说清适用范围与例外。`,
+			`Applies-to text is too long (${charCount(fields.boundary)}/${config.limits.boundaryChars} characters). State the scope and exceptions in one sentence.`,
+		);
 	}
 	return null;
 }
@@ -381,7 +399,10 @@ export function checkPinnedBudget(
 	const currentCost = existingInScope.reduce((sum, r) => sum + coreLineCost(r), 0);
 	const nextCost = currentCost + coreLineCost(candidate);
 	if (nextCost > config.limits.bootCoreChars) {
-		return `置顶核心区预算已满（预计 ${nextCost}/${config.limits.bootCoreChars} 字），为防止核心铁律被静默挤出，请先精简或取消置顶旧条目（\`clue unpin <id>\`），或改存为普通记忆。`;
+		return t(
+			`置顶核心区预算已满（预计 ${nextCost}/${config.limits.bootCoreChars} 字），为防止核心铁律被静默挤出，请先精简或取消置顶旧条目（\`clue unpin <id>\`），或改存为普通记忆。`,
+			`The pinned core budget is full (estimated ${nextCost}/${config.limits.bootCoreChars} characters). To keep core rules from being silently pushed out, shorten or unpin an older entry (\`clue unpin <id>\`), or save this as a regular memory.`,
+		);
 	}
 	return null;
 }
@@ -396,7 +417,15 @@ export function quoteTrailer(raw?: string): string | undefined {
 
 export function checkUnchanged(row: Memory, ifUpdatedAt?: string): MemoryWriteResult | null {
 	if (ifUpdatedAt === undefined || row.updated_at === ifUpdatedAt) return null;
-	return { ok: false, code: "stale", memory: row, message: `记忆 #${row.id} 在你打开之后被改过，没有写入；请重新读取后再改。` };
+	return {
+		ok: false,
+		code: "stale",
+		memory: row,
+		message: t(
+			`记忆 #${row.id} 在你打开之后被改过，没有写入；请重新读取后再改。`,
+			`Memory #${row.id} changed after you opened it and was not written; reload it before editing.`,
+		),
+	};
 }
 
 export function writeAndCommitMemories(
@@ -414,7 +443,13 @@ export function writeAndCommitMemories(
 		// Transactional rollback: restore both disk file AND git staging index so writes never self-lock.
 		atomicWriteFileSync(paths.memoriesPath, prevRaw, { readOnly });
 		resetMemoryGitIndex(paths.home, ["memories.jsonl"]);
-		return { ok: false, message: `Git 提交失败，已自动回滚记忆文件（${committed.error ?? "请检查 git 状态"}）。` };
+		return {
+			ok: false,
+			message: t(
+				`Git 提交失败，已自动回滚记忆文件（${committed.error ?? t("请检查 git 状态", "check git status")}）。`,
+				`Git commit failed; the memory file was rolled back (${committed.error ?? t("请检查 git 状态", "check git status")}).`,
+			),
+		};
 	}
 	return { ok: true, sha: committed.sha };
 }

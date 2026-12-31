@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { setLanguage, type Language } from "./i18n.ts";
+import { setLanguage, t, type Language } from "./i18n.ts";
 
 export interface ClueLimits {
 	/** Max characters for a memory's short 1-line title. */
@@ -158,10 +158,15 @@ export function writeConfigLanguage(home: string, language: Language): void {
 		try {
 			parsed = JSON.parse(readFileSync(file, "utf8"));
 		} catch (error) {
-			throw new Error(error instanceof Error ? error.message : String(error));
+			throw new Error(
+				t(
+					`clue.config.json 无法解析：${error instanceof Error ? error.message : String(error)}`,
+					`Could not parse clue.config.json: ${error instanceof Error ? error.message : String(error)}`,
+				),
+			);
 		}
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-			throw new Error("clue.config.json must be a JSON object");
+			throw new Error(t("clue.config.json 必须是 JSON 对象。", "clue.config.json must be a JSON object."));
 		}
 		config = parsed as Record<string, unknown>;
 	}

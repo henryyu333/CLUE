@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { t } from "./i18n.ts";
 import { lockFilesReadOnly, unlockFilesWritable, withMemoryLock } from "./lock.ts";
 export { undoLastMemoryCommit, undoMemoryCommit, undoSessionCommits } from "./undo.ts";
 
@@ -214,17 +215,26 @@ export function detectUnauthorizedChanges(memDir: string): UnauthorizedChangeRep
 export function restoreTruthFiles(memDir: string, readOnly: boolean): { ok: boolean; message: string } {
 	return withMemoryLock(join(memDir, ".clue.lock"), () => {
 		const report = detectUnauthorizedChanges(memDir);
-		if (!report.dirty) return { ok: true, message: "记忆文件与最近一次提交一致，无需还原。" };
+		if (!report.dirty) return { ok: true, message: t("记忆文件与最近一次提交一致，无需还原。", "Memory files already match the latest commit; nothing to restore.") };
 		const abs = report.files.map(f => join(memDir, f));
 		unlockFilesWritable(abs);
 		try {
 			execFileSync("git", ["-C", memDir, "checkout", "HEAD", "--", ...report.files], { stdio: "ignore" });
 		} catch (err) {
-			return { ok: false, message: `还原失败：${err instanceof Error ? err.message : String(err)}` };
+			return {
+				ok: false,
+				message: t(`还原失败：${err instanceof Error ? err.message : String(err)}`, `Restore failed: ${err instanceof Error ? err.message : String(err)}`),
+			};
 		} finally {
 			if (readOnly) lockFilesReadOnly(abs);
 		}
-		return { ok: true, message: `已还原 ${report.files.join(", ")} 到最近一次提交。\n${report.diffSummary}` };
+		return {
+			ok: true,
+			message: t(
+				`已还原 ${report.files.join(", ")} 到最近一次提交。\n${report.diffSummary}`,
+				`Restored ${report.files.join(", ")} to the latest commit.\n${report.diffSummary}`,
+			),
+		};
 	});
 }
 
@@ -232,14 +242,26 @@ export function restoreTruthFiles(memDir: string, readOnly: boolean): { ok: bool
 export function acceptManualEdits(memDir: string, reason: string, readOnly: boolean): { ok: boolean; message: string } {
 	return withMemoryLock(join(memDir, ".clue.lock"), () => {
 		const report = detectUnauthorizedChanges(memDir);
-		if (!report.dirty) return { ok: true, message: "没有待接受的手动改动。" };
+		if (!report.dirty) return { ok: true, message: t("没有待接受的手动改动。", "No manual changes to accept.") };
 		const res = commitMemoryGitStrict(memDir, `manual: ${reason.trim() || "accept hand edits"}`, [report.diffSummary], {
 			"Clue-Harness": "manual",
 		});
 		if (readOnly) lockFilesReadOnly(report.files.map(f => join(memDir, f)));
 		return res.ok && res.sha
-			? { ok: true, message: `已接受手动改动（commit ${res.sha}）：${report.files.join(", ")}` }
-			: { ok: false, message: `提交失败：${res.error ?? "请检查 git 状态。"}` };
+			? {
+					ok: true,
+					message: t(
+						`已接受手动改动（commit ${res.sha}）：${report.files.join(", ")}`,
+						`Accepted manual changes (commit ${res.sha}): ${report.files.join(", ")}`,
+					),
+				}
+			: {
+					ok: false,
+					message: t(
+						`提交失败：${res.error ?? t("请检查 git 状态。", "check git status.")}`,
+						`Commit failed: ${res.error ?? t("请检查 git 状态。", "check git status.")}`,
+					),
+				};
 	});
 }
 
@@ -413,15 +435,15 @@ export function describeCommitsSince(memDir: string, sinceSha: string, filter?: 
 	});
 	if (commits.length === 0) return "";
 	const actionWord: Record<string, string> = {
-		added: "新增",
-		updated: "更新",
-		archived: "归档",
-		restored: "恢复",
-		pinned: "置顶",
-		unpinned: "取消置顶",
-		brief: "现状",
-		"dream-apply": "整理",
-		unpack: "导入",
+		get added() { return t("新增", "added"); },
+		get updated() { return t("更新", "updated"); },
+		get archived() { return t("归档", "archived"); },
+		get restored() { return t("恢复", "restored"); },
+		get pinned() { return t("置顶", "pinned"); },
+		get unpinned() { return t("取消置顶", "unpinned"); },
+		get brief() { return t("现状", "brief"); },
+		get "dream-apply"() { return t("整理", "tidied"); },
+		get unpack() { return t("导入", "imported"); },
 	};
 	return commits
 		.map(c => {

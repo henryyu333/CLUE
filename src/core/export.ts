@@ -1,5 +1,6 @@
 import { formatProjectBrief, getProjectBrief } from "./brief.ts";
 import type { ClueConfig, CluePaths } from "./config.ts";
+import { t } from "./i18n.ts";
 import { MEMORY_KIND_LABEL, listActiveMemories, partitionBootMemories } from "./memory.ts";
 import { redactSecrets } from "./security.ts";
 
@@ -43,7 +44,7 @@ export function buildWebExportBundle(
 	if (others.length > 0) {
 		parts.push(
 			"## Decisions & Pitfalls\n" +
-				others.map(m => `- [${MEMORY_KIND_LABEL[m.kind]} · ${m.scope}] **${m.title}**：${m.body}`).join("\n"),
+				others.map(m => t(`- [${MEMORY_KIND_LABEL[m.kind]} · ${m.scope}] **${m.title}**：${m.body}`, `- [${MEMORY_KIND_LABEL[m.kind]} · ${m.scope}] **${m.title}**: ${m.body}`)).join("\n"),
 		);
 	}
 

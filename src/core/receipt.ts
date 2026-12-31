@@ -2,6 +2,7 @@ import type { ProjectBrief } from "./brief.ts";
 import { getProjectBrief } from "./brief.ts";
 import type { CluePaths } from "./config.ts";
 import { queryMemoryCommits, type ParsedMemoryCommit } from "./git.ts";
+import { plural, t } from "./i18n.ts";
 import { readMemories, summarizeMemoryCounts, type MemoryKind } from "./memory.ts";
 
 export type ReceiptAction =
@@ -119,32 +120,38 @@ export function renderReceiptText(data: ReceiptData): string {
 	const briefChanges = data.changes.filter(c => c.action === "brief");
 
 	if (memChanges.length === 0 && briefChanges.length === 0) {
-		return "本次无新增记忆。";
+		return t("本次无新增记忆。", "No new memories this session.");
 	}
 
 	const blocks: string[] = [];
 
 	if (memChanges.length > 0) {
-		const undoHint = memChanges.length === 1 ? "不想要的直接说「撤回」即可" : "不想要的直接说「删第 N 条」或「全撤」";
-		const header = `本次记住 ${memChanges.length} 条（${undoHint}）：`;
+		const undoHint =
+			memChanges.length === 1
+				? t("不想要的直接说「撤回」即可", 'Say "undo that" to drop it.')
+				: t("不想要的直接说「删第 N 条」或「全撤」", 'Say "delete item N" or "undo all".');
+		const header = t(
+			`本次记住 ${memChanges.length} 条（${undoHint}）：`,
+			`Saved ${memChanges.length} ${plural(memChanges.length, "memory", "memories")} (${undoHint}):`,
+		);
 		const bullets = memChanges.map(ch => {
 			const prefix =
 				ch.action === "updated"
-					? "更新 · "
+					? t("更新 · ", "Updated · ")
 					: ch.action === "archived"
-						? "忘掉 · "
+						? t("忘掉 · ", "Forgot · ")
 						: ch.action === "restored"
-							? "恢复 · "
+							? t("恢复 · ", "Restored · ")
 							: ch.action === "pinned"
-								? "置顶 · "
+								? t("置顶 · ", "Pinned · ")
 								: ch.action === "unpinned"
-									? "取消置顶 · "
+									? t("取消置顶 · ", "Unpinned · ")
 									: ch.action === "dream-apply"
-										? "整理 · "
+										? t("整理 · ", "Tidied · ")
 										: ch.action === "unpack"
-											? "导入 · "
+											? t("导入 · ", "Imported · ")
 											: "";
-			const detail = ch.detail && ch.detail !== ch.title ? `：${ch.detail}` : "";
+			const detail = ch.detail && ch.detail !== ch.title ? t(`：${ch.detail}`, `: ${ch.detail}`) : "";
 			return `- **${prefix}${ch.title}**${detail}`;
 		});
 		blocks.push([header, ...bullets].join("\n"));
@@ -154,7 +161,11 @@ export function renderReceiptText(data: ReceiptData): string {
 		const lastBrief = briefChanges[briefChanges.length - 1]!;
 		const proj = data.brief?.project || lastBrief.scope || data.project || "";
 		const summary = data.brief?.checkpoint || data.brief?.goal || lastBrief.detail || lastBrief.title;
-		blocks.push(proj ? `${proj} 进度已更新：${summary}` : `项目进度已更新：${summary}`);
+		blocks.push(
+			proj
+				? t(`${proj} 进度已更新：${summary}`, `${proj} progress updated: ${summary}`)
+				: t(`项目进度已更新：${summary}`, `Project progress updated: ${summary}`),
+		);
 	}
 
 	return blocks.join("\n\n");

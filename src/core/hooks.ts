@@ -77,10 +77,16 @@ function memoryFileProblem(paths: CluePaths): string | null {
 	const { corruptLines } = inspectMemoriesFile(paths);
 	const { dirty, files } = detectUnauthorizedChanges(paths.home);
 	if (corruptLines.length > 0) {
-		return `⚠️ 记忆文件第 ${corruptLines.join(", ")} 行损坏，修好前新的记忆存不进去。运行 \`clue restore\` 可恢复到上次保存的内容。`;
+		return t(
+			`⚠️ 记忆文件第 ${corruptLines.join(", ")} 行损坏，修好前新的记忆存不进去。运行 \`clue restore\` 可恢复到上次保存的内容。`,
+			`⚠️ The memory file has corrupt content on line ${corruptLines.join(", ")}; new memories cannot be saved until it is fixed. Run \`clue restore\` to restore the last saved state.`,
+		);
 	}
 	if (dirty) {
-		return `⚠️ 记忆文件在 clue 之外被改过（${files.join(", ")}），处理前新的记忆存不进去。运行 \`clue restore\` 丢弃这些改动，或运行 \`clue accept "原因"\` 保留。`;
+		return t(
+			`⚠️ 记忆文件在 clue 之外被改过（${files.join(", ")}），处理前新的记忆存不进去。运行 \`clue restore\` 丢弃这些改动，或运行 \`clue accept "原因"\` 保留。`,
+			`⚠️ Memory files were changed outside clue (${files.join(", ")}); new memories cannot be saved until this is resolved. Run \`clue restore\` to discard those changes, or \`clue accept "reason"\` to keep them.`,
+		);
 	}
 	return null;
 }
@@ -118,10 +124,20 @@ export function takeUserNotices(config: ClueConfig, paths: CluePaths, opts: { mo
 				return unreported.length > 0 && localDay(last) !== localDay(now) ? { lastAdapterNoticeAt: now.toISOString() } : null;
 			});
 			if (claimed) {
-				notices.push(`🔌 ${unreported.map(s => s.harness).join("、")} 最近的对话没有加载 clue，读不到你的记忆。请重启该工具；仍然不行就运行 \`clue doctor --adapters\` 检查。`);
+				notices.push(
+					t(
+						`🔌 ${unreported.map(s => s.harness).join("、")} 最近的对话没有加载 clue，读不到你的记忆。请重启该工具；仍然不行就运行 \`clue doctor --adapters\` 检查。`,
+						`🔌 Recent conversations in ${unreported.map(s => s.harness).join(", ")} did not load clue and cannot read your memories. Restart the tool; if that does not help, run \`clue doctor --adapters\`.`,
+					),
+				);
 			}
 		} catch (err) {
-			notices.push(`⚠️ ${err instanceof Error ? err.message : String(err)}。记忆仍可使用，但暂时查不到以前的对话。请先保留这个文件，里面可能有已删除对话的唯一副本。`);
+			notices.push(
+				t(
+					`⚠️ ${err instanceof Error ? err.message : String(err)}。记忆仍可使用，但暂时查不到以前的对话。请先保留这个文件，里面可能有已删除对话的唯一副本。`,
+					`⚠️ ${err instanceof Error ? err.message : String(err)}. Memories still work, but past conversations cannot be searched right now. Keep this file for now; it may hold the only copy of deleted conversations.`,
+				),
+			);
 		}
 		// Tidying writes to the same files, so it has to wait until they are fixed.
 		if (!fileProblem) {
@@ -202,22 +218,43 @@ export function buildBootSnapshot(
 	const alerts: string[] = [];
 	if (health.corruptLines.length > 0) {
 		alerts.push(
-			`⚠️ memories.jsonl 第 ${health.corruptLines.join(", ")} 行损坏（已保护禁止覆写），请运行 \`clue doctor\` 或 \`clue restore\`。`,
+			t(
+				`⚠️ memories.jsonl 第 ${health.corruptLines.join(", ")} 行损坏（已保护禁止覆写），请运行 \`clue doctor\` 或 \`clue restore\`。`,
+				`⚠️ memories.jsonl has corrupt content on line ${health.corruptLines.join(", ")} (write-protected); run \`clue doctor\` or \`clue restore\`.`,
+			),
 		);
 	}
 	if (tampering.dirty) {
 		alerts.push(
-			`⚠️ 记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），处理前不能写入：\`clue restore\` 丢弃，\`clue accept "<原因>"\` 保留，由用户选。`,
+			t(
+				`⚠️ 记忆文件有绕过 clue 的改动（${tampering.files.join(", ")}），处理前不能写入：\`clue restore\` 丢弃，\`clue accept "<原因>"\` 保留，由用户选。`,
+				`⚠️ Memory files have changes made outside clue (${tampering.files.join(", ")}); writes are blocked until resolved. Let the user choose: \`clue restore\` discards them, \`clue accept "<reason>"\` keeps them.`,
+			),
 		);
 	}
 	if (mode === "normal" && part.pinnedOverflow > 0) {
 		alerts.push(
-			`📌 置顶核心区超额（${part.pinnedCharsUsed}/${config.limits.bootCoreChars} 字），有 ${part.pinnedOverflow} 条置顶被降级到目录；建议把具体工作流请出核心区，或手动 \`clue unpin <id>\` 释放预算。`,
+			t(
+				`📌 置顶核心区超额（${part.pinnedCharsUsed}/${config.limits.bootCoreChars} 字），有 ${part.pinnedOverflow} 条置顶被降级到目录；建议把具体工作流请出核心区，或手动 \`clue unpin <id>\` 释放预算。`,
+				`📌 Pinned core is over budget (${part.pinnedCharsUsed}/${config.limits.bootCoreChars} chars); ${part.pinnedOverflow} pinned ${part.pinnedOverflow === 1 ? "entry was" : "entries were"} demoted to the index. Move detailed workflows out of core, or run \`clue unpin <id>\` to free budget.`,
+			),
 		);
 	}
-	if (indexError) alerts.push(`⚠️ ${indexError}。历史对话暂时查不到，记忆不受影响；不要删除这个文件。`);
+	if (indexError) {
+		alerts.push(
+			t(
+				`⚠️ ${indexError}。历史对话暂时查不到，记忆不受影响；不要删除这个文件。`,
+				`⚠️ ${indexError}. Past conversations cannot be searched right now; memories are unaffected. Do not delete this file.`,
+			),
+		);
+	}
 	if (stale.length > 0) {
-		alerts.push(`🔌 ${stale.map(s => s.harness).join(", ")} 最近有会话但 clue 未触发，建议检查 \`clue doctor --adapters\`。`);
+		alerts.push(
+			t(
+				`🔌 ${stale.map(s => s.harness).join(", ")} 最近有会话但 clue 未触发，建议检查 \`clue doctor --adapters\`。`,
+				`🔌 ${stale.map(s => s.harness).join(", ")} has recent conversations where clue did not run; check \`clue doctor --adapters\`.`,
+			),
+		);
 	}
 	if (mode === "normal" && !worker && health.hint) alerts.push(health.hint);
 	if (alerts.length > 0) sections.push(`## ALERTS\n${alerts.join("\n")}`);
@@ -233,9 +270,19 @@ export function buildBootSnapshot(
 	if (index.length) {
 		const idxLines = formatMemoryIndex(part.index);
 		if (part.overflowCount > 0) {
-			idxLines.push(`- …另有 ${part.overflowCount} 条较早记忆，可按需 \`memory_search\``);
+			idxLines.push(
+				t(
+					`- …另有 ${part.overflowCount} 条较早记忆，可按需 \`memory_search\``,
+					`- …${part.overflowCount} older ${part.overflowCount === 1 ? "memory" : "memories"}; use \`memory_search\` when needed`,
+				),
+			);
 		}
-		sections.push(`## MEMORY INDEX (需要详情时调 memory_get <id>)\n${idxLines.join("\n")}`);
+		sections.push(
+			t(
+				`## MEMORY INDEX (需要详情时调 memory_get <id>)\n${idxLines.join("\n")}`,
+				`## MEMORY INDEX (use memory_get <id> for details)\n${idxLines.join("\n")}`,
+			),
+		);
 	}
 
 	if (continuityAnchors.length > 0) {
@@ -284,48 +331,79 @@ export function buildTurnNotice(
 	const notices: string[] = [];
 
 	if (intent.isStart) {
-		const lines = ["【clue 开工】项目现状与记忆目录已载入。"];
+		const lines = [t("【clue 开工】项目现状与记忆目录已载入。", "[clue start] Project brief and memory index loaded.")];
 		for (const { wf, hit } of workflows) if (wf.startHint) lines.push(`- ${render(wf.startHint, hit)}`);
 		notices.push(lines.join("\n"));
 	}
 
 	if (intent.isDream) {
 		notices.push(
-			[
-				"【clue 记忆体检与整理】",
-				"1. 运行 `memory_dream`（或 `clue dream`）查看整理方案。",
-				"2. 向用户展示方案并取得确认后，使用 `memory_dream(action: \"apply\")` 或 `clue dream --apply` 执行；可用 `clue undo` 撤回。",
-				"3. 用户看过方案后，无论改没改，都用 `memory_dream(action: \"mark_done\")` 或 `clue dream --mark-done` 记录，整理提醒才会停。",
-			].join("\n"),
+			t(
+				[
+					"【clue 记忆体检与整理】",
+					"1. 运行 `memory_dream`（或 `clue dream`）查看整理方案。",
+					"2. 向用户展示方案并取得确认后，使用 `memory_dream(action: \"apply\")` 或 `clue dream --apply` 执行；可用 `clue undo` 撤回。",
+					"3. 用户看过方案后，无论改没改，都用 `memory_dream(action: \"mark_done\")` 或 `clue dream --mark-done` 记录，整理提醒才会停。",
+				].join("\n"),
+				[
+					"[clue memory review]",
+					"1. Run `memory_dream` (or `clue dream`) to see the tidy plan.",
+					"2. Show the plan to the user and get confirmation, then apply it with `memory_dream(action: \"apply\")` or `clue dream --apply`; `clue undo` can revert it.",
+					"3. After the user reviews the plan, whether applied or not, record it with `memory_dream(action: \"mark_done\")` or `clue dream --mark-done`; only then does this reminder stop.",
+				].join("\n"),
+			),
 		);
 	} else if (intent.isWrapUp) {
 		const skip = skippedBriefSlots(config, cwd);
-		const lines = ["【clue 收尾】"];
+		const lines = [t("【clue 收尾】", "[clue wrap-up]")];
 		let step = 1;
 		for (const { wf, hit } of workflows) {
 			if (wf.wrapUpHint) lines.push(`${step++}. ${render(wf.wrapUpHint, hit)}`);
 		}
 		const compactNote =
 			ctx.sessionRef && (ctx.compactions ?? 0) > 0
-				? `（本次对话压缩过 ${ctx.compactions} 次，拿不准的早期细节可查 \`clue show ${ctx.sessionRef}\`）`
+				? t(
+						`（本次对话压缩过 ${ctx.compactions} 次，拿不准的早期细节可查 \`clue show ${ctx.sessionRef}\`）`,
+						` (this conversation was compacted ${ctx.compactions} ${ctx.compactions === 1 ? "time" : "times"}; check uncertain early details with \`clue show ${ctx.sessionRef}\`)`,
+					)
 				: "";
+		const saveStep = step++;
 		lines.push(
-			`${step++}. 用户明确说过的偏好、决定和停点变化，用 \`memory_remember\`、\`memory_update\`、\`memory_forget\` 或 \`memory_brief\` 保存；你自己总结的结论先列给用户选。${compactNote}`,
+			`${saveStep}. ${t(
+				`用户明确说过的偏好、决定和停点变化，用 \`memory_remember\`、\`memory_update\`、\`memory_forget\` 或 \`memory_brief\` 保存；你自己总结的结论先列给用户选。${compactNote}`,
+				`Save preferences, decisions, and checkpoint changes the user stated explicitly with \`memory_remember\`, \`memory_update\`, \`memory_forget\`, or \`memory_brief\`. List conclusions you drew yourself first and let the user choose.${compactNote}`,
+			)}`,
 		);
 		if (skip.length > 0) {
-			lines.push(`   本项目现状卡的 ${skip.join(", ")} 由项目自有交班文件维护，clue 不写。`);
+			lines.push(
+				t(
+					`   本项目现状卡的 ${skip.join(", ")} 由项目自有交班文件维护，clue 不写。`,
+					`   The project's own handoff files maintain ${skip.join(", ")} of this project brief; clue does not write them.`,
+				),
+			);
 		}
+		const receiptStep = step++;
 		lines.push(
-			`${step++}. 按需调用 \`memory_receipt\`（或 \`clue receipt\`）查看本轮记忆变更。`,
+			`${receiptStep}. ${t(
+				"按需调用 `memory_receipt`（或 `clue receipt`）查看本轮记忆变更。",
+				"Call `memory_receipt` (or `clue receipt`) when needed to see this turn's memory changes.",
+			)}`,
 		);
 		notices.push(lines.join("\n"));
 	} else if (intent.isExplicitMemoryEdit) {
 		notices.push(
-			[
-				"【clue 记忆操作】",
-				"- 记新结论 / 改旧条 / 忘掉旧条：直接调用 `memory_remember` / `memory_update` / `memory_forget`（自动提交），完成后给一句简短确认即可。",
-				"- 撤回：调用 `memory_undo`（或 `clue undo`），把结果告诉用户。",
-			].join("\n"),
+			t(
+				[
+					"【clue 记忆操作】",
+					"- 记新结论 / 改旧条 / 忘掉旧条：直接调用 `memory_remember` / `memory_update` / `memory_forget`（自动提交），完成后给一句简短确认即可。",
+					"- 撤回：调用 `memory_undo`（或 `clue undo`），把结果告诉用户。",
+				].join("\n"),
+				[
+					"[clue memory edits]",
+					"- Save a new conclusion / edit an entry / forget an entry: call `memory_remember` / `memory_update` / `memory_forget` directly (they auto-commit), then give a short confirmation.",
+					"- Undo: call `memory_undo` (or `clue undo`) and tell the user the result.",
+				].join("\n"),
+			),
 		);
 	}
 
