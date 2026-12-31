@@ -413,23 +413,164 @@ describe("commit history queries", () => {
 		expect(result.hits.map(hit => hit.sessionId)).toEqual(["omp:exact"]);
 	});
 
-	test("keeps other projects out unless allProjects is set", () => {
+	test("finds resolved commits in other projects only when sha and title both agree", () => {
 		const repo = join(root, "workspace", "alpha");
 		initRepo(repo);
 		const sha = commitRepo(repo, "Scoped subject", "2026-12-20T10:00:00Z");
+		const mismatchedSha = commitRepo(repo, "Different subject", "2026-12-20T10:01:00Z");
 		writeOmpLog("beta-session", join(root, "workspace", "beta"), [
 			{
 				ask: "Beta project asks for commit",
 				ts: "2026-12-20T10:00:00.000Z",
 				calls: [{ args: { command: 'git commit -m "Scoped subject"' }, output: `[main ${sha.slice(0, 7)}] Scoped subject\n` }],
 			},
+			{
+				ask: "Same sha with a different title",
+				ts: "2026-12-20T10:01:00.000Z",
+				calls: [{ args: { command: 'git commit -m "Another title"' }, output: `[main ${mismatchedSha.slice(0, 7)}] Another title\n` }],
+			},
 		]);
 		const db = join(root, "recall.db");
 		indexRecallSessions(db, { homeDir: root, backfill: true });
-		expect(queryCommitHistory(db, sha, repo, { project: "alpha" }, []).total).toBe(0);
-		const all = queryCommitHistory(db, sha, repo, { project: "alpha", allProjects: true }, []);
+		const found = queryCommitHistory(db, sha, repo, { project: "alpha" }, []);
+		expect(found.total).toBe(1);
+		expect(found.hits[0]).toMatchObject({ project: "beta", sessionId: "omp:beta-session", match: "sha" });
+		expect(queryCommitHistory(db, mismatchedSha, repo, { project: "alpha" }, []).total).toBe(0);
+	});
+
+	test("uses title fallback locally first and adopts a single other-project session only", () => {
+		const repo = join(root, "workspace", "alpha");
+		initRepo(repo);
+		const uniqueSha = commitRepo(repo, "Unique fallback", "2026-12-20T10:00:00Z");
+		const ambiguousSha = commitRepo(repo, "Ambiguous fallback", "2026-12-20T10:05:00Z");
+		writeOmpLog("beta-unique", join(root, "workspace", "beta"), [
+			{
+				ask: "Quiet unique commit",
+				ts: "2026-12-20T10:00:00.000Z",
+				calls: [{ args: { command: 'git commit -q -m "Unique fallback"' }, output: "" }],
+			},
+		]);
+		writeOmpLog("beta-ambiguous-1", join(root, "workspace", "beta"), [
+			{
+				ask: "Quiet ambiguous commit one",
+				ts: "2026-12-20T10:05:00.000Z",
+				calls: [{ args: { command: 'git commit -q -m "Ambiguous fallback"' }, output: "" }],
+			},
+		]);
+		writeOmpLog("gamma-ambiguous-2", join(root, "workspace", "gamma"), [
+			{
+				ask: "Quiet ambiguous commit two",
+				ts: "2026-12-20T10:05:00.000Z",
+				calls: [{ args: { command: 'git commit -q -m "Ambiguous fallback"' }, output: "" }],
+			},
+		]);
+		const db = join(root, "recall.db");
+		indexRecallSessions(db, { homeDir: root, backfill: true });
+		const unique = queryCommitHistory(db, uniqueSha, repo, { project: "alpha" }, []);
+		expect(unique.hits.map(hit => [hit.sessionId, hit.match])).toEqual([["omp:beta-unique", "subject"]]);
+		expect(queryCommitHistory(db, ambiguousSha, repo, { project: "alpha" }, []).total).toBe(0);
+
+		// A local match always wins over other-project title matches.
+		writeOmpLog("local-wins", repo, [
+			{
+				ask: "Local quiet commit",
+				ts: "2026-12-20T10:05:00.000Z",
+				calls: [{ args: { command: 'git commit -q -m "Ambiguous fallback"' }, output: "" }],
+			},
+		]);
+		indexRecallSessions(db, { homeDir: root, backfill: true });
+		const local = queryCommitHistory(db, ambiguousSha, repo, { project: "alpha" }, []);
+		expect(local.hits.map(hit => hit.sessionId)).toEqual(["omp:local-wins"]);
+	});
+
+	test("keeps unresolved prefix queries isolated unless allProjects is set and limits the hint", () => {
+		const repo = join(root, "workspace", "alpha");
+		initRepo(repo);
+		writeOmpLog("beta-prefix", join(root, "workspace", "beta"), [
+			{
+				ask: "Prefix-only record",
+				ts: "2026-12-20T10:00:00.000Z",
+				calls: [{ args: { command: 'git commit -m "Unresolved title"' }, output: "[main deadbeef] Unresolved title\n" }],
+			},
+		]);
+		const db = join(root, "recall.db");
+		indexRecallSessions(db, { homeDir: root, backfill: true });
+		const warnings: string[] = [];
+		expect(queryCommitHistory(db, "deadbeef", repo, { project: "alpha" }, warnings).total).toBe(0);
+		const hintReport = commitHistoryReport(db, "deadbeef", repo, { project: "alpha" }, false);
+		expect(hintReport).toContain("默认只查本项目与全局会话，跨项目需显式放开。");
+		const all = queryCommitHistory(db, "deadbeef", repo, { project: "alpha", allProjects: true }, []);
 		expect(all.total).toBe(1);
 		expect(all.hits[0]?.project).toBe("beta");
+	});
+
+	test("reports no user messages explicitly and hides resolved no-match project hint", () => {
+		const repo = join(root, "workspace", "alpha");
+		initRepo(repo);
+		const sha = commitRepo(repo, "Assistant only commit", "2026-12-20T10:00:00Z");
+		const emptySha = commitRepo(repo, "No session committed", "2026-12-20T10:05:00Z");
+		const log = join(root, ".omp", "agent", "sessions", "sample", "2026-12-20T09-55-00-000Z_assistant-only.jsonl");
+		mkdirSync(dirname(log), { recursive: true });
+		const lines = [
+			{ type: "session", id: "assistant-only", cwd: repo, timestamp: "2026-12-20T09:55:00.000Z" },
+			{
+				type: "message",
+				timestamp: "2026-12-20T10:00:00.000Z",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "text", text: "Working alone" },
+						{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: 'git commit -m "Assistant only commit"' } },
+					],
+				},
+			},
+			{
+				type: "message",
+				timestamp: "2026-12-20T10:00:00.000Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "call-1",
+					isError: false,
+					content: [{ type: "text", text: `[main ${sha.slice(0, 7)}] Assistant only commit\n` }],
+				},
+			},
+		];
+		writeFileSync(log, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`, "utf8");
+		const db = join(root, "recall.db");
+		indexRecallSessions(db, { homeDir: root, backfill: true });
+		const hit = queryCommitHistory(db, sha, repo, { project: "alpha" }, []);
+		expect(hit.hits[0]?.requests).toEqual([]);
+		expect(commitHistoryReport(db, sha, repo, { project: "alpha" }, false)).toContain("起因: 这场会话没有保存用户消息");
+		const noMatch = commitHistoryReport(db, emptySha, repo, { project: "alpha" }, false);
+		expect(noMatch).not.toContain("默认只查本项目与全局会话");
+	});
+
+	test("shows the missing-tools warning only when commit lookup finds nothing", () => {
+		const repo = join(root, "workspace", "alpha");
+		initRepo(repo);
+		const sha = commitRepo(repo, "Warning commit", "2026-12-20T10:00:00Z");
+		const missingSha = commitRepo(repo, "Missing session commit", "2026-12-20T10:05:00Z");
+		writeOmpLog("warning-session", repo, [
+			{
+				ask: "Commit that is recorded",
+				ts: "2026-12-20T10:00:00.000Z",
+				calls: [{ args: { command: 'git commit -m "Warning commit"' }, output: `[main ${sha.slice(0, 7)}] Warning commit\n` }],
+			},
+		]);
+		const db = join(root, "recall.db");
+		indexRecallSessions(db, { homeDir: root, backfill: true });
+		const raw = new Database(db);
+		try {
+			raw.exec("UPDATE sessions SET tools_indexed = 0");
+		} finally {
+			raw.close();
+		}
+		const foundWarnings: string[] = [];
+		expect(queryCommitHistory(db, sha, repo, { project: "alpha" }, foundWarnings).total).toBe(1);
+		expect(foundWarnings.join("\n")).not.toContain("没有可用的工具记录");
+		const missingWarnings: string[] = [];
+		expect(queryCommitHistory(db, missingSha, repo, { project: "alpha" }, missingWarnings).total).toBe(0);
+		expect(missingWarnings.join("\n")).toContain("1 场会话没有可用的工具记录");
 	});
 
 	test("does not record failed commits or non-commit commands, and scrubs indexed titles", () => {
@@ -475,8 +616,8 @@ describe("commit history queries", () => {
 		initRepo(repo);
 		const db = join(root, "recall.db");
 		indexRecallSessions(db, { homeDir: root, backfill: true });
-		expect(() => queryCommitHistory(db, "--help", repo, { project: "alpha" }, [])).toThrow("找不到这个提交");
-		expect(() => queryCommitHistory(db, "-n", repo, { project: "alpha" }, [])).toThrow("找不到这个提交");
+		expect(() => queryCommitHistory(db, "--help", repo, { project: "alpha" }, [])).toThrow("找不到提交 --help。");
+		expect(() => queryCommitHistory(db, "-n", repo, { project: "alpha" }, [])).toThrow("找不到提交 -n。");
 	});
 });
 

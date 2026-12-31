@@ -323,7 +323,7 @@ export function queryCommitHistory(
 	if (!input) throw new Error("请提供要查询的提交号。");
 	const resolved = resolveGitCommit(cwd, input);
 	const isHexPrefix = /^[0-9a-fA-F]{4,40}$/.test(input);
-	if (!resolved && !isHexPrefix) throw new Error("找不到这个提交");
+	if (!resolved && !isHexPrefix) throw new Error(`找不到提交 ${input}。`);
 	const info: CommitQueryInfo = {
 		query: input,
 		sha: resolved?.sha ?? null,
@@ -332,11 +332,14 @@ export function queryCommitHistory(
 	};
 	// Delegated sub-sessions often perform the commit, so they count here even though recall hides them.
 	const fullScope = { ...scope, includeNoise: true };
-	const db = openEvidence(dbPath, fullScope, warnings);
+	const evidenceWarnings: string[] = [];
+	const db = openEvidence(dbPath, fullScope, evidenceWarnings);
 	if (!db) {
-		warnings.push("以前的会话还没有补录提交记录；运行一次 clue index 即可。");
+		warnings.push(...evidenceWarnings, "以前的会话还没有补录提交记录；运行一次 clue index 即可。");
 		return { commit: info, total: 0, hits: [] };
 	}
+	const deferredWarnings = evidenceWarnings.filter(warning => warning.includes("没有可用的工具记录"));
+	for (const warning of evidenceWarnings) if (!deferredWarnings.includes(warning)) warnings.push(warning);
 	try {
 		const hasRecords =
 			db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commit_records'").get() !== null;
@@ -344,11 +347,17 @@ export function queryCommitHistory(
 			db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commit_scan'").get() !== null;
 		const scanned = hasScanTable && db.query("SELECT 1 FROM commit_scan LIMIT 1").get() !== null;
 		if (!hasRecords || !scanned) warnings.push("以前的会话还没有补录提交记录；运行一次 clue index 即可。");
-		if (!hasRecords) return { commit: info, total: 0, hits: [] };
+		if (!hasRecords) {
+			warnings.push(...deferredWarnings);
+			return { commit: info, total: 0, hits: [] };
+		}
 
-		const { where, params } = sessionFilter(fullScope);
+		const broad = sessionFilter({ ...fullScope, allProjects: true });
+		const scoped = sessionFilter(fullScope);
 		const since = parseRelativeDate(scope.since);
 		const until = parseRelativeDate(scope.until);
+		const localProject = scope.project || "global";
+		const isLocalProject = (project: string): boolean => project === localProject || project === "global";
 		interface Row {
 			id: number;
 			sessionId: string;
@@ -363,41 +372,53 @@ export function queryCommitHistory(
 			sha: string | null;
 			subject: string;
 		}
-		const baseSelect = `SELECT r.id, r.session_id AS sessionId, s.harness, s.project, s.title, s.is_noise AS isNoise,
-		        s.first_user_msg AS first, r.seq, COALESCE(NULLIF(r.ts, ''), s.updated_at) AS ts, r.ts AS rawTs, r.sha, r.subject
-		 FROM commit_records r JOIN sessions s ON s.id = r.session_id
-		 WHERE ${where}`;
+		const selectRows = (filter: SessionFilter, extra: string, extraParams: Array<string | number>): Row[] =>
+			db.query(
+				`SELECT r.id, r.session_id AS sessionId, s.harness, s.project, s.title, s.is_noise AS isNoise,
+				        s.first_user_msg AS first, r.seq, COALESCE(NULLIF(r.ts, ''), s.updated_at) AS ts,
+				        r.ts AS rawTs, r.sha, r.subject
+				 FROM commit_records r JOIN sessions s ON s.id = r.session_id
+				 WHERE ${filter.where} AND ${extra}
+				 ORDER BY r.ts DESC, r.seq DESC, r.id DESC`,
+			).all(...filter.params, ...extraParams) as Row[];
+
 		let match: "sha" | "subject" = "sha";
 		let rows: Row[] = [];
 		if (resolved) {
-			rows = (
-				db
-					.query(
-						`${baseSelect} AND r.sha IS NOT NULL AND substr(?, 1, length(r.sha)) = r.sha
-						 ORDER BY r.ts DESC, r.seq DESC, r.id DESC`,
-					)
-					.all(...params, resolved.sha) as Row[]
+			const shaRows = selectRows(
+				broad,
+				"r.sha IS NOT NULL AND substr(?, 1, length(r.sha)) = r.sha",
+				[resolved.sha],
 			).filter(row => inWindow(row.ts, since, until));
+			rows = shaRows.filter(row => isLocalProject(row.project) || (resolved.subject !== "" && row.subject === resolved.subject));
 			if (rows.length === 0 && resolved.subject) {
 				match = "subject";
-				rows = (
-					db
-						.query(`${baseSelect} AND r.subject = ? ORDER BY r.ts DESC, r.seq DESC, r.id DESC`)
-						.all(...params, resolved.subject) as Row[]
-				).filter(row => inWindow(row.ts, since, until) && closeToCommitTime(row.rawTs, resolved.authorAt, resolved.committedAt));
+				const subjectRows = selectRows(broad, "r.subject = ?", [resolved.subject]).filter(
+					row => inWindow(row.ts, since, until) && closeToCommitTime(row.rawTs, resolved.authorAt, resolved.committedAt),
+				);
+				if (scope.allProjects) {
+					rows = subjectRows;
+				} else {
+					const localRows = subjectRows.filter(row => isLocalProject(row.project));
+					if (localRows.length > 0) {
+						rows = localRows;
+					} else {
+						const otherRows = subjectRows.filter(row => !isLocalProject(row.project));
+						const otherSessions = new Set(otherRows.map(row => row.sessionId));
+						rows = otherSessions.size === 1 ? otherRows : [];
+					}
+				}
 			}
 		} else {
 			const hex = input.toLowerCase();
-			rows = (
-				db
-					.query(
-						`${baseSelect} AND r.sha IS NOT NULL AND (r.sha LIKE ? || '%' OR ? LIKE r.sha || '%')
-						 ORDER BY r.ts DESC, r.seq DESC, r.id DESC`,
-					)
-					.all(...params, hex, hex) as Row[]
-			).filter(row => inWindow(row.ts, since, until));
+			rows = selectRows(scoped, "r.sha IS NOT NULL AND (r.sha LIKE ? || '%' OR ? LIKE r.sha || '%')", [hex, hex]).filter(
+				row => inWindow(row.ts, since, until),
+			);
 		}
-		if (rows.length === 0) return { commit: info, total: 0, hits: [] };
+		if (rows.length === 0) {
+			warnings.push(...deferredWarnings);
+			return { commit: info, total: 0, hits: [] };
+		}
 
 		const bySession = new Map<string, Row[]>();
 		for (const row of rows) {
@@ -451,6 +472,7 @@ export function queryCommitHistory(
 			});
 		}
 		const total = hits.length;
+		if (total === 0) warnings.push(...deferredWarnings);
 		hits.sort((a, b) => b.at.localeCompare(a.at) || b.seq - a.seq || a.sessionId.localeCompare(b.sessionId));
 		const limit = Math.max(1, Math.min(30, Math.floor(scope.limit ?? 8)));
 		return { commit: info, total, hits: hits.slice(0, limit) };
@@ -473,7 +495,7 @@ export function commitHistoryReport(
 	if (json) return JSON.stringify({ commit: info, total, hits, warnings }, null, 2);
 	if (hits.length === 0) {
 		const label = info.sha ? info.sha.slice(0, 7) : info.query;
-		const hint = scope.project && !scope.allProjects ? "默认只查本项目与全局会话，跨项目需显式放开。" : "";
+		const hint = info.sha === null && scope.project && !scope.allProjects ? "默认只查本项目与全局会话，跨项目需显式放开。" : "";
 		return [
 			`没有找到提交 ${label} 对应的会话。变基或压缩合并会改变提交号；在编辑器或终端里手动提交的也不在记录内。${hint}`,
 			...warnings,
@@ -493,6 +515,7 @@ export function commitHistoryReport(
 			`  标题: ${hit.title}`,
 			`  依据: ${hit.match === "sha" ? "提交号一致" : "提交标题一致、时间相近（没有记录到提交号）"}`,
 		);
+		if (hit.requests.length === 0) lines.push("  起因: 这场会话没有保存用户消息");
 		for (const request of hit.requests.slice(-REQUESTS_SHOWN)) {
 			lines.push(`  起因: #${request.seq} ${request.withdrawn ? `（${WITHDRAWN_LABEL}）` : ""}${request.text}`);
 		}
