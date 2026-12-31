@@ -131,6 +131,5 @@ else
 	if ! "$target/clue" setup --discover; then
 		fail "clue setup is incomplete; clue remains installed and active. Fix the reported issue, then run: $link setup"
 	fi
-	printf '%s\n' '`clue` 已安装完成！在终端运行 `clue setup` 交互式选择接入方式，或运行 `clue setup --yes` 按推荐一键开箱配置。'
 	exit 0
 fi

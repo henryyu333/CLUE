@@ -43,6 +43,7 @@ if [ "$1" = "version" ]; then
 fi
 if [ "$1" = "setup" ]; then
   printf '%s\\n' "$*" >> "$CLUE_TEST_MARKER"
+  if [ "$2" = "--discover" ]; then printf 'discover output\\n'; fi
   exit "\${CLUE_TEST_SETUP_EXIT:-0}"
 fi
 exit 2
@@ -99,8 +100,8 @@ describe.skipIf(process.platform === "win32")("one-command POSIX installer", () 
 			const firstLines = readFileSync(fixture.marker, "utf8").trim().split("\n");
 			expect(firstLines).toEqual(["setup --discover"]);
 			expect(firstLines.join("\n")).not.toContain("--yes");
-			expect(first.stdout).toContain("交互式选择接入方式");
-			expect(first.stdout).toContain("clue setup --yes");
+			expect(first.stdout).toContain("discover output");
+			expect(first.stdout).not.toContain("交互式选择接入方式");
 
 			const second = await runInstaller(fixture);
 			expect(second.status).toBe(0);
@@ -120,7 +121,7 @@ describe.skipIf(process.platform === "win32")("one-command POSIX installer", () 
 			const lines = readFileSync(fixture.marker, "utf8").trim().split("\n");
 			expect(lines).toHaveLength(1);
 			expect(lines[0]).toMatch(/^setup --bin .+ --yes$/);
-			expect(result.stdout).not.toContain("clue setup --yes` 按推荐");
+			expect(result.stdout).not.toContain("交互式选择接入方式");
 		} finally {
 			fixture.server.stop(true);
 			rmSync(fixture.root, { recursive: true, force: true });
@@ -200,6 +201,7 @@ describe("Windows PowerShell installer static invariants", () => {
 		expect(content).not.toContain("tar.exe");
 		expect(content).toContain("CLUE_AUTO_SETUP");
 		expect(content).toContain("setup --discover");
+		expect(content).not.toContain("choose integrations");
 		expect(content).toContain("setup --bin $Link --yes");
 	});
 });

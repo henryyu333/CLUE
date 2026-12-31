@@ -120,7 +120,6 @@ try {
         if ($LASTEXITCODE -ne 0) {
             Fail "clue setup is incomplete; clue remains installed and active. Fix the reported issue, then run: $Link setup"
         }
-        Write-Output "clue is installed. Run 'clue setup' in your terminal to choose integrations, or 'clue setup --yes' to apply recommended defaults."
     }
 }
 finally {
