@@ -201,7 +201,12 @@ async function readStdinText(timeoutMs = 5000, explicit = false): Promise<string
 	const stdin = process.stdin;
 	if (stdin.isTTY) {
 		if (!explicit) return "";
-		throw new Error("已指定 --stdin，但当前标准输入是终端；请通过管道或文件重定向传入内容。");
+		throw new Error(
+			t(
+				"已指定 --stdin，但当前标准输入是终端；请通过管道或文件重定向传入内容。",
+				"--stdin was specified, but standard input is a terminal; pipe input or redirect a file.",
+			),
+		);
 	}
 	const { promise, resolve: resolvePromise, reject: rejectPromise } = Promise.withResolvers<string>();
 	const chunks: Buffer[] = [];
@@ -233,7 +238,18 @@ async function readStdinText(timeoutMs = 5000, explicit = false): Promise<string
 		settle(() => rejectPromise(error), true);
 	};
 	timer = setTimeout(() => {
-		settle(() => rejectPromise(new Error(`读取 stdin 超时（${timeoutMs}ms）：未收到完整输入。`)), true);
+		settle(
+			() =>
+				rejectPromise(
+					new Error(
+						t(
+							`读取 stdin 超时（${timeoutMs}ms）：未收到完整输入。`,
+							`Timed out reading stdin (${timeoutMs}ms): did not receive complete input.`,
+						),
+					),
+				),
+			true,
+		);
 	}, timeoutMs);
 	stdin.on("data", onData);
 	stdin.on("end", onEnd);
@@ -336,7 +352,7 @@ Read:
   clue version [--json]   (JSON adds the memory directory and supported features)
   clue list [--kind all|preference|decision|pitfall] [--scope <key>] [--all] [--origins] [--json]
   clue get <id...> [--json]
-  clue search "<说法1 | 说法2>" [--kind ...] [--scope <key>] [--path-hint <path>] [--limit n] [--all] [--json]
+  clue search "<term | synonym>" [--kind ...] [--scope <key>] [--path-hint <path>] [--limit n] [--all] [--json]
   clue trace [--session <id>] [--json]
   clue source <id> [--window 6] [--json]   (the conversation a memory was written in)
   clue changes [--limit 50] [--before <commit>] [--json]   (memory changes across all sessions)
@@ -424,6 +440,17 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 	}
 
 	const config = loadClueConfig(getFlagStr(flags, "home"));
+	if (sub === "compact") {
+		console.log(
+			JSON.stringify({
+				context: t(
+					"若本段对话里有值得长期记住、尚未写入 clue 的结论（用户偏好、关键决定、踩坑根因、项目停点变化），在摘要末尾单列一节「待记忆线索」。",
+					"If this conversation has lasting conclusions not yet saved in clue (preferences, decisions, root causes, checkpoint changes), add a separate \"Memory clues\" section at the end of the summary.",
+				),
+			}),
+		);
+		return;
+	}
 	const convId = String(payload.conversationId ?? payload.session_id ?? payload.sessionId ?? "");
 	const scope = traceSessionKey(harness, convId);
 	if (isWorkerRole()) noteWorkerSession(getCluePaths(config.home).recallDbPath, scope);
@@ -481,7 +508,14 @@ async function runHookCommand(sub: string, flags: Record<string, string | boolea
 		const notices = st?.ts ? null : takeUserNotices(config, paths, { modelName: rawModel });
 		if (notices && (harness === "claude" || harness === "codex")) userMessage = notices;
 		// Other hosts have no hook field that reaches the user, so the model has to pass it on.
-		else if (notices) blocks.push(`【clue】请在本次回复末尾另起一行，原样告诉用户：\n${notices}`);
+		else if (notices) {
+			blocks.push(
+				t(
+					`【clue】请在本次回复末尾另起一行，原样告诉用户：\n${notices}`,
+					`[clue] At the end of this reply, on a new line, tell the user verbatim:\n${notices}`,
+				),
+			);
+		}
 	}
 
 	let duplicate = false;
@@ -531,7 +565,12 @@ function parseJsonOrNull(raw: string): Record<string, unknown> | null {
 	try {
 		return JSON.parse(raw) as Record<string, unknown>;
 	} catch (e) {
-		fail(`stdin JSON 解析失败：${e instanceof Error ? e.message : String(e)}`);
+		fail(
+			t(
+				`stdin JSON 解析失败：${e instanceof Error ? e.message : String(e)}`,
+				`Failed to parse stdin JSON: ${e instanceof Error ? e.message : String(e)}`,
+			),
+		);
 	}
 }
 
@@ -551,7 +590,7 @@ async function main(): Promise<void> {
 	}
 	const previewOnly = getFlagBool(flags, "dry-run") || (cmd === "setup" && getFlagBool(flags, "discover"));
 	if (isWorkerRole() && ["setup", "install", "uninstall"].includes(cmd ?? "") && !previewOnly && !getFlagBool(flags, "help")) {
-		fail("只读执行窗格不能修改工具接入配置。");
+		fail(t("只读执行窗格不能修改工具接入配置。", "Read-only workers cannot change tool integration settings."));
 	}
 	if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h" || getFlagBool(flags, "help")) {
 		const target =
@@ -616,7 +655,12 @@ async function main(): Promise<void> {
 				.map(part => part.trim().toLowerCase())
 				.filter(Boolean);
 			if (parts.length === 0 || parts.some(part => !(ADAPTER_TARGETS as readonly string[]).includes(part))) {
-				fail(`--${key} 必须是逗号分隔的目标列表：${ADAPTER_TARGETS.join(",")}`);
+				fail(
+					t(
+						`--${key} 必须是逗号分隔的目标列表：${ADAPTER_TARGETS.join(",")}`,
+						`--${key} must be a comma-separated list of targets: ${ADAPTER_TARGETS.join(",")}`,
+					),
+				);
 			}
 			return parts as InstallTarget[];
 		};
@@ -631,7 +675,7 @@ async function main(): Promise<void> {
 		const skip = [...(parseTargetList("skip") ?? [])];
 		const modeRaw = getFlagStr(flags, "mode")?.trim().toLowerCase();
 		if (modeRaw && !isIntegrationMode(modeRaw)) {
-			fail("--mode 必须是 native|mcp|mcp-compact|cli");
+			fail(t("--mode 必须是 native|mcp|mcp-compact|cli", "--mode must be native|mcp|mcp-compact|cli"));
 		}
 		const mode = modeRaw && isIntegrationMode(modeRaw) ? modeRaw : undefined;
 		const modesRaw = getFlagStr(flags, "modes");
@@ -642,23 +686,40 @@ async function main(): Promise<void> {
 				.split(",")
 				.map(token => token.trim())
 				.filter(Boolean);
-			if (tokens.length === 0) fail("--modes 不能为空，格式例如 claude:mcp,cursor:mcp-compact");
+			if (tokens.length === 0) {
+				fail(
+					t(
+						"--modes 不能为空，格式例如 claude:mcp,cursor:mcp-compact",
+						"--modes cannot be empty; format example: claude:mcp,cursor:mcp-compact",
+					),
+				);
+			}
 			for (const token of tokens) {
 				const sep = token.indexOf(":");
 				if (sep <= 0 || sep === token.length - 1) {
-					fail("--modes 格式应为 harness:mode，例如 claude:mcp,cursor:mcp-compact");
+					fail(
+						t(
+							"--modes 格式应为 harness:mode，例如 claude:mcp,cursor:mcp-compact",
+							"--modes entries must use harness:mode, for example claude:mcp,cursor:mcp-compact",
+						),
+					);
 				}
 				const harness = token.slice(0, sep).trim().toLowerCase();
 				const modeToken = token.slice(sep + 1).trim().toLowerCase();
 				if (!(ADAPTER_TARGETS as readonly string[]).includes(harness)) {
-					fail(`--modes 中的工具不存在：${harness}`);
+					fail(t(`--modes 中的工具不存在：${harness}`, `Unknown tool in --modes: ${harness}`));
 				}
 				if (modeToken === "skip") {
 					if (!skip.includes(harness as InstallTarget)) skip.push(harness as InstallTarget);
 					continue;
 				}
 				if (!isIntegrationMode(modeToken)) {
-					fail(`--modes 中的模式无效：${modeToken}（可选 native|mcp|mcp-compact|cli|skip）`);
+					fail(
+						t(
+							`--modes 中的模式无效：${modeToken}（可选 native|mcp|mcp-compact|cli|skip）`,
+							`Invalid mode in --modes: ${modeToken} (options: native|mcp|mcp-compact|cli|skip)`,
+						),
+					);
 				}
 				parsed[harness as InstallTarget] = modeToken;
 			}
@@ -690,15 +751,27 @@ async function main(): Promise<void> {
 			try {
 				console.log(formatDiscoveryReport(discovery));
 				console.log("");
-				console.log("[1 / 回车] 一键按推荐安装（直接配置以上全部工具）");
-				console.log("[2] 逐个选择接入方式或跳过（native / mcp / mcp-compact / cli / skip）");
-				console.log("[3] 添加自定义 MCP 配置文件路径");
-				console.log("[4] 取消（不修改任何文件）");
+				console.log(
+					t(
+						"[1 / 回车] 一键按推荐安装（直接配置以上全部工具）",
+						"[1 / Enter] Install with recommended settings (configure all detected tools)",
+					),
+				);
+				console.log(
+					t(
+						"[2] 逐个选择接入方式或跳过（native / mcp / mcp-compact / cli / skip）",
+						"[2] Choose an integration mode or skip for each tool (native / mcp / mcp-compact / cli / skip)",
+					),
+				);
+				console.log(t("[3] 添加自定义 MCP 配置文件路径", "[3] Add a custom MCP config file path"));
+				console.log(t("[4] 取消（不修改任何文件）", "[4] Cancel (change nothing)"));
 				let choice = "";
 				for (let attempt = 0; attempt < 10; attempt++) {
-					choice = (await prompter.ask("请选择 [1/2/3/4]（回车默认 1）: ")).trim();
+					choice = (
+						await prompter.ask(t("请选择 [1/2/3/4]（回车默认 1）: ", "Choose [1/2/3/4] (Enter for 1): "))
+					).trim();
 					if (choice === "" || choice === "1" || choice === "2" || choice === "3" || choice === "4") break;
-					console.log("请输入 1、2、3 或 4（直接回车按推荐安装）。");
+					console.log(t("请输入 1、2、3 或 4（直接回车按推荐安装）。", "Enter 1, 2, 3, or 4 (press Enter to install with recommended settings)."));
 				}
 				if (choice === "" || choice === "1") {
 					const report = runSetup({ ...setupBase, skip });
@@ -707,13 +780,20 @@ async function main(): Promise<void> {
 					return;
 				}
 				if (choice === "4") {
-					console.log("已取消，未修改任何文件。");
+					console.log(t("已取消，未修改任何文件。", "Cancelled; no files were changed."));
 					return;
 				}
 				if (choice === "3") {
-					const configPath = (await prompter.ask("请输入自定义 MCP 配置文件路径（留空取消）: ")).trim();
+					const configPath = (
+						await prompter.ask(
+							t(
+								"请输入自定义 MCP 配置文件路径（留空取消）: ",
+								"Enter the custom MCP config file path (leave empty to cancel): ",
+							),
+						)
+					).trim();
 					if (!configPath) {
-						console.log("已取消，未修改任何文件。");
+						console.log(t("已取消，未修改任何文件。", "Cancelled; no files were changed."));
 						return;
 					}
 					const report = runSetup({ ...setupBase, targets: [], skip, mcpConfig: configPath });
@@ -722,7 +802,7 @@ async function main(): Promise<void> {
 					return;
 				}
 				if (choice !== "2") {
-					console.log("选择无效，已取消，未修改任何文件。");
+					console.log(t("选择无效，已取消，未修改任何文件。", "Invalid choice; cancelled; no files were changed."));
 					return;
 				}
 				const selectedModes: Partial<Record<InstallTarget, IntegrationMode>> = {};
@@ -732,7 +812,10 @@ async function main(): Promise<void> {
 					for (let attempt = 0; attempt < 10; attempt++) {
 						const raw = (
 							await prompter.ask(
-								`${adapter.harness} 接入方式 [${adapter.supportedModes.join("/")}]（回车默认 ${adapter.recommendedMode}，输入 skip 跳过）: `,
+								t(
+									`${adapter.harness} 接入方式 [${adapter.supportedModes.join("/")}]（回车默认 ${adapter.recommendedMode}，输入 skip 跳过）: `,
+									`${adapter.harness} integration mode [${adapter.supportedModes.join("/")}] (Enter for ${adapter.recommendedMode}, type skip to skip): `,
+								),
 							)
 						)
 							.trim()
@@ -746,7 +829,12 @@ async function main(): Promise<void> {
 							selected = value;
 							break;
 						}
-						console.log(`输入无效，请输入 ${adapter.supportedModes.join("、")} 或 skip。`);
+						console.log(
+							t(
+								`输入无效，请输入 ${adapter.supportedModes.join("、")} 或 skip。`,
+								`Invalid input; enter ${adapter.supportedModes.join(", ")} or skip.`,
+							),
+						);
 					}
 					if (selected === "skip") selectedSkips.push(adapter.harness);
 					else selectedModes[adapter.harness] = selected ?? adapter.recommendedMode;
@@ -803,7 +891,12 @@ async function main(): Promise<void> {
 			}
 			const modeRaw = getFlagStr(flags, "mode")?.toLowerCase();
 			if (modeRaw && modeRaw !== "mcp" && modeRaw !== "mcp-compact") {
-				fail("clue install custom 的 --mode 只支持 mcp 或 mcp-compact。");
+				fail(
+					t(
+						"clue install custom 的 --mode 只支持 mcp 或 mcp-compact。",
+						"clue install custom --mode supports only mcp or mcp-compact.",
+					),
+				);
 			}
 			const mode = modeRaw === "mcp" || modeRaw === "mcp-compact" ? modeRaw : undefined;
 			const res = installCustomMcpAdapter({
@@ -835,7 +928,7 @@ async function main(): Promise<void> {
 		const all = getFlagBool(flags, "all") || sub === "all";
 		const modeRaw = getFlagStr(flags, "mode")?.toLowerCase();
 		if (modeRaw && !isIntegrationMode(modeRaw)) {
-			fail("--mode 必须是 native|mcp|mcp-compact|cli");
+			fail(t("--mode 必须是 native|mcp|mcp-compact|cli", "--mode must be native|mcp|mcp-compact|cli"));
 		}
 		const mode = modeRaw as IntegrationMode | undefined;
 		const targets: InstallTarget[] = all
@@ -862,7 +955,7 @@ async function main(): Promise<void> {
 			for (const n of res.notes) console.log(`  ${n.replaceAll("\n", "\n  ")}`);
 			if (!res.ok && !all) failedSingle = true;
 		}
-		if (targets.length === 0) console.log("没有检测到已安装的 harness。");
+		if (targets.length === 0) console.log(t("没有检测到已安装的 harness。", "No installed harnesses were detected."));
 		if (failedSingle) process.exit(1);
 		return;
 	}
@@ -954,7 +1047,7 @@ async function main(): Promise<void> {
 		if (cleanup.changes.length > 0 || cleanup.notes.length > 0) {
 			printUninstall("shared-skill", cleanup);
 		}
-		if (!printed) console.log("没有发现已接入的 harness。");
+		if (!printed) console.log(t("没有发现已接入的 harness。", "No connected harnesses were found."));
 		if (failed) process.exit(1);
 		return;
 	}
@@ -962,7 +1055,9 @@ async function main(): Promise<void> {
 	if (isWorkerRole() && (
 		["lock", "unlock", "migrate", "pack", "digest"].includes(cmd) ||
 		(cmd === "dream" && getFlagBool(flags, "mark-done"))
-	)) fail("只读执行窗格不能执行该写入操作。");
+	)) {
+		fail(t("只读执行窗格不能执行该写入操作。", "Read-only workers cannot perform this write operation."));
+	}
 
 	const config = loadClueConfig(getFlagStr(flags, "home"));
 	const paths = ensureClueStorage(config);
@@ -1017,14 +1112,30 @@ async function main(): Promise<void> {
 			const m = health.metrics;
 			console.log(
 				[
-					`clue 记忆状态（${paths.home}）`,
-					...(tampering.dirty ? [`⚠️ 有绕过 clue 的改动：${tampering.files.join(", ")}（clue restore / clue accept）`] : []),
-					`- 当前项目 (${projectKey ?? "global"})：${brief ? `更新于 ${brief.updated_at.slice(0, 16)}` : "暂无现状卡"}`,
+					t(`clue 记忆状态（${paths.home}）`, `clue memory status (${paths.home})`),
+					...(tampering.dirty
+						? [
+								t(
+									`⚠️ 有绕过 clue 的改动：${tampering.files.join(", ")}（clue restore / clue accept）`,
+									`⚠️ Changes made outside clue: ${tampering.files.join(", ")} (clue restore / clue accept)`,
+								),
+							]
+						: []),
+					t(
+						`- 当前项目 (${projectKey ?? "global"})：${brief ? `更新于 ${brief.updated_at.slice(0, 16)}` : "暂无现状卡"}`,
+						`- Current project (${projectKey ?? "global"}): ${brief ? `updated ${brief.updated_at.slice(0, 16)}` : "no project brief yet"}`,
+					),
 					...(brief ? formatProjectBrief(brief).split("\n").map(l => `  ${l}`) : []),
-					`- 活跃记忆：${m.totalActive} 条（偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived}）`,
-					`- 查阅权重计数（含旧记录）：${m.totalHits} | 健康：${health.status === "healthy" ? "健康" : health.reasons.join("；")}`,
-					`- 最近提交：`,
-					...(commits.length > 0 ? commits.map(c => `  ${c}`) : ["  (暂无)"]),
+					t(
+						`- 活跃记忆：${m.totalActive} 条（偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived}）`,
+						`- Active memories: ${m.totalActive} (preferences ${m.byKind.preference} · decisions ${m.byKind.decision} · pitfalls ${m.byKind.pitfall} · pinned ${m.pinned} · archived ${m.archived})`,
+					),
+					t(
+						`- 查阅权重计数（含旧记录）：${m.totalHits} | 健康：${health.status === "healthy" ? "健康" : health.reasons.join("；")}`,
+						`- Retrieval count (including older records): ${m.totalHits} | Health: ${health.status === "healthy" ? "healthy" : health.reasons.join("; ")}`,
+					),
+					t("- 最近提交：", "- Recent commits:"),
+					...(commits.length > 0 ? commits.map(c => `  ${c}`) : [t("  (暂无)", "  (none)")]),
 				].join("\n"),
 			);
 			return;
@@ -1061,13 +1172,17 @@ async function main(): Promise<void> {
 				.slice(1)
 				.map(s => Number.parseInt(s.replace(/^#/, ""), 10))
 				.filter(n => Number.isInteger(n) && n > 0);
-			if (ids.length === 0) fail("用法：clue get <id...>");
+			if (ids.length === 0) fail(t("用法：clue get <id...>", "Usage: clue get <id...>"));
 			const items = getMemoriesByIds(paths, ids, true, traceSessionKey(invoker.harness, invoker.session));
 			if (json) {
 				console.log(JSON.stringify({ schemaVersion: 2, memories: items }, null, 2));
 				return;
 			}
-			console.log(items.length > 0 ? formatMemoryList(items, listMemoryQuotes(paths)) : "未找到对应编号的记忆。");
+			console.log(
+				items.length > 0
+					? formatMemoryList(items, listMemoryQuotes(paths))
+					: t("未找到对应编号的记忆。", "No memory found for those IDs."),
+			);
 			return;
 		}
 
@@ -1109,7 +1224,7 @@ async function main(): Promise<void> {
 
 		case "source": {
 			const id = Number.parseInt((positionals[1] ?? "").replace(/^#/, ""), 10);
-			if (!Number.isInteger(id) || id <= 0) fail("用法：clue source <id> [--window 6] [--json]");
+			if (!Number.isInteger(id) || id <= 0) fail(t("用法：clue source <id> [--window 6] [--json]", "Usage: clue source <id> [--window 6] [--json]"));
 			if (!getFlagBool(flags, "no-refresh")) {
 				const { warnings } = indexRecallSessions(paths.recallDbPath, recallIndexOptions(config, paths));
 				for (const w of warnings) console.error(`⚠️ ${w}`);
@@ -1133,10 +1248,10 @@ async function main(): Promise<void> {
 			const lines = changes.map(ch =>
 				[
 					ch.commit.slice(0, 7), ch.date.slice(0, 16).replace("T", " "), ch.action, ch.ids.map(i => `#${i}`).join(" "),
-					`[${ch.scope}]`, ch.title, ch.reverted ? "（已撤回）" : "",
+					`[${ch.scope}]`, ch.title, ch.reverted ? t("（已撤回）", "(reverted)") : "",
 				].filter(Boolean).join(" "),
 			);
-			console.log(lines.length > 0 ? lines.join("\n") : "暂无记忆变更。");
+			console.log(lines.length > 0 ? lines.join("\n") : t("暂无记忆变更。", "No memory changes."));
 			return;
 		}
 
@@ -1149,7 +1264,12 @@ async function main(): Promise<void> {
 					: null) ?? {};
 			const kindRaw = (getFlagStr(flags, "kind") ?? String(bodyObj.kind ?? "")).toLowerCase();
 			if (!isMemoryKind(kindRaw)) {
-				fail("用法：clue remember --kind <preference|decision|pitfall> --title \"...\" --body \"...\"（或通过 stdin 传 JSON）");
+				fail(
+					t(
+						"用法：clue remember --kind <preference|decision|pitfall> --title \"...\" --body \"...\"（或通过 stdin 传 JSON）",
+						"Usage: clue remember --kind <preference|decision|pitfall> --title \"...\" --body \"...\" (or pass JSON on stdin)",
+					),
+				);
 			}
 			const res = rememberMemory(
 				config,
@@ -1197,7 +1317,14 @@ async function main(): Promise<void> {
 					? parseJsonOrNull(await readStdinText(5000, explicitStdin))
 					: null) ?? {};
 			const id = Number.parseInt((positionals[1] ?? String(bodyObj.id ?? "")).replace(/^#/, ""), 10);
-			if (!Number.isInteger(id) || id <= 0) fail("用法：clue update <id> [--title ...] [--body ...] [--kind ...] [--scope ...]");
+			if (!Number.isInteger(id) || id <= 0) {
+				fail(
+					t(
+						"用法：clue update <id> [--title ...] [--body ...] [--kind ...] [--scope ...]",
+						"Usage: clue update <id> [--title ...] [--body ...] [--kind ...] [--scope ...]",
+					),
+				);
+			}
 			const kindRaw = (getFlagStr(flags, "kind") ?? (typeof bodyObj.kind === "string" ? bodyObj.kind : "")).toLowerCase();
 			const res = updateMemory(
 				config,
@@ -1233,11 +1360,16 @@ async function main(): Promise<void> {
 		case "forget":
 		case "unarchive": {
 			const id = Number.parseInt((positionals[1] ?? "").replace(/^#/, ""), 10);
-			if (!Number.isInteger(id) || id <= 0) fail(`用法：clue ${cmd} <id>`);
+			if (!Number.isInteger(id) || id <= 0) fail(t(`用法：clue ${cmd} <id>`, `Usage: clue ${cmd} <id>`));
 			const supRaw = getFlagStr(flags, "superseded-by");
 			const supersededBy = supRaw ? Number.parseInt(supRaw.replace(/^#/, ""), 10) : undefined;
 			if (supRaw && (!Number.isInteger(supersededBy) || (supersededBy ?? 0) <= 0)) {
-				fail("`--superseded-by` 必须是有效的正整数记忆编号。");
+				fail(
+					t(
+						"`--superseded-by` 必须是有效的正整数记忆编号。",
+						"`--superseded-by` must be a valid positive memory ID.",
+					),
+				);
 			}
 			const res = setMemoryArchived(config, paths, id, cmd === "forget", {
 				invoker,
@@ -1253,7 +1385,7 @@ async function main(): Promise<void> {
 		case "pin":
 		case "unpin": {
 			const id = Number.parseInt((positionals[1] ?? "").replace(/^#/, ""), 10);
-			if (!Number.isInteger(id) || id <= 0) fail(`用法：clue ${cmd} <id>`);
+			if (!Number.isInteger(id) || id <= 0) fail(t(`用法：clue ${cmd} <id>`, `Usage: clue ${cmd} <id>`));
 			const res = setMemoryPinned(config, paths, id, cmd === "pin", { invoker, ifUpdatedAt: getFlagStr(flags, "if-updated-at") });
 			finishWrite(res, json);
 			return;
@@ -1271,12 +1403,17 @@ async function main(): Promise<void> {
 					return;
 				}
 				if (projectKey && store[projectKey]) {
-					console.log(`=== [${projectKey}] 现状卡 (${store[projectKey]!.updated_at.slice(0, 16)}) ===\n${formatProjectBrief(store[projectKey]!)}`);
+					console.log(
+						t(
+							`=== [${projectKey}] 现状卡 (${store[projectKey]!.updated_at.slice(0, 16)}) ===\n${formatProjectBrief(store[projectKey]!)}`,
+							`=== [${projectKey}] Project brief (${store[projectKey]!.updated_at.slice(0, 16)}) ===\n${formatProjectBrief(store[projectKey]!)}`,
+						),
+					);
 					return;
 				}
 				const keys = Object.keys(store).sort();
 				if (keys.length === 0) {
-					console.log("暂无项目现状卡。");
+					console.log(t("暂无项目现状卡。", "No project briefs yet."));
 					return;
 				}
 				console.log(keys.map(k => `[${k}] (${store[k]!.updated_at.slice(0, 10)})\n${formatProjectBrief(store[k]!)}`).join("\n\n"));
@@ -1311,8 +1448,13 @@ async function main(): Promise<void> {
 		}
 
 		case "wrap": {
-			const notice = buildTurnNotice(config, paths, "收尾", cwd, {});
-			console.log(notice ?? (isWorkerRole() ? "只读执行窗格不执行收尾。" : "（无收尾内容）"));
+			const notice = buildTurnNotice(config, paths, t("收尾", "wrap up"), cwd, {});
+			console.log(
+				notice ??
+					(isWorkerRole()
+						? t("只读执行窗格不执行收尾。", "Read-only workers do not run wrap-up.")
+						: t("（无收尾内容）", "(no wrap-up content)")),
+			);
 			return;
 		}
 
@@ -1323,21 +1465,35 @@ async function main(): Promise<void> {
 				"# clue CORE.md",
 				"<!-- Generated by `clue digest` as an explicit, read-only summary. Do not edit by hand; the real source is the clue memory store. -->",
 				"",
-				"## 使用指引",
-				"- 用 `memory_get <id>` / `clue get <id>` 按编号读取完整记忆正文。",
-				"- 用 `memory_search` / `clue search` 搜索偏好、决定与踩坑。",
-				"- 用 `memory_recall` / `clue recall` 检索跨工具历史原话。",
-				"- 写入或更新记忆请使用 clue 工具；本文件仅是按需导出的只读摘要。",
+				t("## 使用指引", "## Usage"),
+				t(
+					"- 用 `memory_get <id>` / `clue get <id>` 按编号读取完整记忆正文。",
+					"- Use `memory_get <id>` / `clue get <id>` to read a full memory by ID.",
+				),
+				t(
+					"- 用 `memory_search` / `clue search` 搜索偏好、决定与踩坑。",
+					"- Use `memory_search` / `clue search` to search preferences, decisions, and pitfalls.",
+				),
+				t(
+					"- 用 `memory_recall` / `clue recall` 检索跨工具历史原话。",
+					"- Use `memory_recall` / `clue recall` to search past conversations across tools.",
+				),
+				t(
+					"- 写入或更新记忆请使用 clue 工具；本文件仅是按需导出的只读摘要。",
+					"- Use clue tools to write or update memories; this file is a read-only summary exported on demand.",
+				),
 				"",
-				"## 全局置顶核心记忆",
+				t("## 全局置顶核心记忆", "## Global pinned core memories"),
 			];
 			if (mode === "clean") {
-				lines.push("（CLUE_MODE=clean：未包含任何记忆内容。）");
+				lines.push(t("（CLUE_MODE=clean：未包含任何记忆内容。）", "(CLUE_MODE=clean: no memory content included.)"));
 			} else if (pinned.length === 0) {
-				lines.push("（暂无全局置顶记忆。）");
+				lines.push(t("（暂无全局置顶记忆。）", "(No global pinned memories yet.)"));
 			} else {
 				for (const memory of pinned) {
-					const boundary = memory.boundary ? `（适用：${memory.boundary}）` : "";
+					const boundary = memory.boundary
+						? t(`（适用：${memory.boundary}）`, ` (applies to: ${memory.boundary})`)
+						: "";
 					lines.push(`- [#${memory.id}] ${memory.body}${boundary}`);
 				}
 			}
@@ -1348,8 +1504,13 @@ async function main(): Promise<void> {
 			if (json) {
 				console.log(JSON.stringify({ ok: true, path: outPath, mode, memoryCount: pinned.length, content }, null, 2));
 			} else {
-				const cleanNote = mode === "clean" ? "，clean 模式未包含记忆" : "";
-				console.log(`✅ 已生成 clue 摘要 -> ${outPath}（${pinned.length} 条全局置顶记忆${cleanNote}）`);
+				const cleanNote = mode === "clean" ? t("，clean 模式未包含记忆", ", clean mode included no memories") : "";
+				console.log(
+					t(
+						`✅ 已生成 clue 摘要 -> ${outPath}（${pinned.length} 条全局置顶记忆${cleanNote}）`,
+						`✅ Generated clue digest -> ${outPath} (${pinned.length} global pinned ${pinned.length === 1 ? "memory" : "memories"}${cleanNote})`,
+					),
+				);
 			}
 			return;
 		}
@@ -1357,11 +1518,14 @@ async function main(): Promise<void> {
 		case "migrate": {
 			const rep = migrateToUnifiedStore(paths, config.readOnlyGuard);
 			if (!rep.migrated) {
-				console.log("当前已经是 v0.9 统一结构（memories.jsonl），无需迁移。");
+				console.log(t("当前已经是 v0.9 统一结构（memories.jsonl），无需迁移。", "Already on the v0.9 unified structure (memories.jsonl); no migration needed."));
 				return;
 			}
 			console.log(
-				`✅ 迁移完成：${rep.memoriesCreated} 条记忆 -> memories.jsonl，${rep.briefsCreated} 张项目现状卡 -> briefs.json${rep.commit ? ` (${rep.commit})` : ""}${rep.draftsBackedUp ? "；原未确认草稿已备份至 drafts.v08.bak.jsonl" : ""}。`,
+				t(
+					`✅ 迁移完成：${rep.memoriesCreated} 条记忆 -> memories.jsonl，${rep.briefsCreated} 张项目现状卡 -> briefs.json${rep.commit ? ` (${rep.commit})` : ""}${rep.draftsBackedUp ? "；原未确认草稿已备份至 drafts.v08.bak.jsonl" : ""}。`,
+					`✅ Migration complete: ${rep.memoriesCreated} ${rep.memoriesCreated === 1 ? "memory" : "memories"} -> memories.jsonl, ${rep.briefsCreated} project ${rep.briefsCreated === 1 ? "brief" : "briefs"} -> briefs.json${rep.commit ? ` (${rep.commit})` : ""}${rep.draftsBackedUp ? "; previous unconfirmed drafts backed up to drafts.v08.bak.jsonl" : ""}.`,
+				),
 			);
 			return;
 		}
@@ -1379,7 +1543,10 @@ async function main(): Promise<void> {
 			}
 			if (!getFlagBool(flags, "quiet")) {
 				console.log(
-					`✅ clue 索引完成（${summary.elapsedMs}ms）：扫描 ${summary.scannedFiles} 项，更新 ${summary.indexedSessions} 会话（${summary.indexedMessages} 条消息），跳过未变更 ${summary.skippedUnchanged} 项。`,
+					t(
+						`✅ clue 索引完成（${summary.elapsedMs}ms）：扫描 ${summary.scannedFiles} 项，更新 ${summary.indexedSessions} 会话（${summary.indexedMessages} 条消息），跳过未变更 ${summary.skippedUnchanged} 项。`,
+						`✅ clue index complete (${summary.elapsedMs}ms): scanned ${summary.scannedFiles} items, updated ${summary.indexedSessions} ${summary.indexedSessions === 1 ? "session" : "sessions"} (${summary.indexedMessages} ${summary.indexedMessages === 1 ? "message" : "messages"}), skipped ${summary.skippedUnchanged} unchanged.`,
+					),
 				);
 				for (const [h, st] of Object.entries(summary.byHarness)) console.log(`  - ${h}: ${st.sessions} sessions, ${st.messages} messages`);
 				for (const w of summary.warnings) console.error(`⚠️ ${w}`);
@@ -1394,13 +1561,16 @@ async function main(): Promise<void> {
 				return;
 			}
 			if (rows.length === 0) {
-				console.log("尚未建立会话索引，请先运行 `clue index`。");
+				console.log(t("尚未建立会话索引，请先运行 `clue index`。", "No session index yet; run `clue index` first."));
 				return;
 			}
-			console.log(`📚 clue 跨 Harness 原始会话索引（${paths.recallDbPath}）：`);
+			console.log(t(`📚 clue 跨 Harness 原始会话索引（${paths.recallDbPath}）：`, `📚 clue cross-harness conversation index (${paths.recallDbPath}):`));
 			for (const r of rows) {
 				console.log(
-					`  - ${r.harness.padEnd(9)} ${String(r.sessions).padStart(5)} sessions | ${String(r.messages).padStart(7)} msgs | 最新: ${r.latestUpdated.slice(0, 19)}`,
+					t(
+						`  - ${r.harness.padEnd(9)} ${String(r.sessions).padStart(5)} sessions | ${String(r.messages).padStart(7)} msgs | 最新: ${r.latestUpdated.slice(0, 19)}`,
+						`  - ${r.harness.padEnd(9)} ${String(r.sessions).padStart(5)} sessions | ${String(r.messages).padStart(7)} msgs | latest: ${r.latestUpdated.slice(0, 19)}`,
+					),
 				);
 			}
 			return;
@@ -1413,10 +1583,23 @@ async function main(): Promise<void> {
 			const commitQuery = getFlagStr(flags, "commit")?.trim();
 			const filePresent = hasFlag(flags, "file");
 			const fileQuery = getFlagStr(flags, "file")?.trim();
-			if (errorQuery && commitPresent) fail("用法：clue recall --error <报错原文> 与 --commit 不能同时使用");
-			if (hasFlag(flags, "error") && (!errorQuery || positionals.length > 1)) fail('用法：clue recall --error "<报错原文>"');
-			if (commitPresent && (!commitQuery || errorQuery || fileQuery || positionals.length > 1)) fail("用法：clue recall --commit <提交号>");
-			if (filePresent && (!fileQuery || errorQuery || commitPresent || positionals.length > 1)) fail("用法：clue recall --file <文件路径>");
+			if (errorQuery && commitPresent) {
+				fail(
+					t(
+						"用法：clue recall --error <报错原文> 与 --commit 不能同时使用",
+						"Usage: clue recall --error <error text> and --commit cannot be used together",
+					),
+				);
+			}
+			if (hasFlag(flags, "error") && (!errorQuery || positionals.length > 1)) {
+				fail(t('用法：clue recall --error "<报错原文>"', 'Usage: clue recall --error "<error text>"'));
+			}
+			if (commitPresent && (!commitQuery || errorQuery || fileQuery || positionals.length > 1)) {
+				fail(t("用法：clue recall --commit <提交号>", "Usage: clue recall --commit <commit>"));
+			}
+			if (filePresent && (!fileQuery || errorQuery || commitPresent || positionals.length > 1)) {
+				fail(t("用法：clue recall --file <文件路径>", "Usage: clue recall --file <file path>"));
+			}
 			if (!getFlagBool(flags, "no-refresh")) {
 				const { warnings } = indexRecallSessions(paths.recallDbPath, { ...recallIndexOptions(config, paths), harness: harnessFlag });
 				for (const w of warnings) console.error(`⚠️ ${w}`);
@@ -1464,17 +1647,34 @@ async function main(): Promise<void> {
 				return;
 			}
 			if (hits.length === 0) {
-				console.log(`未检索到匹配 "${query}" 的历史原始对话（可换近义词重试，或检查 \`clue sources\`）。`);
+				console.log(
+					t(
+						`未检索到匹配 "${query}" 的历史原始对话（可换近义词重试，或检查 \`clue sources\`）。`,
+						`No past conversation matches "${query}" (try synonyms, or check \`clue sources\`).`,
+					),
+				);
 				return;
 			}
-			console.log(`🔎 clue 历史会话召回（命中 ${hits.length} 条；可用 \`clue show <id> --around <seq>\` 展开前后文）：\n`);
+			console.log(
+				t(
+					`🔎 clue 历史会话召回（命中 ${hits.length} 条；可用 \`clue show <id> --around <seq>\` 展开前后文）：\n`,
+					`🔎 clue conversation recall (${hits.length} ${hits.length === 1 ? "match" : "matches"}; expand context with \`clue show <id> --around <seq>\`):\n`,
+				),
+			);
 			for (const h of hits) console.log(`${formatRecallHit(h)}\n`);
 			return;
 		}
 
 		case "show": {
 			const idPrefix = positionals[1]?.trim() ?? "";
-			if (!idPrefix) fail("用法：clue show <session-id-prefix> [--around <seq>] [--window 4] [--all-projects] [--full] [--include-tools]");
+			if (!idPrefix) {
+				fail(
+					t(
+						"用法：clue show <session-id-prefix> [--around <seq>] [--window 4] [--all-projects] [--full] [--include-tools]",
+						"Usage: clue show <session-id-prefix> [--around <seq>] [--window 4] [--all-projects] [--full] [--include-tools]",
+					),
+				);
+			}
 			if (!getFlagBool(flags, "no-refresh")) {
 				indexRecallSessions(paths.recallDbPath, {
 					...recallIndexOptions(config, paths),
@@ -1513,9 +1713,18 @@ async function main(): Promise<void> {
 							.filter(n => Number.isInteger(n) && n > 0)
 					: undefined;
 				// Without these checks a malformed selection would fall through to applying the whole plan.
-				if (hasFlag(flags, "only") && !indices?.length) fail("用法：clue dream --apply --only 1,3");
+				if (hasFlag(flags, "only") && !indices?.length) {
+					fail(t("用法：clue dream --apply --only 1,3", "Usage: clue dream --apply --only 1,3"));
+				}
 				const operations = Array.isArray(stdinObj?.operations) ? (stdinObj.operations as MemoryBatchOperation[]) : undefined;
-				if (explicitStdin && !operations) fail('`--stdin` 需要 JSON：{"operations":[{"type":"retitle","id":12,"title":"..."}]}');
+				if (explicitStdin && !operations) {
+					fail(
+						t(
+							'`--stdin` 需要 JSON：{"operations":[{"type":"retitle","id":12,"title":"..."}]}',
+							'`--stdin` needs JSON: {"operations":[{"type":"retitle","id":12,"title":"..."}]}',
+						),
+					);
+				}
 				const res = executeDreamPlan(config, paths, {
 					invoker,
 					indices,
@@ -1528,9 +1737,21 @@ async function main(): Promise<void> {
 			}
 			if (getFlagBool(flags, "mark-done")) {
 				const leave = (getFlagStr(flags, "leave") ?? "").split(";").filter(g => g.trim()).map(g => g.split(",").map(s => Number(s.trim())));
-				if (hasFlag(flags, "leave") && (leave.length === 0 || !isIdGroups(leave))) fail('用法：clue dream --mark-done --leave "12,34;56,78"');
+				if (hasFlag(flags, "leave") && (leave.length === 0 || !isIdGroups(leave))) {
+					fail(
+						t(
+							'用法：clue dream --mark-done --leave "12,34;56,78"',
+							'Usage: clue dream --mark-done --leave "12,34;56,78"',
+						),
+					);
+				}
 				const meta = markDreamDone(paths, getFlagStr(flags, "summary"), leave);
-				console.log(`已记录本次记忆体检完成时间：${meta.lastDreamAt}`);
+				console.log(
+					t(
+						`已记录本次记忆体检完成时间：${meta.lastDreamAt}`,
+						`Recorded the memory review completion time: ${meta.lastDreamAt}`,
+					),
+				);
 				return;
 			}
 			if (json) {
@@ -1561,7 +1782,14 @@ async function main(): Promise<void> {
 
 		case "unpack": {
 			const file = positionals[1]?.trim() ?? getFlagStr(flags, "file") ?? "";
-			if (!file) fail("用法：clue unpack <file.cluepack.gz> [--dry-run] [--import-config]");
+			if (!file) {
+				fail(
+					t(
+						"用法：clue unpack <file.cluepack.gz> [--dry-run] [--import-config]",
+						"Usage: clue unpack <file.cluepack.gz> [--dry-run] [--import-config]",
+					),
+				);
+			}
 			const res = unpackMemoryBundle(config, paths, file, {
 				invoker,
 				dryRun: getFlagBool(flags, "dry-run"),
@@ -1575,12 +1803,12 @@ async function main(): Promise<void> {
 		case "log": {
 			const lim = Number.parseInt(getFlagStr(flags, "limit") ?? "10", 10);
 			const commits = getRecentMemoryCommits(paths.home, Number.isFinite(lim) ? lim : 10);
-			console.log(commits.length > 0 ? commits.join("\n") : "(暂无 Git 提交记录)");
+			console.log(commits.length > 0 ? commits.join("\n") : t("(暂无 Git 提交记录)", "(no Git commit records yet)"));
 			return;
 		}
 
 		case "undo": {
-			if (isWorkerRole()) fail("只读执行窗格不能撤回记忆。");
+			if (isWorkerRole()) fail(t("只读执行窗格不能撤回记忆。", "Read-only workers cannot undo memories."));
 			const opts = { guardedFiles: getReadOnlyGuardedFiles(paths), restoreReadOnly: config.readOnlyGuard };
 			if (hasFlag(flags, "session")) {
 				const sid = getFlagStr(flags, "session") ?? invoker.session;
@@ -1593,7 +1821,7 @@ async function main(): Promise<void> {
 		}
 
 		case "restore": {
-			if (isWorkerRole()) fail("只读执行窗格不能修改记忆。");
+			if (isWorkerRole()) fail(t("只读执行窗格不能修改记忆。", "Read-only workers cannot modify memories."));
 			const res = restoreTruthFiles(paths.home, config.readOnlyGuard);
 			if (!res.ok) fail(res.message);
 			console.log(res.message);
@@ -1601,7 +1829,7 @@ async function main(): Promise<void> {
 		}
 
 		case "accept": {
-			if (isWorkerRole()) fail("只读执行窗格不能修改记忆。");
+			if (isWorkerRole()) fail(t("只读执行窗格不能修改记忆。", "Read-only workers cannot modify memories."));
 			const res = acceptManualEdits(paths.home, positionals.slice(1).join(" "), config.readOnlyGuard);
 			if (!res.ok) fail(res.message);
 			console.log(res.message);
@@ -1610,13 +1838,23 @@ async function main(): Promise<void> {
 
 		case "unlock": {
 			const unlocked = unlockFilesWritable(getReadOnlyGuardedFiles(paths));
-			console.log(`🔓 已解锁 ${unlocked.length} 个记忆文件。手改完后运行 \`clue accept "<原因>"\` 提交，或 \`clue restore\` 放弃。`);
+			console.log(
+				t(
+					`🔓 已解锁 ${unlocked.length} 个记忆文件。手改完后运行 \`clue accept "<原因>"\` 提交，或 \`clue restore\` 放弃。`,
+					`🔓 Unlocked ${unlocked.length} memory ${unlocked.length === 1 ? "file" : "files"}. After editing, run \`clue accept "<reason>"\` to commit or \`clue restore\` to discard.`,
+				),
+			);
 			return;
 		}
 
 		case "lock": {
 			const locked = lockFilesReadOnly(getReadOnlyGuardedFiles(paths));
-			console.log(`🔒 已把 ${locked.length} 个记忆文件设为只读。`);
+			console.log(
+				t(
+					`🔒 已把 ${locked.length} 个记忆文件设为只读。`,
+					`🔒 Set ${locked.length} memory ${locked.length === 1 ? "file" : "files"} to read-only.`,
+				),
+			);
 			return;
 		}
 
@@ -1646,7 +1884,7 @@ async function main(): Promise<void> {
 			} else {
 				for (const c of checks) console.log(`${c.ok ? "✅" : "❌"} ${c.name}: ${c.detail}`);
 				if (adapters) {
-					console.log("\n🔌 Harness 接入：");
+					console.log(t("\n🔌 Harness 接入：", "\n🔌 Harness integrations:"));
 					for (const a of adapters) {
 						const icon = !a.detected ? "⚪" : a.wired && !a.warnings.includes("codex-hook-untrusted") ? "✅" : "⚠️";
 						console.log(`  ${icon} ${a.harness.padEnd(15)} ${a.detail}`);
@@ -1658,7 +1896,12 @@ async function main(): Promise<void> {
 		}
 
 		default:
-			fail(`未知命令：${cmd}。运行 \`clue help\` 查看用法。`);
+			fail(
+				t(
+					`未知命令：${cmd}。运行 \`clue help\` 查看用法。`,
+					`Unknown command: ${cmd}. Run \`clue help\` for usage.`,
+				),
+			);
 	}
 }
 

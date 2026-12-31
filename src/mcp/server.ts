@@ -36,6 +36,7 @@ import {
 	resolveProjectIdentity,
 	resolveScope,
 	searchMemories,
+	t,
 	unmatchedTerms,
 	setMemoryArchived,
 	skippedBriefSlots,
@@ -519,7 +520,13 @@ function parseOutputFormat(v: unknown): { ok: true; format: "text" | "json" } | 
 		const normalized = v.trim().toLowerCase();
 		if (normalized === "text" || normalized === "json") return { ok: true, format: normalized };
 	}
-	return { ok: false, message: `format 仅支持 "text" 或 "json"（收到：${String(v)}）。` };
+	return {
+		ok: false,
+		message: t(
+			`format 仅支持 "text" 或 "json"（收到：${String(v)}）。`,
+			`format supports only "text" or "json" (got ${String(v)}).`,
+		),
+	};
 }
 
 function asStrArray(v: unknown): string[] | undefined {
@@ -544,9 +551,24 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 	switch (name) {
 		case "memory_get": {
 			const rawIds = Array.isArray(args.ids) ? args.ids.map(Number).filter(n => Number.isInteger(n) && n > 0) : [];
-			if (rawIds.length === 0) return toolText("请提供有效的记忆编号数组 ids（例如 [12, 32]）。", true);
+			if (rawIds.length === 0) {
+				return toolText(
+					t(
+						"请提供有效的记忆编号数组 ids（例如 [12, 32]）。",
+						"Provide a valid array of memory IDs in ids (for example [12, 32]).",
+					),
+					true,
+				);
+			}
 			const rows = getMemoriesByIds(paths, rawIds, true, traceSession);
-			if (rows.length === 0) return toolText(`未找到编号 ${rawIds.map(id => `#${id}`).join(" ")} 对应的记忆。`);
+			if (rows.length === 0) {
+				return toolText(
+					t(
+						`未找到编号 ${rawIds.map(id => `#${id}`).join(" ")} 对应的记忆。`,
+						`No memory found for IDs ${rawIds.map(id => `#${id}`).join(" ")}.`,
+					),
+				);
+			}
 			return toolText(formatMemoryList(rows, listMemoryQuotes(paths)));
 		}
 
@@ -588,11 +610,17 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const projectLabel = projectKey
 				? `${projectKey}${identity.remoteKey ? ` (${identity.remoteKey})` : ""}`
 				: internalHostDir
-					? "unknown (MCP 进程未附带工作目录，请传 cwd 或 project)"
-					: "global";
+				? t(
+						"unknown (MCP 进程未附带工作目录，请传 cwd 或 project)",
+						"unknown (the MCP process was started without a workspace; pass cwd or project)",
+					)
+				: "global";
 			const out = [
 				`Project: ${projectLabel}`,
-				`Active: ${m.totalActive} (偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived})`,
+				t(
+					`Active: ${m.totalActive} (偏好 ${m.byKind.preference} · 决定 ${m.byKind.decision} · 踩坑 ${m.byKind.pitfall} · 置顶 ${m.pinned} · 归档 ${m.archived})`,
+					`Active: ${m.totalActive} (preferences ${m.byKind.preference} · decisions ${m.byKind.decision} · pitfalls ${m.byKind.pitfall} · pinned ${m.pinned} · archived ${m.archived})`,
+				),
 				`Pinned Budget: ${part.pinnedCharsUsed}/${config.limits.bootCoreChars} chars${part.pinnedOverflow > 0 ? ` (${part.pinnedOverflow} overflow)` : ""}`,
 				`Health: ${health.status}${health.reasons.length ? ` (${health.reasons.join("; ")})` : ""}`,
 				...(brief ? ["", "=== Brief ===", formatProjectBrief(brief)] : []),
@@ -605,7 +633,10 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 			const allProjects = asBool(args.allProjects);
 			if (internalHostDir && !projectKey && !allProjects) {
 				return toolText(
-					"当前 MCP 进程启动在插件目录，未附带工作区路径；请传 cwd（当前项目路径）或 project，或显式传 allProjects: true 进行跨项目检索。",
+					t(
+						"当前 MCP 进程启动在插件目录，未附带工作区路径；请传 cwd（当前项目路径）或 project，或显式传 allProjects: true 进行跨项目检索。",
+						"The MCP process started in a plugin directory without a workspace path; pass cwd (the project path) or project, or pass allProjects: true to search across projects.",
+					),
 					true,
 				);
 			}
@@ -630,7 +661,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 
 		case "memory_show": {
 			const sessionId = asStr(args.sessionId);
-			if (!sessionId) return toolText("memory_show 需要 sessionId。", true);
+			if (!sessionId) return toolText(t("memory_show 需要 sessionId。", "memory_show requires sessionId."), true);
 			const res = showCurrentSession(config, paths, {
 				idPrefix: sessionId,
 				project: projectKey ?? (internalHostDir ? "__global_only__" : null),
@@ -646,13 +677,26 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_remember": {
-			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能写入记忆。", true);
+			if (worker) {
+				return toolText(
+					t(
+						"当前是只读执行窗格（CLUE_ROLE=worker），不能写入记忆。",
+						"This is a read-only worker (CLUE_ROLE=worker) and cannot write memories.",
+					),
+					true,
+				);
+			}
 			const kind = asStr(args.kind)?.toLowerCase();
-			if (!isMemoryKind(kind)) return toolText("kind 必须是 preference | decision | pitfall。", true);
+			if (!isMemoryKind(kind)) {
+				return toolText(t("kind 必须是 preference | decision | pitfall。", "kind must be preference | decision | pitfall."), true);
+			}
 			const explicitScope = asStr(args.scope);
 			if (internalHostDir && kind !== "preference" && !explicitScope && !projectKey) {
 				return toolText(
-					"当前 MCP 进程启动在插件目录，未附带工作区路径；保存项目决定/踩坑请传 cwd（当前项目路径）或显式指定 scope（项目名或 \"global\"）。",
+					t(
+						"当前 MCP 进程启动在插件目录，未附带工作区路径；保存项目决定/踩坑请传 cwd（当前项目路径）或显式指定 scope（项目名或 \"global\"）。",
+						"The MCP process started in a plugin directory without a workspace path; to save a project decision or pitfall, pass cwd (the project path) or specify scope explicitly (project name or \"global\").",
+					),
 					true,
 				);
 			}
@@ -681,9 +725,17 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_update": {
-			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能修改记忆。", true);
+			if (worker) {
+				return toolText(
+					t(
+						"当前是只读执行窗格（CLUE_ROLE=worker），不能修改记忆。",
+						"This is a read-only worker (CLUE_ROLE=worker) and cannot modify memories.",
+					),
+					true,
+				);
+			}
 			const id = asNum(args.id);
-			if (!id || !Number.isInteger(id)) return toolText("memory_update 需要整数 id。", true);
+			if (!id || !Number.isInteger(id)) return toolText(t("memory_update 需要整数 id。", "memory_update requires an integer id."), true);
 			const kindRaw = asStr(args.kind)?.toLowerCase();
 			// Hardened security boundary: MCP callers can NEVER pass forcePin or alter pinned state.
 			const res = updateMemory(
@@ -711,9 +763,17 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_forget": {
-			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能修改记忆。", true);
+			if (worker) {
+				return toolText(
+					t(
+						"当前是只读执行窗格（CLUE_ROLE=worker），不能修改记忆。",
+						"This is a read-only worker (CLUE_ROLE=worker) and cannot modify memories.",
+					),
+					true,
+				);
+			}
 			const id = asNum(args.id);
-			if (!id || !Number.isInteger(id)) return toolText("memory_forget 需要整数 id。", true);
+			if (!id || !Number.isInteger(id)) return toolText(t("memory_forget 需要整数 id。", "memory_forget requires an integer id."), true);
 			const restore = asBool(args.restore);
 			const supersededBy = asNum(args.supersededBy);
 			// Hardened security boundary: MCP callers cannot archive pinned memories.
@@ -727,7 +787,15 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_brief": {
-			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能修改项目现状卡。", true);
+			if (worker) {
+				return toolText(
+					t(
+						"当前是只读执行窗格（CLUE_ROLE=worker），不能修改项目现状卡。",
+						"This is a read-only worker (CLUE_ROLE=worker) and cannot modify the project brief.",
+					),
+					true,
+				);
+			}
 			const res = updateProjectBrief(
 				config,
 				paths,
@@ -754,7 +822,15 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_undo": {
-			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能撤回记忆。", true);
+			if (worker) {
+				return toolText(
+					t(
+						"当前是只读执行窗格（CLUE_ROLE=worker），不能撤回记忆。",
+						"This is a read-only worker (CLUE_ROLE=worker) and cannot undo memories.",
+					),
+					true,
+				);
+			}
 			const opts = { guardedFiles: getReadOnlyGuardedFiles(paths), restoreReadOnly: config.readOnlyGuard };
 			const scope = asStr(args.scope)?.toLowerCase() ?? "last";
 			const sha = asStr(args.sha);
@@ -780,17 +856,46 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				}
 				return toolText(buildDreamPacket(config, paths, { full: asBool(args.full), ...workspace }));
 			}
-			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能执行记忆整理。", true);
+			if (worker) {
+				return toolText(
+					t(
+						"当前是只读执行窗格（CLUE_ROLE=worker），不能执行记忆整理。",
+						"This is a read-only worker (CLUE_ROLE=worker) and cannot tidy memories.",
+					),
+					true,
+				);
+			}
 			if (action === "mark_done") {
 				const leave = args.leave ?? [];
-				if (!isIdGroups(leave)) return toolText("leave 必须是编号分组，例如 [[12,34],[56,78]]。", true);
+				if (!isIdGroups(leave)) {
+					return toolText(
+						t(
+							"leave 必须是编号分组，例如 [[12,34],[56,78]]。",
+							"leave must be groups of IDs, for example [[12,34],[56,78]].",
+						),
+						true,
+					);
+				}
 				const meta = markDreamDone(paths, asStr(args.summary), leave);
-				return toolText(`已记录本次记忆体检完成时间：${meta.lastDreamAt}`);
+				return toolText(
+					t(
+						`已记录本次记忆体检完成时间：${meta.lastDreamAt}`,
+						`Recorded the memory review completion time: ${meta.lastDreamAt}`,
+					),
+				);
 			}
 			if (action === "apply") {
 				// A malformed selection must not fall through to applying the whole plan.
 				for (const key of ["indices", "operations"] as const) {
-					if (args[key] !== undefined && !(Array.isArray(args[key]) && args[key].length > 0)) return toolText(`${key} 必须是非空数组；要执行整套方案就不要传。`, true);
+					if (args[key] !== undefined && !(Array.isArray(args[key]) && args[key].length > 0)) {
+						return toolText(
+							t(
+								`${key} 必须是非空数组；要执行整套方案就不要传。`,
+								`${key} must be a non-empty array; omit it to apply the whole plan.`,
+							),
+							true,
+						);
+					}
 				}
 				const indices = args.indices === undefined ? undefined : (args.indices as unknown[]).map(Number);
 				const operations = args.operations as MemoryBatchOperation[] | undefined;
@@ -803,11 +908,25 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 				});
 				return toolText(res.message, !res.ok);
 			}
-			return toolText(`未知 dream action：${action}（可选：plan | apply | mark_done）。`, true);
+			return toolText(
+				t(
+					`未知 dream action：${action}（可选：plan | apply | mark_done）。`,
+					`Unknown dream action: ${action} (options: plan | apply | mark_done).`,
+				),
+				true,
+			);
 		}
 
 		case "memory_pack": {
-			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能导出迁移包。", true);
+			if (worker) {
+				return toolText(
+					t(
+						"当前是只读执行窗格（CLUE_ROLE=worker），不能导出迁移包。",
+						"This is a read-only worker (CLUE_ROLE=worker) and cannot export a bundle.",
+					),
+					true,
+				);
+			}
 			const res = packMemoryBundle(config, paths, {
 				outputPath: asStr(args.outputPath),
 				includeAllRecall: asBool(args.includeAllRecall),
@@ -818,9 +937,17 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		case "memory_unpack": {
-			if (worker) return toolText("当前是只读执行窗格（CLUE_ROLE=worker），不能导入迁移包。", true);
+			if (worker) {
+				return toolText(
+					t(
+						"当前是只读执行窗格（CLUE_ROLE=worker），不能导入迁移包。",
+						"This is a read-only worker (CLUE_ROLE=worker) and cannot import a bundle.",
+					),
+					true,
+				);
+			}
 			const bundlePath = asStr(args.bundlePath);
-			if (!bundlePath) return toolText("memory_unpack 需要提供 bundlePath。", true);
+			if (!bundlePath) return toolText(t("memory_unpack 需要提供 bundlePath。", "memory_unpack requires bundlePath."), true);
 			const res = unpackMemoryBundle(config, paths, bundlePath, {
 				invoker,
 				dryRun: asBool(args.dryRun),
@@ -830,7 +957,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 		}
 
 		default:
-			return toolText(`未知工具：${name}`, true);
+			return toolText(t(`未知工具：${name}`, `Unknown tool: ${name}`), true);
 	}
 }
 
@@ -883,7 +1010,13 @@ export function handleMcpRequest(req: JsonRpcRequest, ctx: McpRuntimeContext): J
 			return {
 				jsonrpc: "2.0",
 				id,
-				result: toolText(`工具执行失败：${err instanceof Error ? err.message : String(err)}`, true),
+				result: toolText(
+					t(
+						`工具执行失败：${err instanceof Error ? err.message : String(err)}`,
+						`Tool execution failed: ${err instanceof Error ? err.message : String(err)}`,
+					),
+					true,
+				),
 			};
 		}
 	}
