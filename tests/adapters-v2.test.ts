@@ -5,6 +5,7 @@ import {
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
@@ -993,6 +994,141 @@ describe("multi-host install and symmetric uninstall", () => {
 				expect(existsSync(join(external, "clue", "SKILL.md"))).toBe(true);
 				expect(readFileSync(join(external, "clue", "SKILL.md"), "utf8")).toBe("USER MANAGED SKILL\n");
 				expect(lstatSync(link).isSymbolicLink()).toBe(true);
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
+	test("prunes old config backups on unchanged installs while keeping dry-run read-only and unrelated entries intact", () => {
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"], () => {
+			const { root, cleanup } = tempDir("clue-v2-backup-prune-");
+			try {
+				const home = join(root, "home");
+				const memory = join(root, "memory");
+				const base = { target: "claude" as const, homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: "linux" };
+				expect(installHarnessAdapter({ ...base, mode: "native" }).ok).toBe(true);
+				const dir = join(home, ".claude");
+				const settings = join(dir, "settings.json");
+				const backup = (stamp: string) => join(dir, `settings.json.clue-bak-${stamp}`);
+				expect(existsSync(settings)).toBe(true);
+				for (let day = 1; day <= 5; day++) {
+					const path = backup(`2024-01-0${day}T00-00-00`);
+					if (day === 2) {
+						mkdirSync(path, { recursive: true });
+						writeFileSync(join(path, "nested.txt"), "old directory backup");
+					} else {
+						writeFileSync(path, `old backup ${day}`);
+					}
+				}
+				writeFileSync(join(dir, "settings.json.clue-bak-mine"), "keep me");
+				writeFileSync(join(dir, "settings.json.clue-bak-2024-01-03T00-00-00Z"), "wrong stamp");
+				writeFileSync(join(dir, "other.json.clue-bak-2024-01-02T00-00-00"), "other file");
+				const linkTarget = join(dir, "link-target");
+				writeFileSync(linkTarget, "target");
+				const symlinkBackup = backup("2024-01-03T00-00-01");
+				symlinkSync(linkTarget, symlinkBackup);
+
+				const unchanged = installHarnessAdapter({ ...base, mode: "native" });
+				expect(unchanged.ok).toBe(true);
+				expect(unchanged.changes.some(change => change.startsWith("backup ") || change.includes("清理"))).toBe(false);
+				expect(existsSync(backup("2024-01-01T00-00-00"))).toBe(true);
+				expect(existsSync(backup("2024-01-02T00-00-00"))).toBe(false);
+				expect(existsSync(backup("2024-01-03T00-00-00"))).toBe(false);
+				expect(existsSync(backup("2024-01-04T00-00-00"))).toBe(true);
+				expect(existsSync(backup("2024-01-05T00-00-00"))).toBe(true);
+				expect(existsSync(join(dir, "settings.json.clue-bak-mine"))).toBe(true);
+				expect(existsSync(join(dir, "settings.json.clue-bak-2024-01-03T00-00-00Z"))).toBe(true);
+				expect(existsSync(join(dir, "other.json.clue-bak-2024-01-02T00-00-00"))).toBe(true);
+				expect(lstatSync(symlinkBackup).isSymbolicLink()).toBe(true);
+				expect(existsSync(linkTarget)).toBe(true);
+				expect(unchanged.notes.join("\n")).toContain("清理了 2 份旧的配置备份");
+
+				const dryBackups: string[] = [];
+				for (let day = 1; day <= 5; day++) {
+					const path = backup(`2025-01-0${day}T00-00-00`);
+					writeFileSync(path, `dry backup ${day}`);
+					dryBackups.push(path);
+				}
+				const dry = installHarnessAdapter({ ...base, mode: "native", dryRun: true });
+				expect(dry.ok).toBe(true);
+				expect(dryBackups.every(path => existsSync(path))).toBe(true);
+				expect(dry.notes.join("\n")).not.toContain("清理了");
+			} finally {
+				cleanup();
+			}
+		});
+	});
+
+	test("prunes backups after uninstall and for both old and new extension filenames", () => {
+		withoutEnv(["XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"], () => {
+			const { root, cleanup } = tempDir("clue-v2-backup-uninstall-");
+			try {
+				const home = join(root, "home");
+				const memory = join(root, "memory");
+				const base = { target: "claude" as const, homeDir: home, clueHome: memory, clueBin: "/opt/bin/clue", platform: "linux" };
+				expect(installHarnessAdapter({ ...base, mode: "native" }).ok).toBe(true);
+				const dir = join(home, ".claude");
+				for (let day = 1; day <= 5; day++) {
+					writeFileSync(join(dir, `settings.json.clue-bak-2024-01-0${day}T00-00-00`), `old ${day}`);
+				}
+				const uninstalled = uninstallHarnessAdapter({ target: "claude", homeDir: home, clueHome: memory, platform: "linux" });
+				expect(uninstalled.ok).toBe(true);
+				const remaining = readdirSync(dir).filter(name => name.startsWith("settings.json.clue-bak-"));
+				expect(remaining).toHaveLength(3);
+				expect(existsSync(join(dir, "settings.json.clue-bak-2024-01-01T00-00-00"))).toBe(true);
+				expect(existsSync(join(dir, "settings.json.clue-bak-2024-01-02T00-00-00"))).toBe(false);
+				expect(existsSync(join(dir, "settings.json.clue-bak-2024-01-03T00-00-00"))).toBe(false);
+				expect(existsSync(join(dir, "settings.json.clue-bak-2024-01-04T00-00-00"))).toBe(false);
+				expect(existsSync(join(dir, "settings.json.clue-bak-2024-01-05T00-00-00"))).toBe(true);
+				expect(uninstalled.notes.join("\n")).toContain("清理了 3 份旧的配置备份");
+
+				const homeSource = join(root, "home-source");
+				const extDir = join(homeSource, ".omp", "agent", "extensions");
+				mkdirSync(extDir, { recursive: true });
+				const sourceBase = { target: "omp" as const, homeDir: homeSource, clueHome: join(root, "memory-source"), clueBin: "/opt/bin/clue", platform: "linux" };
+				expect(installHarnessAdapter({ ...sourceBase, mode: "native" }).ok).toBe(true);
+				for (const ext of ["clue-memory.ts", "clue-memory.js"]) {
+					for (let day = 1; day <= 5; day++) {
+						writeFileSync(join(extDir, `${ext}.clue-bak-2024-01-0${day}T00-00-00`), `old ${ext} ${day}`);
+					}
+				}
+				const sourceAgain = installHarnessAdapter({ ...sourceBase, mode: "native" });
+				expect(sourceAgain.ok).toBe(true);
+				for (const ext of ["clue-memory.ts", "clue-memory.js"]) {
+					const left = readdirSync(extDir).filter(name => name.startsWith(`${ext}.clue-bak-`));
+					expect(left).toHaveLength(3);
+					expect(left).toContain(`${ext}.clue-bak-2024-01-01T00-00-00`);
+				}
+				expect(sourceAgain.notes.join("\n")).toContain("清理了 3 份旧的配置备份");
+				expect(sourceAgain.notes.join("\n")).toContain("清理了 2 份旧的配置备份");
+
+				const homeCompiled = join(root, "home-compiled");
+				const compiledDir = join(homeCompiled, ".omp", "agent", "extensions");
+				mkdirSync(compiledDir, { recursive: true });
+				for (const ext of ["clue-memory.ts", "clue-memory.js"]) {
+					for (let day = 1; day <= 5; day++) {
+						writeFileSync(join(compiledDir, `${ext}.clue-bak-2024-01-0${day}T00-00-00`), `old ${ext} ${day}`);
+					}
+				}
+				const compiledInstall = installHarnessAdapter({
+					target: "omp",
+					mode: "native",
+					homeDir: homeCompiled,
+					clueHome: join(root, "memory-compiled"),
+					clueBin: "/opt/bin/clue",
+					platform: "linux",
+					compiled: true,
+					extensionContent: "// compiled extension\n",
+				});
+				expect(compiledInstall.ok).toBe(true);
+				expect(existsSync(join(compiledDir, "clue-memory.js"))).toBe(true);
+				for (const ext of ["clue-memory.ts", "clue-memory.js"]) {
+					const left = readdirSync(compiledDir).filter(name => name.startsWith(`${ext}.clue-bak-`));
+					expect(left).toHaveLength(3);
+					expect(left).toContain(`${ext}.clue-bak-2024-01-01T00-00-00`);
+				}
+				expect(compiledInstall.notes.join("\n")).toContain("清理了 2 份旧的配置备份");
 			} finally {
 				cleanup();
 			}

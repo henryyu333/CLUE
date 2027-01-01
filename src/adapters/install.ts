@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveClueHome } from "../core/config.ts";
 import { t } from "../core/i18n.ts";
@@ -190,6 +190,62 @@ function backupFile(filePath: string, dryRun: boolean): string | null {
 	return bak;
 }
 
+const BACKUP_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/;
+
+/** Keep the earliest backup and the two newest; symlinks and unrelated names are never touched. */
+function pruneOldBackups(targetPath: string, dryRun: boolean, notes: string[]): number {
+	if (dryRun || !targetPath) return 0;
+	const dir = dirname(targetPath);
+	if (!existsSync(dir)) return 0;
+	const prefix = `${basename(targetPath)}.clue-bak-`;
+	const entries = (() => {
+		try {
+			return readdirSync(dir, { withFileTypes: true });
+		} catch (error) {
+			notes.push(
+				t(
+					`无法读取配置备份目录 ${dir}（${error instanceof Error ? error.message : String(error)}）`,
+					`Could not read config backup directory ${dir} (${error instanceof Error ? error.message : String(error)})`,
+				),
+			);
+			return null;
+		}
+	})();
+	if (!entries) return 0;
+	const candidates: Array<{ full: string; stamp: string }> = [];
+	for (const entry of entries) {
+		if (!entry.name.startsWith(prefix)) continue;
+		const stamp = entry.name.slice(prefix.length);
+		if (!BACKUP_TIMESTAMP_RE.test(stamp)) continue;
+		const full = join(dir, entry.name);
+		try {
+			if (lstatSync(full).isSymbolicLink()) continue;
+		} catch {
+			continue;
+		}
+		candidates.push({ full, stamp });
+	}
+	if (candidates.length <= 3) return 0;
+	candidates.sort((a, b) => a.stamp.localeCompare(b.stamp));
+	let removed = 0;
+	for (let i = 1; i < candidates.length - 2; i++) {
+		const full = candidates[i]!.full;
+		try {
+			rmSync(full, { recursive: true, force: true });
+			removed++;
+		} catch (error) {
+			notes.push(
+				t(
+					`无法删除旧的配置备份 ${full}（${error instanceof Error ? error.message : String(error)}）`,
+					`Could not remove old config backup ${full} (${error instanceof Error ? error.message : String(error)})`,
+				),
+			);
+		}
+	}
+	if (removed > 0) notes.push(t(`清理了 ${removed} 份旧的配置备份`, `Removed ${removed} old config backups`));
+	return removed;
+}
+
 function copyTreeSync(src: string, dest: string): void {
 	mkdirSync(dest, { recursive: true });
 	for (const ent of readdirSync(src, { withFileTypes: true })) {
@@ -223,10 +279,11 @@ function findSymlinkAncestor(targetPath: string, stopAt: string): string | null 
 	return null;
 }
 
-function installSkillFile(destPath: string, homeDir: string, dryRun: boolean): string {
+function installSkillFile(destPath: string, homeDir: string, dryRun: boolean, notes: string[]): string {
 	// A skill file or any ancestor directory the user links elsewhere is user-managed: never write through it.
 	const linked = findSymlinkAncestor(destPath, homeDir);
 	if (linked) return `skip skill (symlinked, managed by you): ${linked}`;
+	pruneOldBackups(destPath, dryRun, notes);
 	if (!dryRun) {
 		mkdirSync(dirname(destPath), { recursive: true });
 		writeFileSync(destPath, SKILL_MD, "utf8");
@@ -350,6 +407,7 @@ function mergeJsonHooks(
 	path: string,
 	wanted: Array<{ event: string; command: string }>,
 	dryRun: boolean,
+	notes: string[],
 	extra?: (cfg: Record<string, unknown>) => void,
 ): string[] {
 	const changes: string[] = [];
@@ -386,9 +444,13 @@ function mergeJsonHooks(
 	}
 	extra?.(cfg);
 	const nextRaw = `${JSON.stringify(cfg, null, 2)}\n`;
-	if (prevRaw === nextRaw) return changes;
+	if (prevRaw === nextRaw) {
+		pruneOldBackups(path, dryRun, notes);
+		return changes;
+	}
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) {
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, nextRaw, "utf8");
@@ -411,13 +473,17 @@ function resolveUserConfigPath(raw: string, homeDir: string): string {
 	return resolve(expanded);
 }
 
-function writeManagedFile(path: string, content: string, dryRun: boolean, changes: string[]): boolean {
+function writeManagedFile(path: string, content: string, dryRun: boolean, changes: string[], notes: string[]): boolean {
 	const prev = existsSync(path) ? readFileSync(path, "utf8") : null;
-	if (prev === content) return false;
+	if (prev === content) {
+		pruneOldBackups(path, dryRun, notes);
+		return false;
+	}
 	if (prev !== null) {
 		const bak = backupFile(path, dryRun);
 		if (bak) changes.push(`backup ${bak}`);
 	}
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) {
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, content, "utf8");
@@ -427,13 +493,17 @@ function writeManagedFile(path: string, content: string, dryRun: boolean, change
 }
 
 function removeFileWithBackup(path: string, dryRun: boolean, changes: string[], notes: string[]): boolean {
-	if (!existsSync(path)) return false;
-	if (lstatSync(path).isSymbolicLink()) {
+	if (existsSync(path) && lstatSync(path).isSymbolicLink()) {
 		notes.push(`skip symlink: ${path}`);
+		return false;
+	}
+	if (!existsSync(path)) {
+		pruneOldBackups(path, dryRun, notes);
 		return false;
 	}
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) rmSync(path, { force: true });
 	changes.push(`remove ${path}`);
 	return true;
@@ -456,8 +526,9 @@ function mergeJsoncMcpServer(opts: {
 	args: string[];
 	envBase: Record<string, unknown>;
 	dryRun: boolean;
+	notes: string[];
 }): string[] {
-	const { path, rootPath, includeType, format, command, args, envBase, dryRun } = opts;
+	const { path, rootPath, includeType, format, command, args, envBase, dryRun, notes } = opts;
 	const changes: string[] = [];
 
 	const raw = existsSync(path) ? readFileSync(path, "utf8") : null;
@@ -494,13 +565,20 @@ function mergeJsoncMcpServer(opts: {
 			existing.args.length === args.length &&
 			existing.args.every((value, idx) => value === args[idx]);
 		const sameEnv = JSON.stringify(existing.env) === JSON.stringify(env);
-		if (sameType && sameFormat && sameCommand && sameArgs && sameEnv) return changes;
+		if (sameType && sameFormat && sameCommand && sameArgs && sameEnv) {
+			pruneOldBackups(path, dryRun, notes);
+			return changes;
+		}
 	}
 
 	const patched = patchJsoncObjectKey(raw, rootPath, "clue", desired);
-	if (!patched.changed) return changes;
+	if (!patched.changed) {
+		pruneOldBackups(path, dryRun, notes);
+		return changes;
+	}
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) {
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, patched.content, "utf8");
@@ -515,15 +593,20 @@ function mergeCodexTomlMcp(
 	args: string[],
 	dryRun: boolean,
 	clueHome: string,
+	notes: string[],
 	bootChannel: "hook" | "mcp" = "hook",
 ): string[] {
 	const changes: string[] = [];
 	const current = existsSync(path) ? readFileSync(path, "utf8") : "";
 	const env = { CLUE_HARNESS: "codex", CLUE_BOOT_CHANNEL: bootChannel, CLUE_HOME: clueHome };
 	const res = patchCodexTomlMcp(current, { command, args, env });
-	if (!res.changed) return changes;
+	if (!res.changed) {
+		pruneOldBackups(path, dryRun, notes);
+		return changes;
+	}
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) {
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, res.content, "utf8");
@@ -532,7 +615,7 @@ function mergeCodexTomlMcp(
 	return changes;
 }
 
-function mergeGooseYamlMcp(path: string, command: string, args: string[], dryRun: boolean, clueHome: string): string[] {
+function mergeGooseYamlMcp(path: string, command: string, args: string[], dryRun: boolean, clueHome: string, notes: string[]): string[] {
 	const changes: string[] = [];
 	const current = existsSync(path) ? readFileSync(path, "utf8") : "";
 	const env = {
@@ -541,10 +624,14 @@ function mergeGooseYamlMcp(path: string, command: string, args: string[], dryRun
 		CLUE_HOME: clueHome,
 	};
 	const res = patchGooseYamlMcp(current, { command, args, env });
-	if (!res.changed) return changes;
+	if (!res.changed) {
+		pruneOldBackups(path, dryRun, notes);
+		return changes;
+	}
 	const existed = current.trim().length > 0;
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) {
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, res.content, "utf8");
@@ -553,11 +640,18 @@ function mergeGooseYamlMcp(path: string, command: string, args: string[], dryRun
 	return changes;
 }
 
-function installSkillFiles(target: InstallTarget, homeDir: string, platform: string, dryRun: boolean, changes: string[]): void {
+function installSkillFiles(
+	target: InstallTarget,
+	homeDir: string,
+	platform: string,
+	dryRun: boolean,
+	changes: string[],
+	notes: string[],
+): void {
 	if (!usesGenericSkill(target)) return;
 	const spec = getAdapterSpec(target);
 	const dests = [...spec.hostSkillPaths(homeDir, platform), genericSkillPath(homeDir)];
-	for (const dest of dests) changes.push(installSkillFile(dest, homeDir, dryRun));
+	for (const dest of dests) changes.push(installSkillFile(dest, homeDir, dryRun, notes));
 }
 
 function installCliSkillFiles(
@@ -566,13 +660,14 @@ function installCliSkillFiles(
 	platform: string,
 	dryRun: boolean,
 	changes: string[],
+	notes: string[],
 ): void {
 	const dests = new Set<string>();
 	if (target) {
 		for (const dest of getAdapterSpec(target).hostSkillPaths(homeDir, platform)) dests.add(dest);
 	}
 	dests.add(genericSkillPath(homeDir));
-	for (const dest of dests) changes.push(installSkillFile(dest, homeDir, dryRun));
+	for (const dest of dests) changes.push(installSkillFile(dest, homeDir, dryRun, notes));
 }
 
 function compiledExtension(target: "pi" | "omp"): string {
@@ -621,13 +716,13 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 		if (target === "agy") {
 			const pluginDir = join(home, ".gemini", "config", "plugins", "clue");
 			removeFileWithBackup(join(pluginDir, "hooks.json"), dryRun, changes, notes);
-			removeJsoncClueKey(join(pluginDir, "mcp_config.json"), ["mcpServers"], dryRun, changes);
+			removeJsoncClueKey(join(pluginDir, "mcp_config.json"), ["mcpServers"], dryRun, changes, notes);
 		} else if (target === "claude") {
-			removeClueHooksFromFile(join(home, ".claude", "settings.json"), dryRun, changes);
-			removeJsoncClueKey(join(home, ".claude.json"), ["mcpServers"], dryRun, changes);
+			removeClueHooksFromFile(join(home, ".claude", "settings.json"), dryRun, changes, notes);
+			removeJsoncClueKey(join(home, ".claude.json"), ["mcpServers"], dryRun, changes, notes);
 		} else if (target === "codex") {
-			removeClueHooksFromFile(join(home, ".codex", "hooks.json"), dryRun, changes);
-			removeTomlClueSections(join(home, ".codex", "config.toml"), dryRun, changes);
+			removeClueHooksFromFile(join(home, ".codex", "hooks.json"), dryRun, changes, notes);
+			removeTomlClueSections(join(home, ".codex", "config.toml"), dryRun, changes, notes);
 		} else if (target === "hermes") {
 			const hermesCfg = join(home, ".hermes", "config.yaml");
 			const raw = existsSync(hermesCfg) ? readFileSync(hermesCfg, "utf8") : "";
@@ -642,19 +737,20 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 			}
 		} else if (spec.tier === "mcp-only") {
 			if (target === "goose") {
-				removeGooseYamlClue(spec.mcpConfigPath?.(home, platform) ?? join(home, ".config", "goose", "config.yaml"), dryRun, changes);
+				removeGooseYamlClue(spec.mcpConfigPath?.(home, platform) ?? join(home, ".config", "goose", "config.yaml"), dryRun, changes, notes);
 			} else {
 				removeJsoncClueKey(
 					spec.mcpConfigPath?.(home, platform) ?? "",
 					spec.mcpRootPath ?? ["mcpServers"],
 					dryRun,
 					changes,
+					notes,
 				);
 			}
 		} else if (spec.tier === "extension") {
 			removeGeneratedExtensionFiles(target as "omp" | "pi" | "opencode", home, dryRun, changes, notes);
 		}
-		installCliSkillFiles(target, home, platform, dryRun, changes);
+		installCliSkillFiles(target, home, platform, dryRun, changes, notes);
 		return {
 			ok: true,
 			target,
@@ -679,7 +775,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 		if (target === "agy") {
 			const pluginDir = join(home, ".gemini", "config", "plugins", "clue");
 			removeFileWithBackup(join(pluginDir, "hooks.json"), dryRun, changes, notes);
-			writeManagedFile(join(pluginDir, "plugin.json"), `${JSON.stringify({ name: "clue" }, null, 2)}\n`, dryRun, changes);
+			writeManagedFile(join(pluginDir, "plugin.json"), `${JSON.stringify({ name: "clue" }, null, 2)}\n`, dryRun, changes, notes);
 			const mcpContent = {
 				mcpServers: {
 					clue: {
@@ -689,9 +785,9 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 					},
 				},
 			};
-			writeManagedFile(join(pluginDir, "mcp_config.json"), `${JSON.stringify(mcpContent, null, 2)}\n`, dryRun, changes);
+			writeManagedFile(join(pluginDir, "mcp_config.json"), `${JSON.stringify(mcpContent, null, 2)}\n`, dryRun, changes, notes);
 		} else if (target === "claude") {
-			removeClueHooksFromFile(join(home, ".claude", "settings.json"), dryRun, changes);
+			removeClueHooksFromFile(join(home, ".claude", "settings.json"), dryRun, changes, notes);
 			changes.push(
 				...mergeJsoncMcpServer({
 					path: spec.mcpConfigPath?.(home, platform) ?? join(home, ".claude.json"),
@@ -702,10 +798,11 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 					args: selectedArgs,
 					envBase: mcpEnvBase(target, clueHome, "mcp"),
 					dryRun,
+					notes,
 				}),
 			);
 		} else if (target === "codex") {
-			removeClueHooksFromFile(join(home, ".codex", "hooks.json"), dryRun, changes);
+			removeClueHooksFromFile(join(home, ".codex", "hooks.json"), dryRun, changes, notes);
 			changes.push(
 				...mergeCodexTomlMcp(
 					spec.mcpConfigPath?.(home, platform) ?? join(home, ".codex", "config.toml"),
@@ -713,6 +810,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 					selectedArgs,
 					dryRun,
 					clueHome,
+					notes,
 					"mcp",
 				),
 			);
@@ -724,6 +822,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 					selectedArgs,
 					dryRun,
 					clueHome,
+					notes,
 				),
 			);
 		} else {
@@ -737,10 +836,11 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 					args: selectedArgs,
 					envBase: mcpEnvBase(target, clueHome, "mcp"),
 					dryRun,
+					notes,
 				}),
 			);
 		}
-		installSkillFiles(target, home, platform, dryRun, changes);
+		installSkillFiles(target, home, platform, dryRun, changes, notes);
 		return { ok: true, target, mode, changes, notes };
 	}
 
@@ -762,10 +862,10 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 				},
 			},
 		};
-		writeManagedFile(join(pluginDir, "plugin.json"), `${JSON.stringify({ name: "clue" }, null, 2)}\n`, dryRun, changes);
-		writeManagedFile(join(pluginDir, "hooks.json"), `${JSON.stringify(hooksContent, null, 2)}\n`, dryRun, changes);
-		writeManagedFile(join(pluginDir, "mcp_config.json"), `${JSON.stringify(mcpContent, null, 2)}\n`, dryRun, changes);
-		installSkillFiles(target, home, platform, dryRun, changes);
+		writeManagedFile(join(pluginDir, "plugin.json"), `${JSON.stringify({ name: "clue" }, null, 2)}\n`, dryRun, changes, notes);
+		writeManagedFile(join(pluginDir, "hooks.json"), `${JSON.stringify(hooksContent, null, 2)}\n`, dryRun, changes, notes);
+		writeManagedFile(join(pluginDir, "mcp_config.json"), `${JSON.stringify(mcpContent, null, 2)}\n`, dryRun, changes, notes);
+		installSkillFiles(target, home, platform, dryRun, changes, notes);
 		notes.push("Verify with `agy plugin list`.");
 	} else if (target === "claude") {
 		changes.push(
@@ -776,6 +876,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 					{ event: "UserPromptSubmit", command: withClueHome(`${hookCommand} hook prompt --harness claude`, clueHome, target, platform) },
 				],
 				dryRun,
+				notes,
 				cfg => {
 					if (cfg.autoMemoryEnabled === undefined) cfg.autoMemoryEnabled = false;
 				},
@@ -789,15 +890,17 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 				args: mcpArgs,
 				envBase: mcpEnvBase(target, clueHome, "hook"),
 				dryRun,
+				notes,
 			}),
 		);
-		installSkillFiles(target, home, platform, dryRun, changes);
+		installSkillFiles(target, home, platform, dryRun, changes, notes);
 	} else if (target === "codex") {
 		changes.push(
 			...mergeJsonHooks(
 				join(home, ".codex", "hooks.json"),
 				[{ event: "UserPromptSubmit", command: withClueHome(`${hookCommand} hook prompt --harness codex --with-boot`, clueHome, target, platform) }],
 				dryRun,
+				notes,
 			),
 			...mergeCodexTomlMcp(
 				spec.mcpConfigPath?.(home, platform) ?? join(home, ".codex", "config.toml"),
@@ -805,17 +908,18 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 				mcpArgs,
 				dryRun,
 				clueHome,
+				notes,
 				"hook",
 			),
 		);
-		installSkillFiles(target, home, platform, dryRun, changes);
+		installSkillFiles(target, home, platform, dryRun, changes, notes);
 	} else if (target === "hermes") {
-		installSkillFiles(target, home, platform, dryRun, changes);
 		manualRequired = true;
 		notes.push(
 			"Add to ~/.hermes/config.yaml (and remove any old `clue hook guard` pre_tool_call entry):",
 			`memory:\n  memory_enabled: false\n  user_profile_enabled: false\nhooks:\n  pre_llm_call:\n    - command: ${JSON.stringify(withClueHome(`${hookCommand} hook prompt --harness hermes --with-boot`, clueHome, target, platform))}\n      timeout: 5`,
 		);
+		installSkillFiles(target, home, platform, dryRun, changes, notes);
 	} else {
 		const extensionTarget = target === "omp" || target === "pi";
 		const extTarget = target as "omp" | "pi" | "opencode";
@@ -825,6 +929,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 			const legacy = join(dir, `${EXTENSION_FILE}.ts`);
 			const bak = backupFile(dest, dryRun);
 			if (bak) changes.push(`backup ${bak}`);
+			pruneOldBackups(dest, dryRun, notes);
 			if (!dryRun) {
 				mkdirSync(dir, { recursive: true });
 				const extension = (opts.extensionContent ?? compiledExtension(target === "pi" ? "pi" : "omp"))
@@ -838,6 +943,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 					changes.push(`remove generated source extension ${legacy}`);
 				}
 			}
+			pruneOldBackups(legacy, dryRun, notes);
 			changes.push(`write ${dest}`);
 			const legacyGenerated = existsSync(legacy) && readFileSync(legacy, "utf8").startsWith(GENERATED_HEADER);
 			const dupes = otherClueExtensions(dir, `${EXTENSION_FILE}.js`, legacyGenerated ? [legacy] : []);
@@ -868,6 +974,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 			const dest = join(specInfo.dir, specInfo.file);
 			const bak = backupFile(dest, dryRun);
 			if (bak) changes.push(`backup ${bak}`);
+			pruneOldBackups(dest, dryRun, notes);
 			if (!dryRun) {
 				mkdirSync(specInfo.dir, { recursive: true });
 				writeFileSync(dest, renderTemplate(specInfo.template, vars), "utf8");
@@ -883,6 +990,9 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 			}
 			changes.push(`write ${dest}`);
 			const generatedJs = join(specInfo.dir, `${EXTENSION_FILE}.js`);
+			if (generatedJs !== dest) pruneOldBackups(generatedJs, dryRun, notes);
+			const legacyTs = join(specInfo.dir, `${EXTENSION_FILE}.ts`);
+			if (legacyTs !== dest) pruneOldBackups(legacyTs, dryRun, notes);
 			const bundledGenerated = existsSync(generatedJs) && readFileSync(generatedJs, "utf8").startsWith(GENERATED_HEADER);
 			const dupes = otherClueExtensions(specInfo.dir, specInfo.file, bundledGenerated ? [generatedJs] : []);
 			if (dupes.length > 0) {
@@ -906,23 +1016,37 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 // ---------------------------------------------------------------------------
 // Symmetric surgical uninstall
 
-function removeJsoncClueKey(path: string, rootPath: readonly string[], dryRun: boolean, changes: string[]): boolean {
-	if (!path || !existsSync(path)) return false;
+function removeJsoncClueKey(path: string, rootPath: readonly string[], dryRun: boolean, changes: string[], notes: string[]): boolean {
+	if (!path) return false;
+	if (!existsSync(path)) {
+		pruneOldBackups(path, dryRun, notes);
+		return false;
+	}
 	const raw = readFileSync(path, "utf8");
 	const res = deleteJsoncObjectKey(raw, rootPath, "clue");
-	if (!res.changed) return false;
+	if (!res.changed) {
+		pruneOldBackups(path, dryRun, notes);
+		return false;
+	}
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) writeFileSync(path, res.content, "utf8");
 	changes.push(`remove clue MCP from ${path}`);
 	return true;
 }
 
-function removeClueHooksFromFile(path: string, dryRun: boolean, changes: string[]): boolean {
-	if (!existsSync(path)) return false;
+function removeClueHooksFromFile(path: string, dryRun: boolean, changes: string[], notes: string[]): boolean {
+	if (!existsSync(path)) {
+		pruneOldBackups(path, dryRun, notes);
+		return false;
+	}
 	const raw = readFileSync(path, "utf8");
 	const parsed = parseJsonc(raw);
-	if (!isRecord(parsed) || !isRecord(parsed.hooks)) return false;
+	if (!isRecord(parsed) || !isRecord(parsed.hooks)) {
+		pruneOldBackups(path, dryRun, notes);
+		return false;
+	}
 	const hooks = parsed.hooks;
 	let removed = 0;
 	for (const [event, value] of Object.entries(hooks)) {
@@ -944,33 +1068,51 @@ function removeClueHooksFromFile(path: string, dryRun: boolean, changes: string[
 		if (groups.length === 0) delete hooks[event];
 		else hooks[event] = groups;
 	}
-	if (removed === 0) return false;
+	if (removed === 0) {
+		pruneOldBackups(path, dryRun, notes);
+		return false;
+	}
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) writeFileSync(path, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
 	changes.push(`remove ${removed} clue hook entr${removed === 1 ? "y" : "ies"} from ${path}`);
 	return true;
 }
 
-function removeTomlClueSections(path: string, dryRun: boolean, changes: string[]): boolean {
-	if (!existsSync(path)) return false;
+function removeTomlClueSections(path: string, dryRun: boolean, changes: string[], notes: string[]): boolean {
+	if (!existsSync(path)) {
+		pruneOldBackups(path, dryRun, notes);
+		return false;
+	}
 	const raw = readFileSync(path, "utf8");
 	const res = deleteTomlTableSections(raw, ["mcp_servers.clue"]);
-	if (!res.changed) return false;
+	if (!res.changed) {
+		pruneOldBackups(path, dryRun, notes);
+		return false;
+	}
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) writeFileSync(path, res.content, "utf8");
 	changes.push(`remove clue MCP from ${path}`);
 	return true;
 }
 
-function removeGooseYamlClue(path: string, dryRun: boolean, changes: string[]): boolean {
-	if (!existsSync(path)) return false;
+function removeGooseYamlClue(path: string, dryRun: boolean, changes: string[], notes: string[]): boolean {
+	if (!existsSync(path)) {
+		pruneOldBackups(path, dryRun, notes);
+		return false;
+	}
 	const raw = readFileSync(path, "utf8");
 	const res = deleteGooseYamlMcp(raw);
-	if (!res.changed) return false;
+	if (!res.changed) {
+		pruneOldBackups(path, dryRun, notes);
+		return false;
+	}
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) writeFileSync(path, res.content, "utf8");
 	changes.push(`remove clue MCP from ${path}`);
 	return true;
@@ -987,7 +1129,10 @@ function removeGeneratedExtensionFiles(
 	const names = target === "opencode" ? [`${EXTENSION_FILE}.js`] : [`${EXTENSION_FILE}.ts`, `${EXTENSION_FILE}.js`];
 	for (const name of names) {
 		const full = join(dir, name);
-		if (!existsSync(full)) continue;
+		if (!existsSync(full)) {
+			pruneOldBackups(full, dryRun, notes);
+			continue;
+		}
 		if (lstatSync(full).isSymbolicLink()) {
 			notes.push(`skip symlink: ${full}`);
 			continue;
@@ -999,20 +1144,26 @@ function removeGeneratedExtensionFiles(
 		}
 		const bak = backupFile(full, dryRun);
 		if (bak) changes.push(`backup ${bak}`);
+		pruneOldBackups(full, dryRun, notes);
 		if (!dryRun) rmSync(full, { force: true });
 		changes.push(`remove generated extension ${full}`);
 	}
 }
 
 function removeSkillFile(path: string, homeDir: string, dryRun: boolean, changes: string[], notes: string[]): boolean {
-	if (!existsSync(path)) return false;
-	const linked = findSymlinkAncestor(path, homeDir);
-	if (linked) {
-		notes.push(`skip skill (symlinked, managed by you): ${linked}`);
+	if (existsSync(path)) {
+		const linked = findSymlinkAncestor(path, homeDir);
+		if (linked) {
+			notes.push(`skip skill (symlinked, managed by you): ${linked}`);
+			return false;
+		}
+	} else {
+		pruneOldBackups(path, dryRun, notes);
 		return false;
 	}
 	const bak = backupFile(path, dryRun);
 	if (bak) changes.push(`backup ${bak}`);
+	pruneOldBackups(path, dryRun, notes);
 	if (!dryRun) rmSync(path, { force: true });
 	changes.push(`remove skill ${path}`);
 	return true;
@@ -1154,13 +1305,14 @@ export function installCustomMcpAdapter(opts: CustomMcpInstallOptions): CustomMc
 				args,
 				envBase: { CLUE_BOOT_CHANNEL: "mcp", CLUE_HOME: clueHome },
 				dryRun,
+				notes,
 			}),
 		);
 	} catch (error) {
 		notes.push(error instanceof Error ? error.message : String(error));
 		return { ok: false, configPath, rootKey, mode, changes, notes };
 	}
-	changes.push(installSkillFile(genericSkillPath(home), home, dryRun));
+	changes.push(installSkillFile(genericSkillPath(home), home, dryRun, notes));
 	const inspected = inspectAdapterState(clueHome);
 	const existing = inspected.state.customMcp.find(
 		rec => normalizePathForCompare(rec.path) === normalizePathForCompare(configPath),
@@ -1206,7 +1358,7 @@ export function uninstallCustomMcpAdapter(opts: CustomMcpUninstallOptions): Cust
 		rec => normalizePathForCompare(rec.path) === normalizePathForCompare(configPath),
 	);
 	const rootKey = opts.rootKey?.trim() || existing?.rootKey || "mcpServers";
-	removeJsoncClueKey(configPath, [rootKey], dryRun, changes);
+	removeJsoncClueKey(configPath, [rootKey], dryRun, changes, notes);
 	const customMcp = inspected.state.customMcp.filter(
 		rec => normalizePathForCompare(rec.path) !== normalizePathForCompare(configPath),
 	);
@@ -1237,7 +1389,7 @@ export function installCliSkillOnly(opts: CliSkillOptions = {}): CliSkillResult 
 	const clueHome = resolveAdapterClueHome(opts.homeDir, opts.clueHome);
 	const changes: string[] = [];
 	const notes: string[] = [];
-	changes.push(installSkillFile(genericSkillPath(home), home, dryRun));
+	changes.push(installSkillFile(genericSkillPath(home), home, dryRun, notes));
 	const inspected = inspectAdapterState(clueHome);
 	if (inspected.state.cliSkillEnabled !== true) {
 		if (!dryRun) writeAdapterState(clueHome, { ...inspected.state, cliSkillEnabled: true });
@@ -1291,16 +1443,17 @@ export function uninstallHarnessAdapter(opts: UninstallOptions): UninstallResult
 			if (existsSync(pluginDir)) {
 				const bak = backupPath(pluginDir, dryRun);
 				if (bak) changes.push(`backup ${bak}`);
+				pruneOldBackups(pluginDir, dryRun, notes);
 				if (!dryRun) rmSync(pluginDir, { recursive: true, force: true });
 				changes.push(`remove ${pluginDir}`);
 			}
 		} else if (target === "claude") {
-			removeClueHooksFromFile(join(home, ".claude", "settings.json"), dryRun, changes);
-			removeJsoncClueKey(join(home, ".claude.json"), ["mcpServers"], dryRun, changes);
+			removeClueHooksFromFile(join(home, ".claude", "settings.json"), dryRun, changes, notes);
+			removeJsoncClueKey(join(home, ".claude.json"), ["mcpServers"], dryRun, changes, notes);
 			removeSkillFile(join(home, ".claude", "skills", "clue", "SKILL.md"), home, dryRun, changes, notes);
 		} else if (target === "codex") {
-			removeClueHooksFromFile(join(home, ".codex", "hooks.json"), dryRun, changes);
-			removeTomlClueSections(join(home, ".codex", "config.toml"), dryRun, changes);
+			removeClueHooksFromFile(join(home, ".codex", "hooks.json"), dryRun, changes, notes);
+			removeTomlClueSections(join(home, ".codex", "config.toml"), dryRun, changes, notes);
 			removeSkillFile(join(home, ".codex", "skills", "clue", "SKILL.md"), home, dryRun, changes, notes);
 		} else if (target === "hermes") {
 			const removedSkill = removeSkillFile(join(home, ".hermes", "skills", "clue", "SKILL.md"), home, dryRun, changes, notes);
@@ -1317,9 +1470,9 @@ export function uninstallHarnessAdapter(opts: UninstallOptions): UninstallResult
 		} else if (spec.tier === "mcp-only") {
 			const configPath = spec.mcpConfigPath?.(home, platform) ?? "";
 			if (target === "goose") {
-				removeGooseYamlClue(configPath, dryRun, changes);
+				removeGooseYamlClue(configPath, dryRun, changes, notes);
 			} else {
-				removeJsoncClueKey(configPath, spec.mcpRootPath ?? ["mcpServers"], dryRun, changes);
+				removeJsoncClueKey(configPath, spec.mcpRootPath ?? ["mcpServers"], dryRun, changes, notes);
 			}
 			for (const skillPath of spec.hostSkillPaths(home, platform)) {
 				removeSkillFile(skillPath, home, dryRun, changes, notes);
