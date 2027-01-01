@@ -1,0 +1,25 @@
+name: Idea / 提出想法
+description: Describe a problem you ran into. / 说说你遇到的问题。
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please read "What CLUE will not become" in [CONTRIBUTING.md](https://github.com/henryyu333/CLUE/blob/main/CONTRIBUTING.md#what-clue-will-not-become) first, and wait for a reply before writing code.
+
+        请先阅读 [CONTRIBUTING.md](https://github.com/henryyu333/CLUE/blob/main/CONTRIBUTING.md#what-clue-will-not-become) 里的 “What CLUE will not become”，得到回复后再写代码。
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem did you run into? / 你遇到了什么问题？
+      description: A real situation, in your own words. / 用自己的话写一个真实情况。
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What do you do about it today? / 你现在怎么处理？
+  - type: textarea
+    id: wish
+    attributes:
+      label: What would you like CLUE to do? / 你希望 CLUE 怎么做？

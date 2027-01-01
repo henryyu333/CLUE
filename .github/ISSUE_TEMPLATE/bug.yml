@@ -1,0 +1,45 @@
+name: Bug report / 报告问题
+description: Something in CLUE is broken or gives a wrong result. / CLUE 出错或结果不对。
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove private conversations, memories and paths before posting. English or Chinese are both fine.
+
+        发布前请删掉私人对话、记忆和路径。中英文都可以。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened? / 发生了什么？
+      description: What you did, what you expected, and what you saw. / 你做了什么、期望什么、实际看到什么。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: CLUE version / CLUE 版本
+      description: Run `clue version`. / 运行 `clue version`。
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System / 系统
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: tool
+    attributes:
+      label: AI tool / AI 工具
+      description: For example Claude Code or Codex, with its version. / 例如 Claude Code 或 Codex，以及版本。
