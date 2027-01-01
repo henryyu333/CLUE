@@ -5,7 +5,7 @@ import { gitExec } from "../core/git.ts";
 import { t } from "../core/i18n.ts";
 import { isWindowsDrivePath } from "../core/project.ts";
 import type { SqlDatabase } from "../core/sqlite.ts";
-import { normalizeCommitSubject } from "./commits.ts";
+import { COMMIT_RULES, normalizeCommitSubject } from "./commits.ts";
 import { openRecallDbForRead, withdrawnMessageIds } from "./db.ts";
 import { loadDispatchCheck } from "./dispatch.ts";
 import type { ObservedSession, ToolObservation } from "./observations.ts";
@@ -399,7 +399,11 @@ export function queryCommitHistory(
 			db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commit_records'").get() !== null;
 		const hasScanTable =
 			db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'commit_scan'").get() !== null;
-		const scanned = hasScanTable && db.query("SELECT 1 FROM commit_scan LIMIT 1").get() !== null;
+		const hasRulesColumn =
+			hasScanTable &&
+			(db.query("PRAGMA table_info(commit_scan)").all() as Array<{ name: string }>).some(column => column.name === "rules");
+		const scanned =
+			hasRulesColumn && db.query("SELECT 1 FROM commit_scan WHERE rules >= ? LIMIT 1").get(COMMIT_RULES) !== null;
 		if (!hasRecords || !scanned) warnings.push(backfillNote());
 		if (!hasRecords) {
 			warnings.push(...deferredWarnings);

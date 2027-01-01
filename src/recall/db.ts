@@ -14,6 +14,7 @@ import type { ToolEventRow } from "./tool-records.ts";
  * - v5 (current): adds `tool_events` + `session_roles`, and rejects session writes from older clue builds
  */
 export const RECALL_SCHEMA_VERSION = 5;
+export { COMMIT_RULES } from "./commits.ts";
 
 const SOURCE_KEY_PREFIX = `v${RECALL_SCHEMA_VERSION}|`;
 
@@ -365,24 +366,29 @@ export function withdrawnMessageIds(db: SqlDatabase, sessionId?: string): Set<nu
 /**
  * Commit records already extracted from tool calls. Like `withdrawn_messages`, this stays a side table so
  * hosts running an older clue keep writing the main schema. `commit_scan` gets a row once old transcripts
- * have been checked for commits.
+ * have been checked for commits; `rules` defaults to 1 so older hosts can still insert only `finished_at`.
  */
 function ensureCommitTables(db: SqlDatabase): void {
-	if (hasTable(db, "commit_records") && hasTable(db, "commit_scan")) return;
-	db.exec(`
-		CREATE TABLE IF NOT EXISTS commit_records (
-			id INTEGER PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			seq INTEGER NOT NULL,
-			ts TEXT NOT NULL,
-			sha TEXT,
-			subject TEXT NOT NULL
-		);
-		CREATE INDEX IF NOT EXISTS idx_commit_records_session ON commit_records(session_id);
-		CREATE INDEX IF NOT EXISTS idx_commit_records_sha ON commit_records(sha) WHERE sha IS NOT NULL;
-		CREATE INDEX IF NOT EXISTS idx_commit_records_subject ON commit_records(subject);
-		CREATE TABLE IF NOT EXISTS commit_scan (finished_at TEXT NOT NULL);
-	`);
+	if (!hasTable(db, "commit_records")) {
+		db.exec(`
+			CREATE TABLE IF NOT EXISTS commit_records (
+				id INTEGER PRIMARY KEY,
+				session_id TEXT NOT NULL,
+				seq INTEGER NOT NULL,
+				ts TEXT NOT NULL,
+				sha TEXT,
+				subject TEXT NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_commit_records_session ON commit_records(session_id);
+			CREATE INDEX IF NOT EXISTS idx_commit_records_sha ON commit_records(sha) WHERE sha IS NOT NULL;
+			CREATE INDEX IF NOT EXISTS idx_commit_records_subject ON commit_records(subject);
+		`);
+	}
+	if (!hasTable(db, "commit_scan")) {
+		db.exec("CREATE TABLE IF NOT EXISTS commit_scan (finished_at TEXT NOT NULL, rules INTEGER NOT NULL DEFAULT 1);");
+	} else if (!hasColumn(db, "commit_scan", "rules")) {
+		db.exec("ALTER TABLE commit_scan ADD COLUMN rules INTEGER NOT NULL DEFAULT 1;");
+	}
 }
 
 function hasTable(db: SqlDatabase, name: string): boolean {

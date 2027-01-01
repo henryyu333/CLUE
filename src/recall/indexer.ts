@@ -17,7 +17,7 @@ import {
 	replaceToolEvents,
 	stampSourceKey,
 } from "./db.ts";
-import type { CommitRow } from "./commits.ts";
+import { COMMIT_RULES, type CommitRow } from "./commits.ts";
 import { getRecallParsers } from "./parsers.ts";
 import { cleanMessageText, extractAgyUserText, makeAnchorExcerpt } from "./parsers/common.ts";
 import type { TranscriptTail } from "./parsers/pi-transcript.ts";
@@ -298,7 +298,8 @@ export function indexRecallSessions(
 			};
 
 			const needWithdrawnBackfill = options.backfill === true && db.query("SELECT 1 FROM withdrawn_scan").get() === null;
-			const needCommitBackfill = options.backfill === true && db.query("SELECT 1 FROM commit_scan").get() === null;
+			const needCommitBackfill =
+				options.backfill === true && db.query("SELECT 1 FROM commit_scan WHERE rules >= ? LIMIT 1").get(COMMIT_RULES) === null;
 			const fullWrittenSources = new Set<string>();
 			const failedSources = new Set<string>();
 			const discoveredUnits = new Map<HarnessLogParser, SourceUnit[]>();
@@ -438,7 +439,9 @@ export function indexRecallSessions(
 			}
 
 			if (needWithdrawnBackfill && !options.harness) db.query("INSERT INTO withdrawn_scan (finished_at) VALUES (?)").run(new Date().toISOString());
-			if (needCommitBackfill && !options.harness) db.query("INSERT INTO commit_scan (finished_at) VALUES (?)").run(new Date().toISOString());
+			if (needCommitBackfill && !options.harness) {
+				db.query("INSERT INTO commit_scan (finished_at, rules) VALUES (?, ?)").run(new Date().toISOString(), COMMIT_RULES);
+			}
 
 			if (indexedSessions >= COMPACT_EVERY_SESSIONS) db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES ('optimize')");
 

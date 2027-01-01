@@ -234,6 +234,51 @@ describe("extractCommits", () => {
 		]);
 	});
 
+	test("parses bundled short options and stdin heredocs, and ignores unsupported forms", () => {
+		const rows = extractCommits([
+			rawCall({ seq: 1, command: 'git commit -qm "quiet title"' }),
+			rawCall({ seq: 2, command: 'git commit -qam "quiet all title"' }),
+			rawCall({ seq: 3, command: "git commit -amx" }),
+			rawCall({ seq: 4, command: 'git commit -qm"x"' }),
+			rawCall({ seq: 5, command: 'git commit -m="equals title"' }),
+			rawCall({ seq: 6, command: 'git commit -am="am equals title"' }),
+			rawCall({ seq: 7, command: 'git commit --message="long equals title"' }),
+			rawCall({ seq: 8, command: "git commit -F - <<EOF\nFile title\n\nBody line\nEOF\n" }),
+			rawCall({ seq: 9, command: "git commit -F- <<'EOF'\nQuoted delimiter title\nEOF\n" }),
+			rawCall({ seq: 10, command: 'git commit -qF - <<"EOF"\nDouble quoted delimiter title\nEOF\n' }),
+			rawCall({ seq: 11, command: "git commit --file - <<-EOF\n\tTabbed title\n\tEOF\n" }),
+			rawCall({ seq: 12, command: "git commit --file=- <<EOF\n\n\nFirst non-empty after blanks\nEOF\n" }),
+			rawCall({ seq: 13, command: "git commit -Sm" }),
+			rawCall({ seq: 14, command: "git commit -uno" }),
+			rawCall({ seq: 15, command: "git commit -C HEAD" }),
+			rawCall({ seq: 16, command: "git commit -qF file" }),
+			rawCall({ seq: 17, command: "git commit -F file <<EOF\nUnused body\nEOF\n" }),
+			rawCall({ seq: 18, command: 'git commit -F - <<< "Here string title"' }),
+			rawCall({ seq: 19, command: "git commit -F - <<EOF\nEOF\n" }),
+			rawCall({ seq: 20, command: "bash <<'EOF'\ngit commit -m \"Inside bash heredoc\"\nEOF\n" }),
+			rawCall({
+				seq: 21,
+				command: "git commit -F - <<EOF\nReal file title\ngit commit -m \"Fake nested title\"\nEOF\n",
+			}),
+		]);
+		expect(rows.map(row => [row.seq, row.subject])).toEqual([
+			[1, "quiet title"],
+			[2, "quiet all title"],
+			[3, "x"],
+			[4, "x"],
+			[5, "equals title"],
+			[6, "am equals title"],
+			[7, "long equals title"],
+			[8, "File title"],
+			[9, "Quoted delimiter title"],
+			[10, "Double quoted delimiter title"],
+			[11, "Tabbed title"],
+			[12, "First non-empty after blanks"],
+			[20, "Inside bash heredoc"],
+			[21, "Real file title"],
+		]);
+	});
+
 	test("redacts secrets, drops fully redacted sha-less titles, and normalizes titles for matching", () => {
 		const token = `ghp_${"a".repeat(36)}`;
 		const rows = extractCommits([
@@ -793,6 +838,91 @@ describe("commit history indexing lifecycle", () => {
 			expect(readFileSync(path).length).toBeGreaterThan(0);
 		} finally {
 			check.close();
+		}
+	});
+
+	test("re-runs legacy backfill once for new rules, keeps deleted-log commits, and migrates commit_scan.rules", () => {
+		const repo = join(root, "workspace", "alpha");
+		initRepo(repo);
+		const firstSha = commitRepo(repo, "Old rules commit", "2026-12-20T10:00:00Z");
+		const keptSha = commitRepo(repo, "Deleted log commit", "2026-12-20T10:05:00Z");
+		const quietLog = writeOmpLog("legacy-rules", repo, [
+			{
+				ask: "Commit quietly with bundled options",
+				ts: "2026-12-20T10:05:00.000Z",
+				calls: [{ args: { command: 'git commit -qam "Recovered quiet commit"' }, output: "" }],
+			},
+		]);
+		const deletedLog = writeOmpLog("deleted-commit-log", repo, [
+			{
+				ask: "Commit before the log is deleted",
+				ts: "2026-12-20T10:00:00.000Z",
+				calls: [{ args: { command: 'git commit -m "Deleted log commit"' }, output: `[main ${keptSha.slice(0, 7)}] Deleted log commit\n` }],
+			},
+		]);
+		const db = join(root, "recall.db");
+		indexRecallSessions(db, { homeDir: root, backfill: true });
+		rmSync(deletedLog);
+		// Simulate an index backfilled by old rules: legacy scan table without `rules`, missing quiet commit, kept deleted-log commit.
+		const raw = new Database(db);
+		try {
+			raw.exec("DROP TABLE commit_scan; CREATE TABLE commit_scan (finished_at TEXT NOT NULL); INSERT INTO commit_scan (finished_at) VALUES ('2026-12-20T10:10:00.000Z');");
+			raw.exec("DROP TABLE commit_records; CREATE TABLE commit_records (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, ts TEXT NOT NULL, sha TEXT, subject TEXT NOT NULL);");
+			raw.query("INSERT INTO commit_records (session_id, seq, ts, sha, subject) VALUES ('omp:deleted-commit-log', 1, '2026-12-20T10:00:00.000Z', ?, 'Deleted log commit')")
+				.run(keptSha.slice(0, 7));
+		} finally {
+			raw.close();
+		}
+		const warnings: string[] = [];
+		const before = queryCommitHistory(db, firstSha, repo, { project: "alpha" }, warnings);
+		expect(before.total).toBe(0);
+		expect(warnings).toContain("以前的会话还没有补录提交记录；运行一次 clue index 即可。");
+		const stillNoRules = new Database(db, { readonly: true });
+		try {
+			const cols = stillNoRules.query("PRAGMA table_info(commit_scan)").all() as Array<{ name: string }>;
+			expect(cols.some(column => column.name === "rules")).toBe(false);
+		} finally {
+			stillNoRules.close();
+		}
+
+		indexRecallSessions(db, { homeDir: root, backfill: true });
+		const afterSecond = new Database(db, { readonly: true });
+		try {
+			const scanRows = afterSecond.query("SELECT finished_at, rules FROM commit_scan ORDER BY rowid").all() as Array<{ rules: number }>;
+			expect(scanRows.map(row => row.rules)).toEqual([1, 2]);
+			expect(afterSecond.query("SELECT session_id, sha, subject FROM commit_records ORDER BY id").all()).toEqual([
+				{ session_id: "omp:deleted-commit-log", sha: keptSha.slice(0, 7), subject: "Deleted log commit" },
+				{ session_id: "omp:legacy-rules", sha: null, subject: "Recovered quiet commit" },
+			]);
+		} finally {
+			afterSecond.close();
+		}
+
+		// A third run does not read the log again even if it changed in place with the same size and mtime.
+		const keptStat = statSync(quietLog);
+		const original = readFileSync(quietLog, "utf8");
+		writeFileSync(quietLog, original.replace("Recovered quiet commit", "Altered!! quiet commit"), "utf8");
+		const restoredMtime = new Date(Math.floor(keptStat.mtimeMs));
+		utimesSync(quietLog, restoredMtime, restoredMtime);
+		const third = indexRecallSessions(db, { homeDir: root, backfill: true });
+		expect(third.warnings).toEqual([]);
+		const afterThird = new Database(db, { readonly: true });
+		try {
+			expect(afterThird.query("SELECT session_id, sha, subject FROM commit_records ORDER BY id").all()).toEqual([
+				{ session_id: "omp:deleted-commit-log", sha: keptSha.slice(0, 7), subject: "Deleted log commit" },
+				{ session_id: "omp:legacy-rules", sha: null, subject: "Recovered quiet commit" },
+			]);
+			expect(afterThird.query("SELECT COUNT(*) AS n FROM commit_scan WHERE rules >= 2").get()).toEqual({ n: 1 });
+		} finally {
+			afterThird.close();
+		}
+		// An older clue inserting only `finished_at` keeps working on the upgraded table.
+		const oldWriter = new Database(db);
+		try {
+			oldWriter.query("INSERT INTO commit_scan (finished_at) VALUES (?)").run("2026-12-20T11:00:00.000Z");
+			expect(oldWriter.query("SELECT rules FROM commit_scan WHERE finished_at = '2026-12-20T11:00:00.000Z'").get()).toEqual({ rules: 1 });
+		} finally {
+			oldWriter.close();
 		}
 	});
 });
