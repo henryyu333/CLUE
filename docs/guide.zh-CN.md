@@ -129,7 +129,7 @@ clue source <编号>            # 查看这条记忆是在哪次对话里写下�
 | `clue.config.json` | 私有配置（含 `language`、自定义同义词、工作树后缀、`ruleFiles`、`recall.customSources`、`recall.dispatchedMarkers`） | 否 |
 | `CORE.md` | 运行 `clue digest` 时按需生成的只读摘要 | 否 |
 
-- `clue pack` / `clue unpack` 用于换机迁移，默认只打包记忆及其引用的关键对话原话，不夹带无关杂聊，并支持整包逻辑撤回。
+- `clue pack` / `clue unpack` 用于换机迁移，默认只打包记忆及其引用的关键对话原话，不夹带无关杂聊，并支持整包逻辑撤回。加上 `--include-all-recall` 会带上全部历史对话，以及文件修改、报错和提交记录，在新电脑上照样能按文件、报错和提交查对话。迁移前先把两台电脑升级到同一版本。
 - 环境变量 `CLUE_ROLE=worker` 强制只读；`CLUE_MODE=clean` 关闭注入用于纯净测试；`CLUE_MODE=core-only` 仅注入全局置顶核心。
 
 ## 平台说明
