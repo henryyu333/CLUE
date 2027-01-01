@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveClueHome } from "../core/config.ts";
-import { t } from "../core/i18n.ts";
+import { plural, t } from "../core/i18n.ts";
 import { normalizePathForCompare } from "../core/project.ts";
 import {
 	deleteGooseYamlMcp,
@@ -242,7 +242,10 @@ function pruneOldBackups(targetPath: string, dryRun: boolean, notes: string[]): 
 			);
 		}
 	}
-	if (removed > 0) notes.push(t(`清理了 ${removed} 份旧的配置备份`, `Removed ${removed} old config backups`));
+	if (removed > 0) {
+		const name = basename(targetPath);
+		notes.push(t(`清理了 ${removed} 份旧的配置备份：${name}`, `Removed ${removed} old config ${plural(removed, "backup", "backups")}: ${name}`));
+	}
 	return removed;
 }
 
