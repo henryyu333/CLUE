@@ -92,12 +92,14 @@ interface JsonSchema {
 	required?: string[];
 	items?: JsonSchema;
 	enum?: readonly string[];
+	description?: string;
 }
 
 interface SchemaNode {
 	schema: JsonSchema;
 	isOptional: boolean;
 	optional(): SchemaNode;
+	describe(description: string): SchemaNode;
 }
 
 interface SchemaBuilder {
@@ -114,6 +116,7 @@ function jsonSchemaBuilder(): SchemaBuilder {
 		schema,
 		isOptional: optional,
 		optional: () => node(schema, true),
+		describe: (description: string) => node({ ...schema, description }, optional),
 	});
 	const scalar = (type: "string" | "number" | "boolean") => () => node({ type });
 	return {
@@ -133,6 +136,11 @@ function jsonSchemaBuilder(): SchemaBuilder {
 			return node({ type: "object", properties, ...(required.length > 0 ? { required } : {}) });
 		},
 	};
+}
+
+function withDescription(node: unknown, description: string): unknown {
+	const describable = node as { describe?: (text: string) => unknown } | null;
+	return describable && typeof describable.describe === "function" ? describable.describe(description) : node;
 }
 
 function withClueBlock(base: unknown, block: string): string | string[] | undefined {
@@ -874,10 +882,10 @@ export default function clueMemory(pi: HostApi) {
 		approval: "allow",
 		parameters: z.object({
 			outputPath: z.string().optional(),
-			includeAllRecall: z
-				.boolean()
-				.optional()
-				.describe("Include all conversations plus their file changes, errors and commit records (default: only memories and the conversations they reference)"),
+			includeAllRecall: withDescription(
+				z.boolean().optional(),
+				"Include all conversations plus their file changes, errors and commit records (default: only memories and the conversations they reference)",
+			),
 			includeConfig: z.boolean().optional(),
 		}),
 		async execute(
