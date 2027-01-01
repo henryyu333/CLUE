@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { DEFAULT_WORKSPACE_ROOTS, DEFAULT_WORKTREE_SUFFIXES } from "../../core/config.ts";
 import {
 	disambiguateNonGitProjectKey,
+	findRemovedWorktreeRepo,
 	isHarnessInternalDir,
 	isSameOrSubPath,
 	isWindowsDrivePath,
@@ -240,6 +241,13 @@ export function deriveProjectFromPath(
 		for (const r of rootNames) {
 			const rootPath = isWinForeign || isWindowsDrivePath(home) ? `${home.replaceAll("\\", "/").replace(/\/+$/, "")}/${r}` : join(home, r);
 			if (normResolved === normalizePathForCompare(rootPath)) return finish("global");
+		}
+		if (!isWinForeign && !existsSync(resolved)) {
+			const repo = findRemovedWorktreeRepo(resolved, workspaceRoots, home);
+			if (repo) {
+				const key = deriveProjectFromPath(repo, worktreeSuffixes, workspaceRoots, projectAliases, projectCache, homeDir);
+				if (key !== "global") return finish(key);
+			}
 		}
 		// Unify indexing with live query resolution whenever the directory still exists on disk.
 		if (!isWinForeign && existsSync(resolved)) {

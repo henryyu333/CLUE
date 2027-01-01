@@ -256,6 +256,43 @@ export function resolveProjectKey(
 }
 
 /**
+ * Find the primary repository of a removed hyphenated worktree directory using only the filesystem.
+ * Walks up through missing directories, trying hyphen-truncated sibling names (longest first) that hold `.git`.
+ */
+export function findRemovedWorktreeRepo(
+	dir: string,
+	workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS,
+	homeDir = homedir(),
+): string | null {
+	const resolved = resolveMaybeWindows(dir);
+	if (existsSync(resolved)) return null;
+	const home = resolveMaybeWindows(homeDir);
+	const normHome = normalizePathForCompare(home);
+	const rootNames = new Set(workspaceRoots.map(r => r.toLowerCase()));
+	let current = resolved;
+	for (;;) {
+		if (existsSync(current)) return null;
+		const parent = dirname(current);
+		if (parent === current) return null;
+		const name = basename(current);
+		let dash = name.lastIndexOf("-");
+		while (dash > 0 && dash < name.length - 1) {
+			const prefixOrig = name.slice(0, dash);
+			const tried = new Set<string>([prefixOrig, prefixOrig.toLowerCase()]);
+			for (const candidateName of tried) {
+				const candidate = join(parent, candidateName);
+				if (!existsSync(join(candidate, ".git"))) continue;
+				if (normalizePathForCompare(candidate) === normHome) continue;
+				if (rootNames.has(basename(candidate).toLowerCase())) continue;
+				return candidate;
+			}
+			dash = name.lastIndexOf("-", dash - 1);
+		}
+		current = parent;
+	}
+}
+
+/**
  * Detect a relative marker file (e.g. "docs/STATUS.md") in cwd or its primary git worktree root.
  * Returns { file, dir } if found, otherwise null.
  */

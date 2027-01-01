@@ -1,10 +1,13 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { findRemovedWorktreeRepo } from "../src/core/project.ts";
 import {
 	RECALL_SCHEMA_VERSION,
+	deriveProjectFromPath,
 	getRecallSources,
 	getRecentProjectSessionAnchors,
 	identifyPrompt,
@@ -480,5 +483,218 @@ describe("cross-harness recall & redaction", () => {
 		const hits = recallSessions(recallDb, { query: "worktree_unify_sentinel", project: "demo-app" });
 		expect(hits).toHaveLength(1);
 		expect(hits[0]!.project).toBe("demo-app");
+	});
+});
+
+describe("removed git worktrees", () => {
+	const gitEnv = {
+		...process.env,
+		GIT_AUTHOR_NAME: "clue-test",
+		GIT_AUTHOR_EMAIL: "clue-test@local",
+		GIT_COMMITTER_NAME: "clue-test",
+		GIT_COMMITTER_EMAIL: "clue-test@local",
+	};
+
+	function git(repo: string, args: string[]): string {
+		return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", env: gitEnv }).trim();
+	}
+
+	function initRepo(repo: string): void {
+		mkdirSync(repo, { recursive: true });
+		execFileSync("git", ["init", "-q", "-b", "main", repo], { stdio: "ignore", env: gitEnv });
+		writeFileSync(join(repo, "note.txt"), "initial\n");
+		execFileSync("git", ["-C", repo, "add", "-A"], { stdio: "ignore", env: gitEnv });
+		execFileSync("git", ["-C", repo, "commit", "-q", "-m", "Initial"], { stdio: "ignore", env: gitEnv });
+	}
+
+	function writeLog(id: string, cwd: string, text: string, withCommit = false): void {
+		const lines: unknown[] = [
+			{ type: "session", id, cwd, timestamp: "2026-12-21T09:55:00.000Z" },
+			{ type: "message", timestamp: "2026-12-21T10:00:00.000Z", message: { role: "user", content: text } },
+		];
+		if (withCommit) {
+			const calls = [
+				{ id: `${id}-call-1`, name: "bash", args: { command: 'git commit -m "Worktree commit"' }, output: "done" },
+				{ id: `${id}-call-2`, name: "write", args: { path: "src/app.ts" }, output: "ok" },
+			];
+			for (const call of calls) {
+				lines.push({
+					type: "message",
+					timestamp: "2026-12-21T10:00:01.000Z",
+					message: {
+						role: "assistant",
+						content: [{ type: "toolCall", id: call.id, name: call.name, arguments: call.args }],
+					},
+				});
+				lines.push({
+					type: "message",
+					timestamp: "2026-12-21T10:00:01.000Z",
+					message: { role: "toolResult", toolCallId: call.id, isError: false, content: [{ type: "text", text: call.output }] },
+				});
+			}
+		}
+		const path = join(fakeHome, ".omp", "agent", "sessions", "sample", `2026-12-21T09-55-00-000Z_${id}.jsonl`);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`, "utf8");
+	}
+
+	function snapshot(dbPath: string) {
+		const db = new Database(dbPath, { readonly: true });
+		try {
+			return {
+				sessions: db.query("SELECT * FROM sessions ORDER BY id").all() as Array<Record<string, unknown>>,
+				messages: db.query("SELECT * FROM messages ORDER BY id").all(),
+				chunks: db.query("SELECT * FROM message_chunks ORDER BY id").all(),
+				tools: db.query("SELECT * FROM tool_events ORDER BY id").all(),
+				commits: db.query("SELECT * FROM commit_records ORDER BY id").all(),
+			};
+		} finally {
+			db.close();
+		}
+	}
+
+	test("resolves deleted worktree sessions and subdirectories to the main repo and corrects old names", () => {
+		const parent = join(fakeHome, "parent");
+		const repo = join(parent, "app");
+		initRepo(repo);
+		const wtRoot = join(parent, "app-s5");
+		const wtSuffix = join(parent, "app-s5-fix");
+		git(repo, ["worktree", "add", "-q", "--detach", wtRoot]);
+		git(repo, ["worktree", "add", "-q", "--detach", wtSuffix]);
+		mkdirSync(join(wtRoot, "src", "deep"), { recursive: true });
+
+		writeLog("wt-root", wtRoot, "oldworktreemarker root", true);
+		writeLog("wt-second", wtSuffix, "secondworktreemarker", false);
+		indexRecallSessions(recallDb, { homeDir: fakeHome, backfill: true });
+
+		const raw = new Database(recallDb);
+		try {
+			raw.exec("UPDATE sessions SET project = 'parent/app' WHERE id = 'omp:wt-root'");
+			raw.exec("UPDATE sessions SET project = 'parent/app-s5' WHERE id = 'omp:wt-second'");
+		} finally {
+			raw.close();
+		}
+		rmSync(wtRoot, { recursive: true, force: true });
+		rmSync(wtSuffix, { recursive: true, force: true });
+
+		expect(findRemovedWorktreeRepo(wtRoot, undefined, fakeHome)).toBe(repo);
+		expect(findRemovedWorktreeRepo(join(wtRoot, "src"), undefined, fakeHome)).toBe(repo);
+		expect(deriveProjectFromPath(wtRoot, undefined, undefined, {}, undefined, fakeHome)).toBe("app");
+		expect(deriveProjectFromPath(join(wtRoot, "src", "deep"), undefined, undefined, {}, undefined, fakeHome)).toBe("app");
+		expect(recallSessions(recallDb, { query: "oldworktreemarker", project: "app", includeNoise: true })).toHaveLength(0);
+
+		const before = snapshot(recallDb);
+		expect(before.tools.length).toBeGreaterThan(0);
+		expect(before.commits.length).toBeGreaterThan(0);
+		indexRecallSessions(recallDb, { homeDir: fakeHome, backfill: true });
+		const after = snapshot(recallDb);
+		const projects = Object.fromEntries(after.sessions.map(row => [row.id, row.project]));
+		expect(projects["omp:wt-root"]).toBe("app");
+		expect(projects["omp:wt-second"]).toBe("app");
+		expect(
+			after.sessions.map(row => ({ ...row, project: undefined })),
+		).toEqual(before.sessions.map(row => ({ ...row, project: undefined })));
+		expect(after.messages).toEqual(before.messages);
+		expect(after.chunks).toEqual(before.chunks);
+		expect(after.tools).toEqual(before.tools);
+		expect(after.commits).toEqual(before.commits);
+		expect(recallSessions(recallDb, { query: "oldworktreemarker", project: "app", includeNoise: true })).toHaveLength(1);
+		expect(recallSessions(recallDb, { query: "oldworktreemarker", project: "parent/app", includeNoise: true })).toHaveLength(0);
+
+		// Re-running the backfill makes no further changes.
+		indexRecallSessions(recallDb, { homeDir: fakeHome, backfill: true });
+		expect(snapshot(recallDb)).toEqual(after);
+
+		// Sessions first parsed after deletion resolve through a worktree subdirectory too.
+		writeLog("wt-late-root", wtRoot, "laterootmarker");
+		writeLog("wt-late-sub", join(wtRoot, "src", "deep"), "latesubmarker");
+		indexRecallSessions(recallDb, { homeDir: fakeHome, backfill: true });
+		const lateProjects = Object.fromEntries(
+			(snapshot(recallDb).sessions as Array<Record<string, unknown>>).map(row => [row.id, row.project]),
+		);
+		expect(lateProjects["omp:wt-late-root"]).toBe("app");
+		expect(lateProjects["omp:wt-late-sub"]).toBe("app");
+		expect(recallSessions(recallDb, { query: "latesubmarker", project: "app", includeNoise: true })).toHaveLength(1);
+	});
+
+	test("uses the main repo origin name and keeps old heuristic results when no repo is nearby", () => {
+		const parent = join(fakeHome, "parent2");
+		const repo = join(parent, "app");
+		initRepo(repo);
+		git(repo, ["remote", "add", "origin", "https://example.test/acme/remote-app.git"]);
+		const wt = join(parent, "app-fix");
+		git(repo, ["worktree", "add", "-q", "--detach", wt]);
+		writeLog("wt-origin", wt, "originmarker");
+		indexRecallSessions(recallDb, { homeDir: fakeHome, backfill: true });
+		const raw = new Database(recallDb);
+		try {
+			raw.exec("UPDATE sessions SET project = 'parent2/app' WHERE id = 'omp:wt-origin'");
+		} finally {
+			raw.close();
+		}
+		rmSync(wt, { recursive: true, force: true });
+		expect(deriveProjectFromPath(wt, undefined, undefined, {}, undefined, fakeHome)).toBe("remote-app");
+		indexRecallSessions(recallDb, { homeDir: fakeHome, backfill: true });
+		const db = new Database(recallDb, { readonly: true });
+		try {
+			expect(db.query("SELECT project FROM sessions WHERE id = 'omp:wt-origin'").get()).toEqual({ project: "remote-app" });
+		} finally {
+			db.close();
+		}
+		expect(recallSessions(recallDb, { query: "originmarker", project: "remote-app", includeNoise: true })).toHaveLength(1);
+
+		const gone = join(fakeHome, "workspace", "ghost-fix");
+		expect(findRemovedWorktreeRepo(gone, undefined, fakeHome)).toBeNull();
+		expect(deriveProjectFromPath(gone, undefined, undefined, {}, undefined, fakeHome)).toBe("ghost");
+	});
+
+	test("does not rewrite stored names that were not hyphen prefixes of the deleted directory", () => {
+		const parent = join(fakeHome, "parent3");
+		const sibling = join(parent, "foo");
+		initRepo(sibling);
+		const gone = join(parent, "foo-bar");
+		initRepo(gone);
+		writeLog("gone-bar", gone, "counterbar");
+		writeLog("gone-full", gone, "counterfull");
+		rmSync(gone, { recursive: true, force: true });
+		indexRecallSessions(recallDb, { homeDir: fakeHome, backfill: true });
+		const raw = new Database(recallDb);
+		try {
+			raw.exec("UPDATE sessions SET project = 'bar' WHERE id = 'omp:gone-bar'");
+			raw.exec("UPDATE sessions SET project = 'foo-bar' WHERE id = 'omp:gone-full'");
+		} finally {
+			raw.close();
+		}
+		indexRecallSessions(recallDb, { homeDir: fakeHome, backfill: true });
+		const db = new Database(recallDb, { readonly: true });
+		try {
+			expect(db.query("SELECT project FROM sessions WHERE id = 'omp:gone-bar'").get()).toEqual({ project: "bar" });
+			expect(db.query("SELECT project FROM sessions WHERE id = 'omp:gone-full'").get()).toEqual({ project: "foo-bar" });
+		} finally {
+			db.close();
+		}
+
+		// A qualified old name only matches when its parent segment names the missing directory's parent.
+		const otherParent = join(fakeHome, "otherparent");
+		const otherRepo = join(otherParent, "foo");
+		initRepo(otherRepo);
+		const otherGone = join(otherParent, "foo-bar");
+		initRepo(otherGone);
+		writeLog("wrong-parent", otherGone, "wrongparentmarker");
+		rmSync(otherGone, { recursive: true, force: true });
+		indexRecallSessions(recallDb, { homeDir: fakeHome, backfill: true });
+		const raw2 = new Database(recallDb);
+		try {
+			raw2.exec("UPDATE sessions SET project = 'elsewhere/foo' WHERE id = 'omp:wrong-parent'");
+		} finally {
+			raw2.close();
+		}
+		indexRecallSessions(recallDb, { homeDir: fakeHome, backfill: true });
+		const db2 = new Database(recallDb, { readonly: true });
+		try {
+			expect(db2.query("SELECT project FROM sessions WHERE id = 'omp:wrong-parent'").get()).toEqual({ project: "elsewhere/foo" });
+		} finally {
+			db2.close();
+		}
 	});
 });

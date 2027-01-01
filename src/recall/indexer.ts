@@ -1,8 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { basename, dirname, resolve } from "node:path";
 import type { ClueConfig, CluePaths, CustomRecallSource } from "../core/config.ts";
 import { t } from "../core/i18n.ts";
 import { withMemoryLock } from "../core/lock.ts";
+import { findRemovedWorktreeRepo } from "../core/project.ts";
 import { tokenizeTextForIndex } from "../core/text.ts";
 import { zstdDecompressSync } from "../core/zstd.ts";
 import { chunkMessageContent } from "./chunker.ts";
@@ -19,7 +21,7 @@ import {
 } from "./db.ts";
 import { COMMIT_RULES, type CommitRow } from "./commits.ts";
 import { getRecallParsers } from "./parsers.ts";
-import { cleanMessageText, extractAgyUserText, makeAnchorExcerpt } from "./parsers/common.ts";
+import { cleanMessageText, deriveProjectFromPath, extractAgyUserText, makeAnchorExcerpt } from "./parsers/common.ts";
 import type { TranscriptTail } from "./parsers/pi-transcript.ts";
 import type { HarnessLogParser, ParsedSession, ProjectDerivationOptions, RecallHarness, SourceUnit } from "./parsers.ts";
 import { createToolReader, SQL_HARNESSES, TOOL_HARNESSES, type ToolRecordBatch } from "./tool-records.ts";
@@ -29,6 +31,25 @@ function fileContainsCommitWord(path: string): boolean {
 	const raw = readFileSync(path);
 	const text = (path.endsWith(".zst") ? Buffer.from(zstdDecompressSync(raw)) : raw).toString("latin1");
 	return /\bcommit\b/.test(text);
+}
+
+/** Whether an old project key could have come from the hyphenated name of a missing directory above `cwd`. */
+function oldProjectLooksLikeDirectoryName(cwd: string, project: string): boolean {
+	const slash = project.lastIndexOf("/");
+	const oldBase = (slash >= 0 ? project.slice(slash + 1) : project).toLowerCase();
+	const oldParent = slash >= 0 ? project.slice(0, slash).toLowerCase() : null;
+	if (!oldBase) return false;
+	let current = resolve(cwd);
+	for (;;) {
+		if (existsSync(current)) return false;
+		const parent = dirname(current);
+		if (parent === current) return false;
+		const dirName = basename(current).toLowerCase();
+		if (dirName.startsWith(`${oldBase}-`) && dirName.length > oldBase.length + 1) {
+			if (oldParent === null || oldParent === basename(parent).toLowerCase()) return true;
+		}
+		current = parent;
+	}
 }
 
 export interface IndexSummary {
@@ -432,6 +453,43 @@ export function indexRecallSessions(
 						}
 					}
 				}
+			}
+
+			if (options.backfill) {
+				const updateProject = db.query("UPDATE sessions SET project = ? WHERE cwd = ? AND project = ?");
+				const repoCache = new Map<string, string | null>();
+				db.transaction(() => {
+					const rows = (
+						options.harness
+							? db
+									.query<{ cwd: string; project: string }>(
+										"SELECT DISTINCT cwd, project FROM sessions WHERE cwd != '' AND harness = ?",
+									)
+									.all(options.harness)
+							: db.query<{ cwd: string; project: string }>("SELECT DISTINCT cwd, project FROM sessions WHERE cwd != ''").all()
+					);
+					for (const row of rows) {
+						const oldProject = row.project;
+						if (!oldProject) continue;
+						let repo = repoCache.get(row.cwd);
+						if (repo === undefined) {
+							repo = findRemovedWorktreeRepo(row.cwd, options.workspaceRoots, homeDir);
+							repoCache.set(row.cwd, repo);
+						}
+						if (!repo) continue;
+						if (!oldProjectLooksLikeDirectoryName(row.cwd, oldProject)) continue;
+						const newProject = deriveProjectFromPath(
+							repo,
+							options.worktreeSuffixes,
+							options.workspaceRoots,
+							options.projectAliases,
+							parseOpts.projectCache,
+							homeDir,
+						);
+						if (newProject === "global" || newProject === oldProject) continue;
+						updateProject.run(newProject, row.cwd, oldProject);
+					}
+				})();
 			}
 
 			if ((options.rebuild || firstAgyPass) && (!options.harness || options.harness === "agy")) {
