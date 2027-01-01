@@ -365,7 +365,7 @@ Read:
   clue index [--harness <name>] [--rebuild] | clue sources
   clue dream --apply [--only 1,3 | --stdin] [--force-pin] [--json]   (stdin: {"operations":[...]}, each may carry ifUpdatedAt; {"type":"merge","ids":[1,2],"title":"...","body":"..."} combines entries)
   clue dream [--full] [--all-projects] [--mark-done [--leave "1,2;3,4"]] [--json] | clue export [--project <key>] | clue log [--limit n]
-  clue pack [--out <file.cluepack.gz>] [--include-all-recall] [--no-config] [--json]
+  clue pack [--out <file.cluepack.gz>] [--include-all-recall] [--no-config] [--json]   (--include-all-recall includes all conversations with their file changes, errors and commit records)
   clue unpack <file.cluepack.gz> [--dry-run] [--import-config] [--json]
   clue lang [zh|en]   (show or switch the interface language)
 

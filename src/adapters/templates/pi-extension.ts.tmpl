@@ -869,12 +869,15 @@ export default function clueMemory(pi: HostApi) {
 		name: "memory_pack",
 		label: "Export migration bundle (clue)",
 		description:
-			"Export a secret-scrubbed migration bundle (.cluepack.gz) with memories, briefs, config, and only the past transcripts referenced by memory evidence.",
+			"Export a secret-scrubbed migration bundle (.cluepack.gz) with memories, briefs, config, and the past conversations referenced by memory evidence/source by default. Set includeAllRecall to include all conversations plus their file changes, errors and commit records. When the user says they are switching computers, ask whether to include all past conversations before packing, then tell them to copy the file to the new computer and run `clue unpack`; do not ask again if the user already made it clear.",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({
 			outputPath: z.string().optional(),
-			includeAllRecall: z.boolean().optional(),
+			includeAllRecall: z
+				.boolean()
+				.optional()
+				.describe("Include all conversations plus their file changes, errors and commit records (default: only memories and the conversations they reference)"),
 			includeConfig: z.boolean().optional(),
 		}),
 		async execute(

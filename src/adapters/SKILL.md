@@ -50,7 +50,7 @@ Each project can also hold one slim 2-line status card (`brief`): `goal` + `chec
 - `memory_receipt` — return this session's concise plain-language receipt (or structured JSON).
 - `memory_undo` — conflict-free logical undo of the last memory commit (including atomic dream/unpack batches) or `scope: "session"`.
 - `memory_dream` — inspect a tidy plan, or merge related entries (`{type: "merge", ids, title, body}`; the originals are archived, one undo restores them). Version changes, possible workflow assumptions and recurring errors are review evidence, not actions. Obtain user approval before `action: "apply"`.
-- `memory_pack` / `memory_unpack` — export/import a lightweight, secret-scrubbed migration bundle (`.cluepack.gz`) keeping referenced evidence transcripts intact across machines without bundling unrelated chats.
+- `memory_pack` / `memory_unpack` — export/import a lightweight, secret-scrubbed migration bundle (`.cluepack.gz`). By default it contains only memories and the conversations they reference; `includeAllRecall` includes all conversations plus their file changes, errors and commit records. When the user says they are switching computers, ask whether to include all past conversations before packing, then tell them to copy the bundle to the new computer and run `clue unpack`; do not ask again if the user already made it clear.
 
 ## CLI Fallback
 
@@ -80,6 +80,7 @@ clue dream [--full] [--json]                           # actionable tidy plan + 
 clue dream --mark-done [--leave "12,34;56,78"]         # record a review; listed groups stay as they are until one changes
 clue dream --apply [--only 1,3]                        # apply confirmed tidy plan atomically in 1 commit (undoable via clue undo)
 clue pack [--out backup.cluepack.gz]                   # export lightweight migration bundle (memories + referenced transcripts only)
+clue pack --include-all-recall [--out backup.cluepack.gz]  # include all conversations plus their file changes, errors and commit records
 clue unpack backup.cluepack.gz [--dry-run]             # safely merge/import bundle on a new machine (undoable via clue undo)
 clue doctor --adapters                                 # check memory integrity, hooks, skills, and MCP wiring across detected hosts & custom MCP
 clue uninstall <target|--all> [--dry-run]              # surgically unwire clue while keeping user config & comments intact

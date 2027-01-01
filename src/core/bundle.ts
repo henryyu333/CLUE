@@ -142,7 +142,7 @@ export function packMemoryBundle(
 	const memories = inspected.rows.map(scrubMemoryForExport);
 	const briefs = scrubBriefsForExport(readBriefStore(paths.briefsPath));
 	const includeAllRecall = opts.includeAllRecall === true;
-	const refPrefixes = includeAllRecall ? [] : extractReferencedSessionPrefixes(memories);
+	const refPrefixes = extractReferencedSessionPrefixes(memories);
 	const sessions = exportBundledSessions(paths.recallDbPath, {
 		idPrefixes: refPrefixes,
 		includeAll: includeAllRecall,
@@ -194,8 +194,8 @@ export function packMemoryBundle(
 	}
 	mkdirSync(dirname(outputPath), { recursive: true });
 
-	const payload = `${JSON.stringify(bundle, null, 2)}\n`;
 	const isPlainJson = outputPath.toLowerCase().endsWith(".json");
+	const payload = isPlainJson ? `${JSON.stringify(bundle, null, 2)}\n` : JSON.stringify(bundle);
 	if (isPlainJson) {
 		writeFileSync(outputPath, payload, { encoding: "utf8", flag: "wx" });
 	} else {
@@ -207,8 +207,8 @@ export function packMemoryBundle(
 	const kb = (bytes / 1024).toFixed(1);
 	const recallNote = includeAllRecall
 		? t(
-				`含全部 ${sessions.length} 场非噪音历史原话`,
-				`includes all ${sessions.length} non-noise conversations`,
+				`含全部 ${sessions.length} 场对话，以及文件修改、报错和提交记录`,
+				`includes all ${sessions.length} conversations with their file changes, errors and commit records`,
 			)
 		: sessions.length > 0
 			? t(

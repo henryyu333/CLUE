@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { installHarnessAdapter } from "../src/adapters/install.ts";
 import {
 	acceptManualEdits,
@@ -59,8 +60,16 @@ import {
 	updateMemory,
 	updateProjectBrief,
 } from "../src/core/index.ts";
+import type { BundledRecallSession } from "../src/recall/store.ts";
+import { errorHistoryReport, queryCommitHistory, queryFileHistory } from "../src/recall/evidence.ts";
 import { deriveProjectFromPath } from "../src/recall/parsers.ts";
-import { importBundledSessions, indexRecallSessions, showSessionWindow } from "../src/recall/store.ts";
+import {
+	importBundledSessions,
+	indexRecallSessions,
+	recallSessions,
+	rollbackBundledSessions,
+	showSessionWindow,
+} from "../src/recall/store.ts";
 
 function makeTempStore(extraConfig?: Record<string, unknown>) {
 	const dir = mkdtempSync(join(tmpdir(), "clue-test-"));
@@ -1751,4 +1760,476 @@ describe("v0.13.0 clean mode, two-layer pitfalls, dream model gate, utility rank
 			nonEmptyDst.cleanup();
 		}
 	}, 30000);
+
+	test("full packs carry all conversations, redacted tool and commit records, and imported evidence matches the source", () => {
+		const srcData = makeTempStore();
+		const dst = makeTempStore();
+		try {
+			const secret = `ghp_${"c".repeat(36)}`;
+			const session = (
+				id: string,
+				messages: string[],
+				extra: Partial<BundledRecallSession> = {},
+			): BundledRecallSession => ({
+				id,
+				harness: "claude",
+				project: "demo",
+				title: id,
+				firstUserMsg: messages[0] ?? "",
+				lastUserMsg: messages[messages.length - 1] ?? "",
+				startedAt: "2026-12-10T10:00:00.000Z",
+				updatedAt: "2026-12-10T10:05:00.000Z",
+				messages: messages.map((content, i) => ({
+					seq: i + 1,
+					role: i % 2 === 0 ? "user" : "assistant",
+					ts: `2026-12-10T10:0${i}:00.000Z`,
+					content,
+				})),
+				...extra,
+			});
+			const tool = (overrides: Partial<NonNullable<BundledRecallSession["tools"]>[number]>) => ({
+				seq: 1,
+				ts: "2026-12-10T10:00:00.000Z",
+				tool: "bash",
+				command: null as string | null,
+				exitCode: null as number | null,
+				error: null as string | null,
+				eventId: "evt",
+				path: null as string | null,
+				...overrides,
+			});
+			importBundledSessions(srcData.paths.recallDbPath, [
+				session("claude:normal-tools", ["Fix the parser bug", "Done"], {
+					tools: [
+						tool({ seq: 1, command: "npm test", eventId: "e1" }),
+						tool({ seq: 1, tool: "write", path: "/repo/src/app.ts", eventId: "e2" }),
+						tool({ seq: 1, command: "npm test", error: "boom failed parser", exitCode: 1, eventId: "e3" }),
+					],
+					commits: [{ seq: 2, ts: "2026-12-10T10:01:00.000Z", sha: "abc1234567890abcdef1234567890abcdef12345", subject: "Fix parser" }],
+				}),
+				session("claude:noise-file", ["Automated file worker"], {
+					tools: [tool({ seq: 1, tool: "write", path: "/repo/src/app.ts", eventId: "e4" })],
+					isNoise: true,
+				}),
+				session("claude:noise-commit", ["Automated commit worker"], {
+					commits: [{ seq: 1, ts: "2026-12-10T11:00:00.000Z", sha: "def5678", subject: "Automated commit" }],
+					isNoise: true,
+				}),
+				session("claude:noise-plain", ["Plain noise"], { isNoise: true }),
+				session("claude:ref-noise", ["Referenced noise"], { isNoise: true }),
+				session("claude:unrelated", ["Unrelated normal chat"]),
+				session("claude:secret-session", ["Rotate token"], {
+					tools: [tool({ seq: 1, command: "echo hi", eventId: "secret-evt", path: "/repo/secret/file.ts" })],
+					commits: [{ seq: 1, ts: "2026-12-10T12:00:00.000Z", sha: "9999999", subject: "rotate initial" }],
+				}),
+			]);
+			// Plant raw credentials directly so export must scrub them.
+			const rawSrc = new Database(srcData.paths.recallDbPath);
+			try {
+				rawSrc.query("UPDATE tool_events SET command = ?, error = ?, path = ? WHERE session_id = ? AND event_id = ?")
+					.run(`git push ${secret}`, `failed ${secret}`, `/repo/${secret}/file.ts`, "claude:secret-session", "secret-evt");
+				rawSrc.query("UPDATE commit_records SET subject = ? WHERE session_id = ?").run(`rotate ${secret}`, "claude:secret-session");
+			} finally {
+				rawSrc.close();
+			}
+			rememberMemory(
+				srcData.config,
+				srcData.paths,
+				{ kind: "pitfall", scope: "demo", title: "Parser fix", body: "Parser fix details.", evidence: "claude:normal-tools#2" },
+				{ defaultScope: "demo", invoker: INV },
+			);
+			rememberMemory(
+				srcData.config,
+				srcData.paths,
+				{ kind: "decision", scope: "demo", title: "Referenced noise", body: "Keep referenced noise session.", evidence: "claude:ref-noise#1" },
+				{ defaultScope: "demo", invoker: INV },
+			);
+
+			const defaultPath = join(srcData.dir, "default.cluepack.gz");
+			const defaultPack = packMemoryBundle(srcData.config, srcData.paths, { outputPath: defaultPath });
+			expect(defaultPack.ok).toBe(true);
+			expect(defaultPack.sessionCount).toBe(2);
+			const defaultBundle = JSON.parse(gunzipSync(readFileSync(defaultPath)).toString("utf8")) as { sessions: Record<string, unknown>[] };
+			expect(defaultBundle.sessions.map(s => s.id).sort()).toEqual(["claude:normal-tools", "claude:ref-noise"]);
+			for (const s of defaultBundle.sessions) {
+				expect("tools" in s).toBe(false);
+				expect("commits" in s).toBe(false);
+				expect("isNoise" in s).toBe(false);
+			}
+
+			const fullPath = join(srcData.dir, "full.cluepack.gz");
+			const fullPack = packMemoryBundle(srcData.config, srcData.paths, { outputPath: fullPath, includeAllRecall: true });
+			expect(fullPack.ok).toBe(true);
+			expect(fullPack.message).toContain(`含全部 ${fullPack.sessionCount} 场对话，以及文件修改、报错和提交记录`);
+			const fullText = gunzipSync(readFileSync(fullPath)).toString("utf8");
+			expect(fullText.includes("\n")).toBe(false);
+			expect(fullText).not.toContain(secret);
+			expect(fullText).toContain("[REDACTED]");
+			const fullBundle = JSON.parse(fullText) as { sessions: BundledRecallSession[] };
+			const fullById = new Map(fullBundle.sessions.map(s => [s.id, s]));
+			expect(fullById.has("claude:noise-plain")).toBe(false);
+			expect(fullById.get("claude:noise-file")?.isNoise).toBe(true);
+			expect(fullById.get("claude:noise-commit")?.isNoise).toBe(true);
+			expect(fullById.get("claude:ref-noise")?.isNoise).toBeUndefined();
+			expect(fullById.get("claude:normal-tools")?.isNoise).toBeUndefined();
+			expect(fullById.has("claude:unrelated")).toBe(true);
+			expect(fullById.get("claude:normal-tools")?.tools).toHaveLength(3);
+			expect(fullById.get("claude:normal-tools")?.commits?.[0]?.subject).toBe("Fix parser");
+			expect(fullById.get("claude:noise-commit")?.tools).toBeUndefined();
+			expect(fullById.get("claude:noise-commit")?.commits?.[0]?.subject).toBe("Automated commit");
+
+			const plainPath = join(srcData.dir, "full.cluepack.json");
+			expect(packMemoryBundle(srcData.config, srcData.paths, { outputPath: plainPath, includeAllRecall: true }).ok).toBe(true);
+			const plainText = readFileSync(plainPath, "utf8");
+			expect(plainText).toContain('\n  "format"');
+			expect(plainText).not.toContain(secret);
+			expect(plainText).toContain("[REDACTED]");
+
+			const unpacked = unpackMemoryBundle(dst.config, dst.paths, fullPath, { invoker: INV });
+			expect(unpacked.ok).toBe(true);
+			expect(unpacked.importedSessions).toBe(fullBundle.sessions.length);
+
+			const srcDb = srcData.paths.recallDbPath;
+			const dstDb = dst.paths.recallDbPath;
+			const srcFile = queryFileHistory(srcDb, "src/app.ts", srcData.dir, { project: "demo" }, []);
+			const dstFile = queryFileHistory(dstDb, "src/app.ts", dst.dir, { project: "demo" }, []);
+			expect(dstFile.total).toBe(srcFile.total);
+			expect(dstFile.hits.map(h => [h.sessionId, h.edits, h.requests])).toEqual(
+				srcFile.hits.map(h => [h.sessionId, h.edits, h.requests]),
+			);
+			expect(srcFile.total).toBe(2);
+
+			const srcCommit = queryCommitHistory(srcDb, "abc1234", srcData.dir, { project: "demo" }, []);
+			const dstCommit = queryCommitHistory(dstDb, "abc1234", dst.dir, { project: "demo" }, []);
+			expect(dstCommit.total).toBe(srcCommit.total);
+			expect(dstCommit.hits).toEqual(srcCommit.hits);
+			expect(srcCommit.total).toBe(1);
+
+			const srcErr = JSON.parse(errorHistoryReport(srcDb, "boom", { project: "demo" }, true)) as { hits: unknown[] };
+			const dstErr = JSON.parse(errorHistoryReport(dstDb, "boom", { project: "demo" }, true)) as { hits: unknown[] };
+			expect(dstErr.hits).toEqual(srcErr.hits);
+			expect(srcErr.hits.length).toBe(1);
+
+			expect(recallSessions(dstDb, { query: "Automated file worker", project: "demo" })).toHaveLength(0);
+			expect(recallSessions(dstDb, { query: "Automated commit worker", project: "demo" })).toHaveLength(0);
+			expect(recallSessions(dstDb, { query: "Fix the parser bug", project: "demo" })).toHaveLength(1);
+
+			const dstRaw = new Database(dstDb, { readonly: true });
+			try {
+				const toolText = JSON.stringify(dstRaw.query("SELECT command, error, path FROM tool_events").all());
+				const commitText = JSON.stringify(dstRaw.query("SELECT subject FROM commit_records").all());
+				expect(toolText).not.toContain(secret);
+				expect(commitText).not.toContain(secret);
+				expect(toolText).toContain("[REDACTED]");
+				expect(commitText).toContain("[REDACTED]");
+			} finally {
+				dstRaw.close();
+			}
+		} finally {
+			srcData.cleanup();
+			dst.cleanup();
+		}
+	}, 30000);
+
+	test("bundle imports fill tool records for old packages, skip stale messages, and roll back snapshots", () => {
+		const src = makeTempStore();
+		const dstOld = makeTempStore();
+		const tgt = makeTempStore();
+		const legacy = makeTempStore();
+		try {
+			const tool = (overrides: Partial<NonNullable<BundledRecallSession["tools"]>[number]>) => ({
+				seq: 1,
+				ts: "2026-12-10T10:00:00.000Z",
+				tool: "bash",
+				command: null as string | null,
+				exitCode: null as number | null,
+				error: null as string | null,
+				eventId: "evt",
+				path: null as string | null,
+				...overrides,
+			});
+			const session = (
+				id: string,
+				messages: string[],
+				extra: Partial<BundledRecallSession> = {},
+			): BundledRecallSession => ({
+				id,
+				harness: "claude",
+				project: "demo",
+				title: id,
+				firstUserMsg: messages[0] ?? "",
+				lastUserMsg: messages[messages.length - 1] ?? "",
+				startedAt: "2026-12-10T10:00:00.000Z",
+				updatedAt: "2026-12-10T10:05:00.000Z",
+				messages: messages.map((content, i) => ({
+					seq: i + 1,
+					role: i % 2 === 0 ? "user" : "assistant",
+					ts: `2026-12-10T10:0${i}:00.000Z`,
+					content,
+				})),
+				...extra,
+			});
+			importBundledSessions(src.paths.recallDbPath, [
+				session("claude:filled", ["First request", "Second reply"], {
+					tools: [
+						tool({ seq: 1, command: "make test", eventId: "f1" }),
+						tool({ seq: 1, tool: "write", path: "/repo/src/x.ts", eventId: "f2" }),
+					],
+					commits: [{ seq: 2, ts: "2026-12-10T10:01:00.000Z", sha: "bbbb111", subject: "Filled commit" }],
+				}),
+				session("claude:noise-new", ["Worker log"], {
+					tools: [tool({ seq: 1, tool: "write", path: "/repo/src/y.ts", eventId: "n1" })],
+					commits: [{ seq: 1, ts: "2026-12-10T10:01:00.000Z", sha: "cccc222", subject: "Noise commit" }],
+					isNoise: true,
+				}),
+			]);
+			rememberMemory(
+				src.config,
+				src.paths,
+				{ kind: "pitfall", scope: "demo", title: "Filled reference", body: "See the filled transcript.", evidence: "claude:filled#1" },
+				{ defaultScope: "demo", invoker: INV },
+			);
+			const oldPath = join(src.dir, "old.cluepack.gz");
+			const fullPath = join(src.dir, "full.cluepack.gz");
+			expect(packMemoryBundle(src.config, src.paths, { outputPath: oldPath }).sessionCount).toBe(1);
+			expect(packMemoryBundle(src.config, src.paths, { outputPath: fullPath, includeAllRecall: true }).sessionCount).toBe(2);
+
+			// Old package: session imported without records.
+			const oldUnpack = unpackMemoryBundle(dstOld.config, dstOld.paths, oldPath, { invoker: INV });
+			expect(oldUnpack.ok).toBe(true);
+			expect(oldUnpack.importedSessions).toBe(1);
+			const oldDb = new Database(dstOld.paths.recallDbPath, { readonly: true });
+			try {
+				expect(oldDb.query("SELECT tools_indexed FROM sessions WHERE id = 'claude:filled'").get()).toEqual({ tools_indexed: 0 });
+				expect(oldDb.query("SELECT COUNT(*) AS n FROM tool_events WHERE session_id = 'claude:filled'").get()).toEqual({ n: 0 });
+				expect(oldDb.query("SELECT COUNT(*) AS n FROM commit_records WHERE session_id = 'claude:filled'").get()).toEqual({ n: 0 });
+			} finally {
+				oldDb.close();
+			}
+
+			// Existing session with more messages skips even when the incoming bundle has tools.
+			const shorter = importBundledSessions(dstOld.paths.recallDbPath, [
+				session("claude:filled", ["First request"], {
+					tools: [tool({ seq: 1, command: "short", eventId: "s1" })],
+					commits: [{ seq: 1, ts: "2026-12-10T10:00:00.000Z", sha: "eeee111", subject: "Short commit" }],
+				}),
+			]);
+			expect(shorter.imported).toBe(0);
+			expect(shorter.skipped).toBe(1);
+
+			// Same message count but existing tools_indexed = 0: new full package replaces and fills records.
+			const fillUnpack = unpackMemoryBundle(dstOld.config, dstOld.paths, fullPath, { invoker: INV });
+			expect(fillUnpack.ok).toBe(true);
+			expect(fillUnpack.importedSessions).toBe(2);
+			const filledDb = new Database(dstOld.paths.recallDbPath, { readonly: true });
+			try {
+				expect(filledDb.query("SELECT tools_indexed, is_noise FROM sessions WHERE id = 'claude:filled'").get()).toEqual({
+					tools_indexed: 1,
+					is_noise: 0,
+				});
+				expect(filledDb.query("SELECT COUNT(*) AS n FROM tool_events WHERE session_id = 'claude:filled'").get()).toEqual({ n: 2 });
+				expect(filledDb.query("SELECT subject FROM commit_records WHERE session_id = 'claude:filled'").get()).toEqual({
+					subject: "Filled commit",
+				});
+				expect(filledDb.query("SELECT tools_indexed, is_noise FROM sessions WHERE id = 'claude:noise-new'").get()).toEqual({
+					tools_indexed: 1,
+					is_noise: 1,
+				});
+				expect(filledDb.query("SELECT COUNT(*) AS n FROM tool_events WHERE session_id = 'claude:noise-new'").get()).toEqual({ n: 1 });
+				expect(filledDb.query("SELECT COUNT(*) AS n FROM commit_records WHERE session_id = 'claude:noise-new'").get()).toEqual({ n: 1 });
+			} finally {
+				filledDb.close();
+			}
+
+			// A further identical import skips every session.
+			const repeatUnpack = unpackMemoryBundle(dstOld.config, dstOld.paths, fullPath, { invoker: INV });
+			expect(repeatUnpack.ok).toBe(true);
+			expect(repeatUnpack.importedSessions).toBe(0);
+			expect(repeatUnpack.skippedSessions).toBe(2);
+
+			// Replacing a session snapshots its original tools, commits and noise flag; rollback restores them.
+			const originalTool = tool({ seq: 1, command: "original command", eventId: "orig-tool" });
+			const originalCommit = { seq: 1, ts: "2026-12-01T00:00:00.000Z", sha: "dddd111", subject: "Original commit" };
+			importBundledSessions(tgt.paths.recallDbPath, [
+				{
+					id: "claude:filled",
+					harness: "claude",
+					project: "demo",
+					title: "Original title",
+					firstUserMsg: "Original request",
+					lastUserMsg: "Original request",
+					startedAt: "2026-12-01T00:00:00.000Z",
+					updatedAt: "2026-12-01T00:10:00.000Z",
+					messages: [{ seq: 1, role: "user", ts: "2026-12-01T00:00:00.000Z", content: "Original request" }],
+					tools: [originalTool],
+					commits: [originalCommit],
+					isNoise: true,
+				},
+			]);
+			const fullSessions = (JSON.parse(gunzipSync(readFileSync(fullPath)).toString("utf8")) as { sessions: BundledRecallSession[] }).sessions;
+			const imported = importBundledSessions(tgt.paths.recallDbPath, fullSessions);
+			expect(imported.imported).toBe(2);
+			expect(imported.addedSessionIds).toEqual(["claude:noise-new"]);
+			expect(imported.replacedSessions).toHaveLength(1);
+			const snapshot = imported.replacedSessions[0]!;
+			expect(snapshot.tools?.map(r => r.command)).toEqual(["original command"]);
+			expect(snapshot.commits?.map(r => r.subject)).toEqual(["Original commit"]);
+			expect(snapshot.isNoise).toBe(true);
+			const rolled = rollbackBundledSessions(
+				tgt.paths.recallDbPath,
+				{ addedSessionIds: imported.addedSessionIds, replacedSessions: imported.replacedSessions },
+				{ lockPath: tgt.paths.recallLockPath },
+			);
+			expect(rolled).toEqual({ removed: 1, restored: 1 });
+			const tgtDb = new Database(tgt.paths.recallDbPath, { readonly: true });
+			try {
+				expect(
+					tgtDb.query("SELECT title, msg_count, is_noise, tools_indexed FROM sessions WHERE id = 'claude:filled'").get(),
+				).toEqual({ title: "Original title", msg_count: 1, is_noise: 1, tools_indexed: 1 });
+				expect(tgtDb.query("SELECT content FROM messages WHERE session_id = 'claude:filled'").all()).toEqual([
+					{ content: "Original request" },
+				]);
+				expect(
+					tgtDb.query("SELECT seq, ts, tool, command, exit_code AS exitCode, error, event_id AS eventId, path FROM tool_events WHERE session_id = 'claude:filled'").all(),
+				).toEqual([
+					{
+						seq: originalTool.seq,
+						ts: originalTool.ts,
+						tool: originalTool.tool,
+						command: originalTool.command,
+						exitCode: originalTool.exitCode,
+						error: originalTool.error,
+						eventId: originalTool.eventId,
+						path: originalTool.path,
+					},
+				]);
+				expect(tgtDb.query("SELECT sha, subject FROM commit_records WHERE session_id = 'claude:filled'").all()).toEqual([
+					{ sha: originalCommit.sha, subject: originalCommit.subject },
+				]);
+				expect(tgtDb.query("SELECT COUNT(*) AS n FROM sessions WHERE id = 'claude:noise-new'").get()).toEqual({ n: 0 });
+				expect(tgtDb.query("SELECT COUNT(*) AS n FROM tool_events WHERE session_id = 'claude:noise-new'").get()).toEqual({ n: 0 });
+				expect(tgtDb.query("SELECT COUNT(*) AS n FROM commit_records WHERE session_id = 'claude:noise-new'").get()).toEqual({ n: 0 });
+			} finally {
+				tgtDb.close();
+			}
+
+			// A manifest written before these fields existed still rolls back.
+			importBundledSessions(legacy.paths.recallDbPath, [
+				session("claude:legacy-replaced", ["Legacy current"], {
+					tools: [tool({ seq: 1, command: "legacy tool", eventId: "legacy-tool" })],
+					commits: [{ seq: 1, ts: "2026-12-10T10:00:00.000Z", sha: "ffff111", subject: "Legacy commit" }],
+				}),
+				session("claude:legacy-added", ["Legacy added"], {
+					tools: [tool({ seq: 1, command: "added tool", eventId: "added-tool" })],
+					commits: [{ seq: 1, ts: "2026-12-10T10:00:00.000Z", sha: "ffff222", subject: "Added commit" }],
+					isNoise: true,
+				}),
+			]);
+			const legacySnapshot: BundledRecallSession = {
+				id: "claude:legacy-replaced",
+				harness: "claude",
+				project: "demo",
+				title: "Legacy restored",
+				firstUserMsg: "Legacy original",
+				lastUserMsg: "Legacy original",
+				startedAt: "2026-12-01T00:00:00.000Z",
+				updatedAt: "2026-12-01T00:05:00.000Z",
+				messages: [{ seq: 1, role: "user", ts: "2026-12-01T00:00:00.000Z", content: "Legacy original" }],
+			};
+			const legacyRolled = rollbackBundledSessions(
+				legacy.paths.recallDbPath,
+				{ addedSessionIds: ["claude:legacy-added"], replacedSessions: [legacySnapshot] },
+				{ lockPath: legacy.paths.recallLockPath },
+			);
+			expect(legacyRolled).toEqual({ removed: 1, restored: 1 });
+			const legacyDb = new Database(legacy.paths.recallDbPath, { readonly: true });
+			try {
+				expect(
+					legacyDb.query("SELECT title, is_noise, tools_indexed FROM sessions WHERE id = 'claude:legacy-replaced'").get(),
+				).toEqual({ title: "Legacy restored", is_noise: 0, tools_indexed: 0 });
+				expect(legacyDb.query("SELECT content FROM messages WHERE session_id = 'claude:legacy-replaced'").all()).toEqual([
+					{ content: "Legacy original" },
+				]);
+				expect(legacyDb.query("SELECT COUNT(*) AS n FROM commit_records WHERE session_id = 'claude:legacy-replaced'").get()).toEqual({ n: 0 });
+				expect(legacyDb.query("SELECT COUNT(*) AS n FROM sessions WHERE id = 'claude:legacy-added'").get()).toEqual({ n: 0 });
+				expect(legacyDb.query("SELECT COUNT(*) AS n FROM tool_events WHERE session_id = 'claude:legacy-added'").get()).toEqual({ n: 0 });
+				expect(legacyDb.query("SELECT COUNT(*) AS n FROM commit_records WHERE session_id = 'claude:legacy-added'").get()).toEqual({ n: 0 });
+			} finally {
+				legacyDb.close();
+			}
+		} finally {
+			src.cleanup();
+			dstOld.cleanup();
+			tgt.cleanup();
+			legacy.cleanup();
+		}
+	}, 30000);
+
+	test("bundle import skips malformed record rows and redacts credentials", () => {
+		const dst = makeTempStore();
+		try {
+			const token = `ghp_${"d".repeat(36)}`;
+			const bundlePath = join(dst.dir, "badrows.cluepack.json");
+			writeFileSync(
+				bundlePath,
+				JSON.stringify({
+					format: "clue-migration-bundle",
+					packVersion: 1,
+					schemaVersion: 2,
+					createdAt: new Date().toISOString(),
+					includeAllRecall: true,
+					memories: [],
+					briefs: {},
+					sessions: [
+						{
+							id: "claude:bad-rows",
+							harness: "claude",
+							project: "demo",
+							title: "Bad rows",
+							firstUserMsg: "hello",
+							lastUserMsg: "hello",
+							startedAt: "2026-12-10T10:00:00.000Z",
+							updatedAt: "2026-12-10T10:00:00.000Z",
+							messages: [{ seq: 1, role: "user", ts: "2026-12-10T10:00:00.000Z", content: "hello" }],
+							tools: [
+								{ seq: 1, ts: "2026-12-10T10:00:00.000Z", tool: "bash", command: `run ${token}`, exitCode: 0, error: null, eventId: "ok-1", path: null },
+								null,
+								{ seq: "bad", ts: "2026-12-10T10:00:00.000Z", tool: "bash", command: "x", exitCode: 0, error: null, eventId: "bad-1", path: null },
+								{ seq: 2, ts: "2026-12-10T10:00:00.000Z", tool: "bash", command: 123, exitCode: 0, error: null, eventId: "bad-2", path: null },
+								{ seq: 2, ts: "2026-12-10T10:00:00.000Z", tool: "write", command: null, exitCode: null, error: `oops ${token}`, eventId: "ok-2", path: `/repo/${token}/x.ts` },
+							],
+							commits: [
+								{ seq: 1, ts: "2026-12-10T10:00:00.000Z", sha: "aaaa111", subject: `rotate ${token}` },
+								{ seq: 1, ts: "2026-12-10T10:00:00.000Z", sha: null, subject: 42 },
+								null,
+							],
+							isNoise: true,
+						},
+					],
+				}),
+				"utf8",
+			);
+			const res = unpackMemoryBundle(dst.config, dst.paths, bundlePath, { invoker: INV });
+			expect(res.ok).toBe(true);
+			expect(res.importedSessions).toBe(1);
+			const db = new Database(dst.paths.recallDbPath, { readonly: true });
+			try {
+				const tools = db.query("SELECT command, error, path FROM tool_events WHERE session_id = 'claude:bad-rows' ORDER BY id").all();
+				expect(tools).toHaveLength(2);
+				expect(JSON.stringify(tools)).not.toContain(token);
+				expect(JSON.stringify(tools)).toContain("[REDACTED]");
+				const commits = db.query("SELECT subject FROM commit_records WHERE session_id = 'claude:bad-rows'").all();
+				expect(commits).toHaveLength(1);
+				expect(JSON.stringify(commits)).not.toContain(token);
+				expect(db.query("SELECT is_noise, tools_indexed FROM sessions WHERE id = 'claude:bad-rows'").get()).toEqual({
+					is_noise: 1,
+					tools_indexed: 1,
+				});
+			} finally {
+				db.close();
+			}
+		} finally {
+			dst.cleanup();
+		}
+	});
 });

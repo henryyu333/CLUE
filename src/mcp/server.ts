@@ -409,13 +409,13 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 		{
 			name: "memory_pack",
 			description:
-				"Export a portable, secret-scrubbed migration bundle (.cluepack.gz) containing memories, briefs, config, and ONLY the past conversation transcripts referenced by memory evidence/source (skips unrelated chats by default so the bundle stays small and evidence links stay intact on a new machine).",
+				"Export a portable, secret-scrubbed migration bundle (.cluepack.gz) containing memories, briefs, config, and past conversation transcripts referenced by memory evidence/source by default. Set includeAllRecall to include all conversations plus their file changes, errors and commit records. When the user says they are switching computers, ask whether to include all past conversations before packing, then tell them to copy the bundle to the new computer and run `clue unpack`; do not ask again if the user already made it clear.",
 			annotations: WRITE_ANNOTATIONS,
 			inputSchema: {
 				type: "object",
 				properties: {
 					outputPath: { type: "string", description: "Destination path for the bundle (defaults to ./clue-backup-YYYY-MM-DD.cluepack.gz)" },
-					includeAllRecall: { type: "boolean", description: "Set true to include all non-noise transcripts (default false: referenced sessions only)" },
+					includeAllRecall: { type: "boolean", description: "Set true to include all conversations plus their file changes, errors and commit records (default false: only memories and the conversations they reference)" },
 					includeConfig: { type: "boolean", description: "Include clue.config.json (default true)" },
 					cwd: { type: "string" },
 				},
