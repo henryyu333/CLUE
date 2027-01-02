@@ -15,6 +15,7 @@ import {
 	buildSessionTrace,
 	buildTurnNotice,
 	buildWebExportBundle,
+	collectDreamRuleHashes,
 	detectInvoker,
 	detectUnauthorizedChanges,
 	ensureClueStorage,
@@ -112,6 +113,7 @@ import {
 	type InstallTarget,
 	type IntegrationMode,
 } from "./adapters/install.ts";
+import { formatAdapterCapabilities } from "./adapters/status.ts";
 import { readAdapterState } from "./adapters/state.ts";
 import {
 	discoverSetup,
@@ -140,6 +142,7 @@ const PURE_BOOLEAN_FLAGS = new Set([
 	"pinned",
 	"force-pin",
 	"clear",
+	"clear-quote",
 	"rebuild",
 	"quiet",
 	"all-projects",
@@ -371,7 +374,7 @@ Read:
 
 Write (direct commit to Git; conflict-free logical undo):
   clue remember --kind <preference|decision|pitfall> --title "..." --body "..." [--boundary "..."] [--paths "ui,*.tsx"] [--evidence "agy:id#seq"] [--quote "<user's words>"] [--scope <key>] [--tags "a,b"] [--pinned]
-  clue update <id> [--title "..."] [--body "..."] [--boundary "..."] [--paths "..."] [--evidence "..."] [--kind ...] [--scope ...] [--tags "..."] [--quote "..."] [--force-pin] [--if-updated-at <time>]
+  clue update <id> [--title "..."] [--body "..."] [--boundary "..."] [--paths "..."] [--evidence "..."] [--kind ...] [--scope ...] [--tags "..."] [--quote "..." | --clear-quote] [--force-pin] [--if-updated-at <time>]
   clue forget <id> [--reason "..."] [--force-pin]   (archive)
   clue unarchive <id>
   clue pin <id> | clue unpin <id>
@@ -1174,13 +1177,20 @@ async function main(): Promise<void> {
 				.filter(n => Number.isInteger(n) && n > 0);
 			if (ids.length === 0) fail(t("用法：clue get <id...>", "Usage: clue get <id...>"));
 			const items = getMemoriesByIds(paths, ids, true, traceSessionKey(invoker.harness, invoker.session));
+			const quotes = listMemoryQuotes(paths);
 			if (json) {
-				console.log(JSON.stringify({ schemaVersion: 2, memories: items }, null, 2));
+				console.log(
+					JSON.stringify(
+						{ schemaVersion: 2, memories: items.map(m => ({ ...m, quote: quotes.get(m.id) ?? null })) },
+						null,
+						2,
+					),
+				);
 				return;
 			}
 			console.log(
 				items.length > 0
-					? formatMemoryList(items, listMemoryQuotes(paths))
+					? formatMemoryList(items, quotes)
 					: t("未找到对应编号的记忆。", "No memory found for those IDs."),
 			);
 			return;
@@ -1205,11 +1215,24 @@ async function main(): Promise<void> {
 				synonyms: config.synonyms,
 			});
 			const unmatched = unmatchedTerms(query, items, config.synonyms);
+			const quotes = listMemoryQuotes(paths);
 			if (json) {
-				console.log(JSON.stringify({ schemaVersion: 2, query, scope, memories: items, unmatched }, null, 2));
+				console.log(
+					JSON.stringify(
+						{
+							schemaVersion: 2,
+							query,
+							scope,
+							memories: items.map(m => ({ ...m, quote: quotes.get(m.id) ?? null })),
+							unmatched,
+						},
+						null,
+						2,
+					),
+				);
 				return;
 			}
-			console.log(formatMemorySearch(items, listMemoryQuotes(paths), unmatched));
+			console.log(formatMemorySearch(items, quotes, unmatched));
 			return;
 		}
 
@@ -1289,7 +1312,7 @@ async function main(): Promise<void> {
 					source: getFlagStr(flags, "source") ?? (typeof bodyObj.source === "string" ? bodyObj.source : undefined),
 					quote: getFlagStr(flags, "quote") ?? (typeof bodyObj.quote === "string" ? bodyObj.quote : undefined),
 				},
-				{ defaultScope: projectKey, invoker },
+				{ defaultScope: projectKey, invoker, cwd: projectKey === identity.projectKey ? cwd : undefined },
 			);
 			finishWrite(res, json);
 			return;
@@ -1310,6 +1333,8 @@ async function main(): Promise<void> {
 				"expires-at",
 				"pinned",
 				"source",
+				"quote",
+				"clear-quote",
 			];
 			const hasInlineEdit = editFlags.some(key => flags[key] !== undefined);
 			const bodyObj =
@@ -1348,6 +1373,7 @@ async function main(): Promise<void> {
 							: undefined,
 					source: getFlagStr(flags, "source") ?? (typeof bodyObj.source === "string" ? bodyObj.source : undefined),
 					quote: getFlagStr(flags, "quote") ?? (typeof bodyObj.quote === "string" ? bodyObj.quote : undefined),
+					clearQuote: getFlagBool(flags, "clear-quote") || bodyObj.clearQuote === true,
 					forcePin: getFlagBool(flags, "force-pin") || bodyObj.forcePin === true,
 					ifUpdatedAt: getFlagStr(flags, "if-updated-at"),
 				},
@@ -1698,9 +1724,12 @@ async function main(): Promise<void> {
 		}
 
 		case "dream": {
+			const dreamSession = traceSessionKey(invoker.harness, invoker.session) || undefined;
 			const workspace = {
-				projectKey, cwd: projectKey === identity.projectKey ? cwd : undefined,
+				projectKey,
+				cwd: projectKey === identity.projectKey ? cwd : undefined,
 				allProjects: getFlagBool(flags, "all-projects"),
+				session: dreamSession,
 			};
 			if (getFlagBool(flags, "apply")) {
 				const explicitStdin = getFlagBool(flags, "stdin");
@@ -1731,6 +1760,8 @@ async function main(): Promise<void> {
 					operations,
 					markDone: getFlagBool(flags, "mark-done"),
 					forcePin: getFlagBool(flags, "force-pin"),
+					cwd: workspace.cwd,
+					projectKey: workspace.projectKey,
 				});
 				finishWrite(res, json);
 				return;
@@ -1745,7 +1776,8 @@ async function main(): Promise<void> {
 						),
 					);
 				}
-				const meta = markDreamDone(paths, getFlagStr(flags, "summary"), leave);
+				const ruleHashes = collectDreamRuleHashes(config, paths, workspace);
+				const meta = markDreamDone(paths, getFlagStr(flags, "summary"), leave, { ruleHashes, session: dreamSession });
 				console.log(
 					t(
 						`已记录本次记忆体检完成时间：${meta.lastDreamAt}`,
@@ -1755,7 +1787,7 @@ async function main(): Promise<void> {
 				return;
 			}
 			if (json) {
-				console.log(formatDreamJson(buildDreamPlan(config, paths, workspace)));
+				console.log(formatDreamJson(buildDreamPlan(config, paths, { full: getFlagBool(flags, "full"), ...workspace })));
 				return;
 			}
 			console.log(buildDreamPacket(config, paths, { full: getFlagBool(flags, "full"), ...workspace }));
@@ -1887,7 +1919,8 @@ async function main(): Promise<void> {
 					console.log(t("\n🔌 Harness 接入：", "\n🔌 Harness integrations:"));
 					for (const a of adapters) {
 						const icon = !a.detected ? "⚪" : a.wired && !a.warnings.includes("codex-hook-untrusted") ? "✅" : "⚠️";
-						console.log(`  ${icon} ${a.harness.padEnd(15)} ${a.detail}`);
+						const caps = a.detected ? `  [${formatAdapterCapabilities(a.capabilities)}]` : "";
+						console.log(`  ${icon} ${a.harness.padEnd(15)} ${a.detail}${caps}`);
 					}
 				}
 			}

@@ -4,6 +4,7 @@ import { queryMemoryCommits } from "../core/git.ts";
 import { t } from "../core/i18n.ts";
 import { isMergedEntry, readMemories } from "../core/memory-store.ts";
 import type { SqlDatabase } from "../core/sqlite.ts";
+import { textSimilarity } from "../core/text.ts";
 import { openRecallDbForRead, withdrawnMessageIds } from "./db.ts";
 
 /** Which conversation a memory was written in, taken from the commit that wrote it. */
@@ -41,18 +42,51 @@ interface Write {
 	harness: string;
 	recordedAt: string;
 	quote?: string;
+	quoteSavedAt?: string;
+	/** The memory body at the time `quote` was saved, used to spot major later rewrites. */
+	quoteBody?: string;
 }
 
 /**
- * The newest write that quotes the user wins; otherwise the write that created the memory. Some tools do not say
- * which conversation they write from; such a write leads nowhere, but the words saved with it still count.
+ * The newest write that quotes the user wins; an explicit clear removes the quote while keeping the source
+ * conversation. Otherwise the write that created the memory wins. Some tools do not say which conversation
+ * they write from; such a write leads nowhere on its own, but quote updates/clears still apply.
  */
 function writesById(paths: CluePaths, withoutSession = false): Map<number, Write> {
 	const out = new Map<number, Write>();
 	for (const c of queryMemoryCommits(paths.home, { limit: 0 })) {
-		if (c.id === undefined || (!c.session && !withoutSession) || (c.action !== "added" && c.action !== "updated")) continue;
-		if (out.has(c.id) && !c.quote) continue;
-		out.set(c.id, { session: traceSessionKey(c.harness, c.session), harness: c.harness, recordedAt: c.date, quote: c.quote });
+		if (c.id === undefined || (c.action !== "added" && c.action !== "updated")) continue;
+		const existing = out.get(c.id);
+		if (c.clearQuote) {
+			if (existing) {
+				out.set(c.id, {
+					session: existing.session,
+					harness: existing.harness,
+					recordedAt: existing.recordedAt,
+				});
+			}
+			continue;
+		}
+		if (!c.session && !withoutSession) {
+			if (existing && c.quote) {
+				out.set(c.id, {
+					...existing,
+					quote: c.quote,
+					quoteSavedAt: c.date,
+					quoteBody: c.contentBody ?? existing.quoteBody,
+				});
+			}
+			continue;
+		}
+		if (existing && !c.quote) continue;
+		const session = c.session ? traceSessionKey(c.harness, c.session) : (existing?.session ?? "");
+		const harness = c.session ? c.harness : (existing?.harness ?? c.harness);
+		out.set(c.id, {
+			session,
+			harness,
+			recordedAt: c.session || !existing ? c.date : existing.recordedAt,
+			...(c.quote ? { quote: c.quote, quoteSavedAt: c.date, quoteBody: c.contentBody } : {}),
+		});
 	}
 	// A merged entry was not written in a conversation of its own; it leads back to those of its originals.
 	const rows = readMemories(paths);
@@ -75,35 +109,91 @@ export interface MemoryQuote {
 
 /** The user's own words saved with each memory. */
 export function listMemoryQuotes(paths: CluePaths): Map<number, MemoryQuote> {
-	return new Map([...writesById(paths, true)].flatMap(([id, w]) => (w.quote ? [[id, { text: w.quote, savedAt: w.recordedAt }] as const] : [])));
+	return new Map(
+		[...writesById(paths, true)].flatMap(([id, w]) =>
+			w.quote ? [[id, { text: w.quote, savedAt: w.quoteSavedAt ?? w.recordedAt }] as const] : [],
+		),
+	);
 }
 
 export interface QuoteProblem {
 	id: number;
-	/** withdrawn: said only in a message the user took back. missing: not found word for word in the conversation. */
-	problem: "withdrawn" | "missing";
+	/**
+	 * withdrawn: said only in a message the user took back.
+	 * missing: not found verbatim in the conversation.
+	 * stale_body: the memory body changed substantially after this quote was saved.
+	 */
+	problem: "withdrawn" | "missing" | "stale_body";
 }
 
-/** Saved quotes that the conversation they came from does not back up. */
+const STALE_BODY_SIMILARITY = 0.72;
+const ELLIPSIS_SPLIT_RE = /…+|\.{3,}/;
+
+/**
+ * Match a saved quote against a user message. Plain quotes match verbatim (ignoring whitespace/NFKC);
+ * quotes using an ellipsis (`…`, `……`, `...`) split into ordered segments that must all appear in order.
+ */
+export function messageMatchesQuote(content: string, quote: string): boolean {
+	const haystack = squash(content);
+	if (!haystack) return false;
+	if (!ELLIPSIS_SPLIT_RE.test(quote)) {
+		const wanted = squash(quote);
+		return wanted.length > 0 && haystack.includes(wanted);
+	}
+	const parts = quote.split(ELLIPSIS_SPLIT_RE).map(squash).filter(Boolean);
+	if (parts.length === 0) return false;
+	const totalChars = parts.reduce((sum, p) => sum + [...p].length, 0);
+	const longest = parts.reduce((max, p) => Math.max(max, [...p].length), 0);
+	if (totalChars < 6 || longest < 3) return false;
+	let cursor = 0;
+	for (const part of parts) {
+		const idx = haystack.indexOf(part, cursor);
+		if (idx === -1) return false;
+		cursor = idx + part.length;
+	}
+	return true;
+}
+
+/** Saved quotes that their conversation does not back up, or whose memory body changed substantially since. */
 export function findQuoteProblems(paths: CluePaths, ids: ReadonlySet<number>): QuoteProblem[] {
+	const writes = writesById(paths, true);
+	const rowsById = new Map(readMemories(paths).map(r => [r.id, r]));
 	const db = openRecallDbForRead(paths.recallDbPath);
-	if (!db) return [];
+	const out: QuoteProblem[] = [];
 	try {
-		const sessionOf = db.query<{ updated_at: string }>("SELECT updated_at FROM sessions WHERE id = ?");
-		const out: QuoteProblem[] = [];
-		for (const [id, w] of writesById(paths)) {
+		const sessionOf = db ? db.query<{ updated_at: string }>("SELECT updated_at FROM sessions WHERE id = ?") : null;
+		for (const [id, w] of writes) {
 			if (!w.quote || !ids.has(id)) continue;
-			const session = sessionOf.get(w.session);
-			// The index may not have reached the message yet.
-			if (!session || Date.parse(session.updated_at) < Date.parse(w.recordedAt)) continue;
-			const wanted = squash(w.quote);
-			const hits = userMessages(db, w.session).filter(m => squash(m.content).includes(wanted));
-			if (hits.some(m => !m.withdrawn)) continue;
-			out.push({ id, problem: hits.length > 0 ? "withdrawn" : "missing" });
+			let conversationChecked = false;
+			if (db && sessionOf && w.session) {
+				const session = sessionOf.get(w.session);
+				// The index may not have reached the message yet.
+				if (session && Date.parse(session.updated_at) >= Date.parse(w.quoteSavedAt ?? w.recordedAt)) {
+					conversationChecked = true;
+					const hits = userMessages(db, w.session).filter(m => messageMatchesQuote(m.content, w.quote!));
+					if (!hits.some(m => !m.withdrawn)) {
+						out.push({ id, problem: hits.length > 0 ? "withdrawn" : "missing" });
+						continue;
+					}
+				}
+			}
+			const row = rowsById.get(id);
+			if (
+				row &&
+				row.status === "active" &&
+				!isMergedEntry(row) &&
+				w.quoteBody &&
+				row.body !== w.quoteBody &&
+				textSimilarity(w.quoteBody, row.body) < STALE_BODY_SIMILARITY
+			) {
+				out.push({ id, problem: "stale_body" });
+			} else if (!conversationChecked) {
+				continue;
+			}
 		}
 		return out.sort((a, b) => a.id - b.id);
 	} finally {
-		db.close();
+		db?.close();
 	}
 }
 
@@ -152,8 +242,7 @@ function locate(db: SqlDatabase, sessionId: string, w: Write): { status: "quote"
 	// Commit times have whole-second precision, so allow the message to land within the same second.
 	const said = userMessages(db, sessionId).filter(m => !m.withdrawn && (!m.ts || Date.parse(m.ts) < recordedMs + 1000));
 	if (w.quote) {
-		const wanted = squash(w.quote);
-		const hit = said.find(m => squash(m.content).includes(wanted));
+		const hit = said.find(m => messageMatchesQuote(m.content, w.quote!));
 		if (hit) return { status: "quote", seq: hit.seq };
 	}
 	const last = said.find(m => m.ts);

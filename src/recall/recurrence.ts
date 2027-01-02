@@ -86,6 +86,23 @@ function isAssertionOrToolNoise(error: string): boolean {
 	if (/^(?:error\s*[:：]\s*)?there\s+were\s+sandbox\s+errors\s+that\s+may\s+or\s+may\s+not\s+be\s+related\s+to\s+the\s+failure\b/i.test(text)) {
 		return true;
 	}
+	// One-off CLI / shell / jq syntax & flag typos are not recurring project pitfalls.
+	if (/^jq:\s*(?:error|parse\s+error|compile\s+error)\b/i.test(text)) {
+		return true;
+	}
+	if (
+		/^(?:(?:ba|z|da|a)?sh:\s*(?:line\s+\d+:\s*)?)?(?:syntax\s+error\s+near\s+unexpected\s+token|unexpected\s+EOF\s+while\s+looking\s+for|parse\s+error\s+near\b|unmatched\s+quote|unterminated\s+quoted\s+string|bad\s+substitution|event\s+not\s+found)\b/i.test(
+			text,
+		)
+	) {
+		return true;
+	}
+	if (/^(?:usage|用法)\s*[:：]/i.test(text)) {
+		return true;
+	}
+	if (/^(?:(?:[A-Za-z0-9_.-]+:\s*)?)(?:unknown|unrecognized|invalid|illegal)\s+(?:option|flag|argument)\b/i.test(text)) {
+		return true;
+	}
 	return false;
 }
 

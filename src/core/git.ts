@@ -34,6 +34,10 @@ export interface ParsedMemoryCommit {
 	session: string;
 	/** The user's own words behind this write, as passed by the caller. */
 	quote?: string;
+	/** True when this commit explicitly cleared a previously saved quote. */
+	clearQuote?: boolean;
+	/** Memory body recorded in this commit (stripped of `[scope] ` prefix), when present. */
+	contentBody?: string;
 	reverts: string[];
 }
 
@@ -342,6 +346,17 @@ export function parseRawCommitRecord(rec: string): ParsedMemoryCommit | null {
 				.filter(Boolean)
 		: undefined;
 
+	const bodyLines = body.split(/\r?\n/).slice(1);
+	let contentBody: string | undefined;
+	for (const line of bodyLines) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		const m = trimmed.match(/^\[[^\]]+\]\s+(.+)$/);
+		if (m) contentBody = m[1]!.trim();
+		break;
+	}
+	const clearQuoteRaw = trailerFirst(body, "Clue-Quote-Clear").toLowerCase();
+
 	return {
 		sha,
 		shortSha: sha.slice(0, 7),
@@ -359,6 +374,8 @@ export function parseRawCommitRecord(rec: string): ParsedMemoryCommit | null {
 		harness: trailerFirst(body, "Clue-Harness"),
 		session: trailerFirst(body, "Clue-Session"),
 		quote: trailerFirst(body, "Clue-Quote") || undefined,
+		clearQuote: clearQuoteRaw === "true" || clearQuoteRaw === "1" ? true : undefined,
+		contentBody,
 		reverts,
 	};
 }

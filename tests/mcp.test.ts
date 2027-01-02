@@ -994,4 +994,60 @@ main().catch(err => {
 			cleanup();
 		}
 	});
+
+	test("memory_update supports clearing saved quotes via empty string or clearQuote", () => {
+		const { ctx, cleanup } = makeTempEnv();
+		try {
+			const addRes = handleMcpRequest(
+				{
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: {
+						name: "memory_remember",
+						arguments: { kind: "preference", title: "日志格式", body: "默认输出纯文本日志。", quote: "日志别用彩色转义码" },
+					},
+				},
+				ctx,
+			);
+			expect((addRes?.result as { isError?: boolean }).isError).not.toBe(true);
+
+			const beforeGet = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_get", arguments: { ids: [1] } } },
+				ctx,
+			);
+			expect(toolTextOf(beforeGet)).toContain("日志别用彩色转义码");
+
+			// Clear via empty string
+			const clearEmpty = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "memory_update", arguments: { id: 1, quote: "" } } },
+				ctx,
+			);
+			expect((clearEmpty?.result as { isError?: boolean }).isError).not.toBe(true);
+			const afterEmpty = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "memory_get", arguments: { ids: [1] } } },
+				ctx,
+			);
+			expect(toolTextOf(afterEmpty)).toContain("没有保存用户原话");
+
+			// Re-add quote and clear via clearQuote: true
+			const reAdd = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "memory_update", arguments: { id: 1, quote: "改成 JSON 日志" } } },
+				ctx,
+			);
+			expect((reAdd?.result as { isError?: boolean }).isError).not.toBe(true);
+			const clearBool = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "memory_update", arguments: { id: 1, clearQuote: true } } },
+				ctx,
+			);
+			expect((clearBool?.result as { isError?: boolean }).isError).not.toBe(true);
+			const afterBool = handleMcpRequest(
+				{ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "memory_get", arguments: { ids: [1] } } },
+				ctx,
+			);
+			expect(toolTextOf(afterBool)).toContain("没有保存用户原话");
+		} finally {
+			cleanup();
+		}
+	});
 });

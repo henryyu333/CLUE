@@ -11,6 +11,7 @@ import {
 	buildDreamPlan,
 	buildReceiptData,
 	buildSessionTrace,
+	collectDreamRuleHashes,
 	ensureClueStorage,
 	evaluateMemoryHealth,
 	executeDreamPlan,
@@ -309,7 +310,8 @@ function listTools(worker: boolean, profile: "full" | "compact" = "full"): McpTo
 					aliases: { type: "array", items: { type: "string" } },
 					expiresAt: { type: "string" },
 					source: { type: "string" },
-					quote: { type: "string" },
+					quote: { type: "string", description: 'Verbatim user quote; pass "" to clear the saved quote' },
+					clearQuote: { type: "boolean", description: "Set true to clear a previously saved user quote" },
 					session: { type: "string" },
 				},
 				required: ["id"],
@@ -719,7 +721,7 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					source: asStr(args.source),
 					quote: asStr(args.quote),
 				},
-				{ defaultScope: projectKey, invoker },
+				{ defaultScope: projectKey, invoker, cwd: projectKey === identity.projectKey ? cwd : undefined },
 			);
 			return toolText(res.message, !res.ok);
 		}
@@ -754,7 +756,8 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					aliases: asStrArray(args.aliases) ?? (typeof args.aliases === "string" ? args.aliases : undefined),
 					expiresAt: args.expiresAt !== undefined ? String(args.expiresAt) : undefined,
 					source: args.source !== undefined ? String(args.source) : undefined,
-					quote: asStr(args.quote),
+					quote: typeof args.quote === "string" ? args.quote : undefined,
+					clearQuote: asBool(args.clearQuote),
 					forcePin: false,
 				},
 				{ defaultScope: projectKey, invoker },
@@ -844,15 +847,17 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 
 		case "memory_dream": {
 			const workspace = {
-				projectKey, cwd: projectKey === identity.projectKey ? cwd : undefined,
+				projectKey,
+				cwd: projectKey === identity.projectKey ? cwd : undefined,
 				allProjects: asBool(args.allProjects),
+				session: traceSession || undefined,
 			};
 			const action = asStr(args.action)?.toLowerCase() ?? "plan";
 			if (action === "plan") {
 				const fmt = parseOutputFormat(args.format);
 				if (!fmt.ok) return toolText(fmt.message, true);
 				if (fmt.format === "json") {
-					return toolText(formatDreamJson(buildDreamPlan(config, paths, workspace)));
+					return toolText(formatDreamJson(buildDreamPlan(config, paths, { full: asBool(args.full), ...workspace })));
 				}
 				return toolText(buildDreamPacket(config, paths, { full: asBool(args.full), ...workspace }));
 			}
@@ -876,7 +881,8 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 						true,
 					);
 				}
-				const meta = markDreamDone(paths, asStr(args.summary), leave);
+				const ruleHashes = collectDreamRuleHashes(config, paths, workspace);
+				const meta = markDreamDone(paths, asStr(args.summary), leave, { ruleHashes, session: traceSession || undefined });
 				return toolText(
 					t(
 						`已记录本次记忆体检完成时间：${meta.lastDreamAt}`,
@@ -905,6 +911,8 @@ function callTool(name: string, args: Record<string, unknown>, ctx: McpRuntimeCo
 					operations,
 					markDone: asBool(args.markDone),
 					forcePin: false,
+					cwd: workspace.cwd,
+					projectKey: workspace.projectKey,
 				});
 				return toolText(res.message, !res.ok);
 			}

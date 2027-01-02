@@ -355,4 +355,23 @@ describe("queryErrorHistory", () => {
 		expect(queryErrorHistory([s], "sqlite busy")).toHaveLength(1);
 		expect(queryErrorHistory([s], "数据库")).toHaveLength(1);
 	});
+
+	test("filters out one-off jq, shell syntax, and CLI usage/option typos from recurring candidates", () => {
+		const s1 = session("s1", "demo", [
+			ev("e1", 1, "jq '.a[' data.json", "jq: parse error: Invalid numeric literal at line 1, column 4", { exitCode: 4 }),
+			ev("e2", 2, "bash -c 'if true'", "bash: syntax error near unexpected token `newline'", { exitCode: 2 }),
+			ev("e3", 3, "git --bogus", "unknown option: --bogus", { exitCode: 129 }),
+			ev("e4", 4, "tool", "usage: tool <subcommand> [options]", { exitCode: 2 }),
+			ev("e5", 5, "curl http://127.0.0.1:9999", "ECONNREFUSED 127.0.0.1:9999", { exitCode: 7 }),
+		]);
+		const s2 = session("s2", "demo", [
+			ev("e6", 1, "jq '.b[' other.json", "jq: parse error: Invalid numeric literal at line 1, column 4", { exitCode: 4 }),
+			ev("e7", 2, "bash -c 'for x'", "bash: syntax error near unexpected token `newline'", { exitCode: 2 }),
+			ev("e8", 3, "git --bogus", "unknown option: --bogus", { exitCode: 129 }),
+			ev("e9", 4, "tool", "usage: tool <subcommand> [options]", { exitCode: 2 }),
+			ev("e10", 5, "curl http://127.0.0.1:9999", "ECONNREFUSED 127.0.0.1:9999", { exitCode: 7 }),
+		]);
+		const candidates = findRecurringProblems([s1, s2], []);
+		expect(candidates.map(c => c.error)).toEqual(["ECONNREFUSED 127.0.0.1:9999"]);
+	});
 });

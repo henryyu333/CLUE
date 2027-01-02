@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { t } from "../core/i18n.ts";
+import { TOOL_HARNESSES } from "../recall/tool-records.ts";
 import {
 	hasYamlUncommentedPattern,
 	isRecord,
@@ -26,6 +27,17 @@ import {
 
 export { ADAPTER_TARGETS, INTEGRATION_MODE_DESCRIPTIONS, isIntegrationMode, type AdapterTier, type InstallTarget, type IntegrationMode } from "./registry.ts";
 
+export interface AdapterCapabilities {
+	/** Automatic boot snapshot injection (pinned core + title index + brief). */
+	bootInject: boolean;
+	/** Per-turn intent hints (start / wrap-up / dream / explicit memory edit). */
+	turnNotice: boolean;
+	/** How user-facing notices (tidy reminders, integrity alerts) are delivered. */
+	userNotices: "direct" | "via-model" | "none";
+	/** Whether clue can read tool calls from this harness's raw logs (`--include-tools`, `--file`, `--commit`). */
+	toolRecords: boolean;
+}
+
 export interface HarnessAdapterStatus {
 	harness: InstallTarget;
 	tier: AdapterTier;
@@ -41,7 +53,38 @@ export interface HarnessAdapterStatus {
 	supportedModes: readonly IntegrationMode[];
 	recommendedMode: IntegrationMode;
 	recommendationReason: string;
+	capabilities: AdapterCapabilities;
 	detail: string;
+}
+
+const DIRECT_NOTICE_HARNESSES = new Set<InstallTarget>(["omp", "pi", "claude", "codex"]);
+
+function computeCapabilities(
+	target: InstallTarget,
+	tier: AdapterTier,
+	currentMode: IntegrationMode | null,
+	wired: boolean,
+): AdapterCapabilities {
+	const nativeActive = wired ? currentMode === "native" && tier !== "mcp-only" : tier !== "mcp-only";
+	const userNotices: AdapterCapabilities["userNotices"] = !nativeActive
+		? "none"
+		: DIRECT_NOTICE_HARNESSES.has(target)
+			? "direct"
+			: "via-model";
+	return {
+		bootInject: nativeActive,
+		turnNotice: nativeActive,
+		userNotices,
+		toolRecords: TOOL_HARNESSES.includes(target),
+	};
+}
+
+export function formatAdapterCapabilities(cap: AdapterCapabilities): string {
+	const mark = (ok: boolean) => (ok ? "✓" : "✗");
+	return t(
+		`开场注入 ${mark(cap.bootInject)} · 每轮提醒 ${mark(cap.turnNotice)} · 工具记录 ${mark(cap.toolRecords)}`,
+		`boot ${mark(cap.bootInject)} · turn-hints ${mark(cap.turnNotice)} · tool-logs ${mark(cap.toolRecords)}`,
+	);
 }
 
 export const CLUE_HOOK_PATTERN = /\bclue(?:\.(?:exe|cmd))?\\?["']?\s+hook\b|[/\\]cli\.ts\\?["']?\s+hook\b/i;
@@ -336,6 +379,8 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 				.filter(Boolean)
 				.join(" · ");
 		}
+		const currentMode = inferCurrentMode(fields.hookWired, fields.mcpWired, fields.mcpProfile, fields.skillWired);
+		const capabilities = computeCapabilities(target, spec.tier, currentMode, wired);
 		return {
 			harness: target,
 			tier: spec.tier,
@@ -347,10 +392,11 @@ export function inspectHarnessAdapters(homeDir = homedir(), platform = process.p
 			nativeMemoryDisabled: fields.nativeMemoryDisabled,
 			warnings,
 			wired,
-			currentMode: inferCurrentMode(fields.hookWired, fields.mcpWired, fields.mcpProfile, fields.skillWired),
+			currentMode,
 			supportedModes: [...getSupportedIntegrationModes(spec)],
 			recommendedMode: recommended.mode,
 			recommendationReason: recommended.reason,
+			capabilities,
 			detail,
 		};
 	}

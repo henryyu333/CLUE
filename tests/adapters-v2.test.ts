@@ -1095,13 +1095,16 @@ describe("multi-host install and symmetric uninstall", () => {
 				}
 				const sourceAgain = installHarnessAdapter({ ...sourceBase, mode: "native" });
 				expect(sourceAgain.ok).toBe(true);
+				expect(sourceAgain.changes.some(c => c.startsWith("unchanged "))).toBe(true);
+				expect(sourceAgain.changes.some(c => c.startsWith("backup "))).toBe(false);
 				for (const ext of ["clue-memory.ts", "clue-memory.js"]) {
 					const left = readdirSync(extDir).filter(name => name.startsWith(`${ext}.clue-bak-`));
 					expect(left).toHaveLength(3);
 					expect(left).toContain(`${ext}.clue-bak-2024-01-01T00-00-00`);
+					expect(left).toContain(`${ext}.clue-bak-2024-01-05T00-00-00`);
 				}
-				expect(sourceAgain.notes.join("\n")).toContain("清理了 3 份旧的配置备份");
-				expect(sourceAgain.notes.join("\n")).toContain("清理了 2 份旧的配置备份");
+				expect(sourceAgain.notes.join("\n")).toContain("清理了 2 份旧的配置备份：clue-memory.ts");
+				expect(sourceAgain.notes.join("\n")).toContain("清理了 2 份旧的配置备份：clue-memory.js");
 
 				const homeCompiled = join(root, "home-compiled");
 				const compiledDir = join(homeCompiled, ".omp", "agent", "extensions");
@@ -1129,6 +1132,22 @@ describe("multi-host install and symmetric uninstall", () => {
 					expect(left).toContain(`${ext}.clue-bak-2024-01-01T00-00-00`);
 				}
 				expect(compiledInstall.notes.join("\n")).toContain("清理了 2 份旧的配置备份");
+
+				// Re-installing the identical compiled extension skips rewriting and creates no new backup.
+				const compiledAgain = installHarnessAdapter({
+					target: "omp",
+					mode: "native",
+					homeDir: homeCompiled,
+					clueHome: join(root, "memory-compiled"),
+					clueBin: "/opt/bin/clue",
+					platform: "linux",
+					compiled: true,
+					extensionContent: "// compiled extension\n",
+				});
+				expect(compiledAgain.ok).toBe(true);
+				expect(compiledAgain.changes.some(c => c.startsWith("unchanged "))).toBe(true);
+				expect(compiledAgain.changes.some(c => c.startsWith("backup "))).toBe(false);
+				expect(readdirSync(compiledDir).filter(name => name.startsWith("clue-memory.js.clue-bak-"))).toHaveLength(3);
 			} finally {
 				cleanup();
 			}
@@ -1898,6 +1917,44 @@ describe("setup-v2 segment 1: modes, state, custom MCP, and new host adapters", 
 			const empty = runCli(["uninstall", "--all"], { home, memory, cwd: root, extraEnv });
 			expect(empty.status).toBe(0);
 			expect(empty.stdout).not.toContain("keep shared skill");
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("doctor --adapters reports per-harness capabilities (boot injection, turn notices, tool logs)", () => {
+		const { root, cleanup } = tempDir("clue-v2-doctor-caps-");
+		try {
+			const home = join(root, "home");
+			const memory = join(root, "memory");
+			mkdirSync(join(home, ".omp"), { recursive: true });
+			mkdirSync(join(home, ".cursor"), { recursive: true });
+			mkdirSync(join(home, ".gemini", "antigravity"), { recursive: true });
+			const extraEnv = {
+				XDG_CONFIG_HOME: join(home, ".config"),
+				XDG_DATA_HOME: join(home, ".local", "share"),
+				APPDATA: join(home, "AppData", "Roaming"),
+				LOCALAPPDATA: join(home, "AppData", "Local"),
+			};
+			expect(runCli(["install", "omp", "--bin", "/opt/bin/clue"], { home, memory, cwd: root, extraEnv }).status).toBe(0);
+			expect(runCli(["install", "cursor", "--bin", "/opt/bin/clue"], { home, memory, cwd: root, extraEnv }).status).toBe(0);
+
+			const docText = runCli(["doctor", "--adapters"], { home, memory, cwd: root, extraEnv });
+			expect(docText.status).toBe(0);
+			expect(docText.stdout).toContain("开场注入 ✓ · 每轮提醒 ✓ · 工具记录 ✓");
+			expect(docText.stdout).toContain("开场注入 ✗ · 每轮提醒 ✗ · 工具记录 ✗");
+
+			const docJson = runCli(["doctor", "--adapters", "--json"], { home, memory, cwd: root, extraEnv });
+			const parsed = JSON.parse(docJson.stdout) as {
+				adapters: Array<{
+					harness: string;
+					capabilities: { bootInject: boolean; turnNotice: boolean; userNotices: string; toolRecords: boolean };
+				}>;
+			};
+			const byName = new Map(parsed.adapters.map(a => [a.harness, a.capabilities]));
+			expect(byName.get("omp")).toEqual({ bootInject: true, turnNotice: true, userNotices: "direct", toolRecords: true });
+			expect(byName.get("agy")).toEqual({ bootInject: true, turnNotice: true, userNotices: "via-model", toolRecords: true });
+			expect(byName.get("cursor")).toEqual({ bootInject: false, turnNotice: false, userNotices: "none", toolRecords: false });
 		} finally {
 			cleanup();
 		}

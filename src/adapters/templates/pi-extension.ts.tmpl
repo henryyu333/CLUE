@@ -7,6 +7,7 @@ import {
 	buildReceiptData,
 	buildSessionTrace,
 	buildTurnNotice,
+	collectDreamRuleHashes,
 	describeCommitsSince,
 	detectInvoker,
 	ensureClueStorage,
@@ -596,6 +597,7 @@ export default function clueMemory(pi: HostApi) {
 				{
 					defaultScope: resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes),
 					invoker: invokerOf(ctx),
+					cwd: ctx.cwd,
 				},
 			);
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
@@ -605,7 +607,7 @@ export default function clueMemory(pi: HostApi) {
 	registerMemoryTool({
 		name: "memory_update",
 		label: "Update memory (clue)",
-		description: "Update an existing non-pinned memory by ID and commit to Git.",
+		description: "Update an existing non-pinned memory by ID and commit to Git. Pass clearQuote: true or quote: \"\" to remove a saved quote.",
 		loadMode: "discoverable",
 		approval: "allow",
 		parameters: z.object({
@@ -620,6 +622,7 @@ export default function clueMemory(pi: HostApi) {
 			tags: z.array(z.string()).optional(),
 			source: z.string().optional(),
 			quote: z.string().optional(),
+			clearQuote: z.boolean().optional(),
 		}),
 		async execute(
 			_id: string,
@@ -635,6 +638,7 @@ export default function clueMemory(pi: HostApi) {
 				tags?: string[];
 				source?: string;
 				quote?: string;
+				clearQuote?: boolean;
 			},
 			_s: unknown,
 			_u: unknown,
@@ -811,6 +815,9 @@ export default function clueMemory(pi: HostApi) {
 			ctx: HostContext,
 		) {
 			const action = params.action ?? "plan";
+			const projectKey = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
+			const dreamSession = traceSessionKey(HARNESS, sessionId(ctx)) || undefined;
+			const workspace = { cwd: ctx.cwd, projectKey, allProjects: params.allProjects === true, session: dreamSession };
 			if (action === "plan") {
 				if (params.format !== undefined && params.format !== "text" && params.format !== "json") {
 					return {
@@ -826,10 +833,8 @@ export default function clueMemory(pi: HostApi) {
 						],
 					};
 				}
-				const projectKey = resolveProjectKey(ctx.cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
-				const workspace = { cwd: ctx.cwd, projectKey, allProjects: params.allProjects === true };
 				const text = params.format === "json"
-					? formatDreamJson(buildDreamPlan(config, paths, workspace))
+					? formatDreamJson(buildDreamPlan(config, paths, { ...workspace, full: params.full === true }))
 					: buildDreamPacket(config, paths, { ...workspace, full: params.full === true });
 				return { content: [{ type: "text", text }] };
 			}
@@ -849,7 +854,8 @@ export default function clueMemory(pi: HostApi) {
 						],
 					};
 				}
-				const meta = markDreamDone(paths, params.summary, leave);
+				const ruleHashes = collectDreamRuleHashes(config, paths, workspace);
+				const meta = markDreamDone(paths, params.summary, leave, { ruleHashes, session: dreamSession });
 				return {
 					content: [
 						{
@@ -868,6 +874,8 @@ export default function clueMemory(pi: HostApi) {
 				operations: params.operations,
 				markDone: params.markDone === true,
 				forcePin: false,
+				cwd: ctx.cwd,
+				projectKey,
 			});
 			return { isError: !res.ok, content: [{ type: "text", text: res.message }] };
 		},

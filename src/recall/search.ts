@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
+import type { ClueConfig } from "../core/config.ts";
 import { t } from "../core/i18n.ts";
+import { classifyPromptIntent } from "../core/intent.ts";
+import { isHarnessInternalDir, resolveProjectKey } from "../core/project.ts";
 import {
 	extractBestSnippet,
 	normalizeSearchText,
@@ -360,13 +363,19 @@ export function getRecentProjectSessionAnchors(
 /** Return recent non-noise sessions across all projects since `afterIso`, used by incremental `clue dream`. */
 export function getRecentUnreviewedSessions(
 	dbPath: string,
-	options: { afterIso?: string | null; limit?: number; dispatchedMarkers?: readonly string[] } = {},
+	options: {
+		afterIso?: string | null;
+		limit?: number;
+		dispatchedMarkers?: readonly string[];
+		excludeSessionIds?: readonly string[];
+	} = {},
 ): RecentSessionAnchor[] {
 	const db = openRecallDbForRead(dbPath);
 	if (!db) return [];
 	try {
 		const limit = Math.max(1, Math.min(16, options.limit ?? 8));
 		const afterIso = options.afterIso?.trim() || "";
+		const excluded = new Set((options.excludeSessionIds ?? []).map(s => s.trim()).filter(Boolean));
 		const rows = (
 			afterIso
 				? db
@@ -398,7 +407,14 @@ export function getRecentUnreviewedSessions(
 			msg_count: number;
 		}>;
 
-		return ownSessionsFirst(rows, loadDispatchCheck(db, options.dispatchedMarkers), limit).map(r => ({
+		const filtered = rows.filter(r => {
+			if (excluded.has(r.id)) return false;
+			const first = r.first_user_msg || r.title || "";
+			if (first && classifyPromptIntent(first).isDream) return false;
+			return true;
+		});
+
+		return ownSessionsFirst(filtered, loadDispatchCheck(db, options.dispatchedMarkers), limit).map(r => ({
 			id: r.id,
 			harness: r.harness,
 			project: r.project,
@@ -410,6 +426,55 @@ export function getRecentUnreviewedSessions(
 		}));
 	} catch {
 		return [];
+	} finally {
+		db.close();
+	}
+}
+
+/**
+ * Resolve existing on-disk directories for project scopes by scanning recent indexed sessions in `recall.db`.
+ * Used during global/all-projects reviews so relative `ruleFiles` and project rule files can be discovered
+ * without hardcoding user paths.
+ */
+export function discoverProjectDirs(
+	dbPath: string,
+	scopes: Iterable<string>,
+	config: Pick<ClueConfig, "workspaceRoots" | "projectAliases" | "worktreeSuffixes">,
+	homeDir?: string,
+): Map<string, string> {
+	const wanted = new Set<string>();
+	for (const s of scopes) {
+		const clean = s.trim().toLowerCase();
+		if (clean && clean !== "global") wanted.add(clean);
+	}
+	const out = new Map<string, string>();
+	if (wanted.size === 0) return out;
+	const db = openRecallDbForRead(dbPath);
+	if (!db) return out;
+	try {
+		const placeholders = [...wanted].map(() => "?").join(", ");
+		const rows = db
+			.query<{ project: string; cwd: string }>(
+				`SELECT project, cwd FROM sessions
+				 WHERE is_noise = 0 AND cwd != '' AND LOWER(project) IN (${placeholders})
+				 ORDER BY updated_at DESC`,
+			)
+			.all(...wanted);
+		const checked = new Set<string>();
+		for (const row of rows) {
+			const proj = row.project.trim().toLowerCase();
+			if (!wanted.has(proj) || out.has(proj)) continue;
+			const cwd = row.cwd.trim();
+			if (!cwd || checked.has(cwd)) continue;
+			checked.add(cwd);
+			if (!existsSync(cwd) || isHarnessInternalDir(cwd, homeDir)) continue;
+			const resolved = resolveProjectKey(cwd, config.workspaceRoots, config.projectAliases, config.worktreeSuffixes);
+			if (resolved === proj) out.set(proj, cwd);
+			if (out.size === wanted.size) break;
+		}
+		return out;
+	} catch {
+		return out;
 	} finally {
 		db.close();
 	}

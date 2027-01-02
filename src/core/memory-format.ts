@@ -33,7 +33,7 @@ export function formatMemoryDetail(m: MemoryWithStats, quote?: MemoryQuote): str
 		: "";
 	const boundary = m.boundary ? t(`  边界：${m.boundary}`, `  Applies to: ${m.boundary}`) : "";
 	const paths = m.paths && m.paths.length > 0 ? t(`  范围：${m.paths.join(", ")}`, `  Paths: ${m.paths.join(", ")}`) : "";
-	const evidence = m.evidence ? t(`  原文：${m.evidence}`, `  Evidence: ${m.evidence}`) : "";
+	const evidence = m.evidence ? t(`  证据：${m.evidence}`, `  Evidence: ${m.evidence}`) : "";
 	const aliases = m.aliases && m.aliases.length > 0 ? t(`  别名：${m.aliases.join(", ")}`, `  Aliases: ${m.aliases.join(", ")}`) : "";
 	const expires = m.expires_at ? t(`  复核期：${m.expires_at.slice(0, 10)}`, `  Review by: ${m.expires_at.slice(0, 10)}`) : "";
 	const tags = m.tags.length > 0 ? t(`  标签：${m.tags.join(", ")}`, `  Tags: ${m.tags.join(", ")}`) : "";

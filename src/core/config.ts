@@ -73,6 +73,8 @@ export interface ClueConfig {
 	workspaceRoots: readonly string[];
 	/** Optional remoteKey -> projectKey overrides to disambiguate colliding repository names across orgs. */
 	projectAliases: Readonly<Record<string, string>>;
+	/** Optional projectKey -> directory overrides used to locate project rule files during global reviews. */
+	projectDirs: Readonly<Record<string, string>>;
 	/** Optional substring allowlist of flagship model names permitted to trigger/run memory dream consolidation. */
 	dreamModelAllowlist: readonly string[];
 	/** Optional user-defined bilingual synonym groups for query expansion (`term -> peers`). */
@@ -301,6 +303,7 @@ interface RawClueConfig {
 	worktreeSuffixes?: string[];
 	workspaceRoots?: string[];
 	projectAliases?: Record<string, string>;
+	projectDirs?: Record<string, string>;
 	dreamModelAllowlist?: string[];
 	synonyms?: Record<string, string[]>;
 	ruleFiles?: unknown;
@@ -328,6 +331,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 	let worktreeSuffixes: readonly string[] = DEFAULT_WORKTREE_SUFFIXES;
 	let workspaceRoots: readonly string[] = DEFAULT_WORKSPACE_ROOTS;
 	let projectAliases: Record<string, string> = {};
+	let projectDirs: Record<string, string> = {};
 	let dreamModelAllowlist: readonly string[] = [];
 	let synonyms: Record<string, readonly string[]> = {};
 	let ruleFiles: string[] = [];
@@ -376,6 +380,14 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 					const cleanK = k.trim().toLowerCase();
 					const cleanV = String(v ?? "").trim().toLowerCase();
 					if (cleanK && cleanV) projectAliases[cleanK] = cleanV;
+				}
+			}
+			if (raw.projectDirs && typeof raw.projectDirs === "object" && !Array.isArray(raw.projectDirs)) {
+				for (const [k, v] of Object.entries(raw.projectDirs)) {
+					const cleanK = k.trim().toLowerCase();
+					const rawPath = typeof v === "string" ? v.trim() : "";
+					if (!cleanK || !rawPath) continue;
+					projectDirs[cleanK] = rawPath.startsWith("~/") || rawPath === "~" ? join(homedir(), rawPath.slice(1)) : resolve(rawPath);
 				}
 			}
 			if (Array.isArray(raw.dreamModelAllowlist)) {
@@ -430,6 +442,7 @@ export function loadClueConfig(explicitHome?: string): ClueConfig {
 		worktreeSuffixes,
 		workspaceRoots,
 		projectAliases,
+		projectDirs,
 		dreamModelAllowlist,
 		synonyms,
 		ruleFiles,

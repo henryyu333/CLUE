@@ -1,3 +1,4 @@
+import { listMemoryQuotes } from "../recall/origin.ts";
 import { isWorkerRole, type ClueConfig, type CluePaths, type InvokerInfo } from "./config.ts";
 import { plural, t } from "./i18n.ts";
 import { withMemoryLock } from "./lock.ts";
@@ -26,9 +27,12 @@ import {
 	type RememberInput,
 	type UpdateMemoryInput,
 } from "./memory-store.ts";
-import { findRelated } from "./related.ts";
+import { findRelated, findRelatedRules, MIN_RULE_SIMILARITY_ON_SAVE } from "./related.ts";
+import { listRuleFiles, readRulePassages } from "./rule-files.ts";
 import {
+	charCount,
 	cleanLine,
+	localDay,
 	normalizeForMatch,
 	normalizePaths,
 	normalizeScope,
@@ -47,7 +51,7 @@ export function rememberMemory(
 	config: ClueConfig,
 	paths: CluePaths,
 	input: RememberInput,
-	ctx: { defaultScope?: string | null; invoker: InvokerInfo },
+	ctx: { defaultScope?: string | null; invoker: InvokerInfo; cwd?: string },
 ): MemoryWriteResult {
 	if (isWorkerRole()) return { ok: false, message: workerRefusal() };
 	if (!isMemoryKind(input.kind)) {
@@ -169,6 +173,30 @@ export function rememberMemory(
 				),
 			);
 		}
+		if (row.kind !== "pitfall" && ctx.cwd) {
+			try {
+				const ruleFiles = listRuleFiles(config.ruleFiles, ctx.cwd, undefined, {
+					projectKey: ctx.defaultScope,
+					includeGlobal: false,
+					computeHashes: false,
+				});
+				if (ruleFiles.files.length > 0) {
+					const hit = findRelatedRules([row], readRulePassages(ruleFiles.files), MIN_RULE_SIMILARITY_ON_SAVE)[0];
+					if (hit) {
+						const excerpt = charCount(hit.text) > 50 ? `${[...hit.text].slice(0, 50).join("")}…` : hit.text;
+						notes.push(
+							t(
+								`提示：规则文件 ${hit.path}:${hit.line} 已有相近说法「${excerpt}」；如果只是重复规则或要改规则，建议直接改文件并用 \`clue undo\` 撤回本条。`,
+								`Tip: rule file ${hit.path}:${hit.line} already has similar wording ("${excerpt}"); if this repeats or changes a rule, consider editing that file and running \`clue undo\`.`,
+							),
+						);
+					}
+				}
+			} catch {
+				// Rule file lookup is advisory and must never block saving a memory.
+			}
+		}
+
 		if (row.kind === "pitfall") {
 			const looksProcedural = /(?:第一步|第二步|步骤[:：]|(?:^|\s)1[.)、]\s*.+(?:\s|；|;)2[.)、])/.test(row.body);
 			if (looksProcedural) {
@@ -260,6 +288,27 @@ export function updateMemory(
 			}
 		}
 
+		const prevQuote = listMemoryQuotes(paths).get(prev.id);
+		const wantsClearQuote = input.clearQuote === true || (input.quote !== undefined && input.quote.trim() === "");
+		const hasNewQuoteInput = !wantsClearQuote && input.quote !== undefined;
+		const nextQuote = hasNewQuoteInput ? quoteTrailer(input.quote) : undefined;
+		if (hasNewQuoteInput && !nextQuote) {
+			return {
+				ok: false,
+				message: t(
+					"提供的 quote 命中了安全规则（可能含凭据或敏感信息），已拒绝保存。",
+					"The provided quote matched a safety rule (it may contain a credential or sensitive text) and was not saved.",
+				),
+			};
+		}
+		const quoteCleared = wantsClearQuote && prevQuote !== undefined;
+		const quoteUpdated = nextQuote !== undefined && nextQuote !== prevQuote?.text;
+
+		const prevUpdatedMs = Date.parse(prev.updated_at);
+		const nowIso = new Date(
+			Number.isFinite(prevUpdatedMs) ? Math.max(Date.now(), prevUpdatedMs + 1) : Date.now(),
+		).toISOString();
+
 		const next: Memory = {
 			...prev,
 			kind: input.kind && isMemoryKind(input.kind) ? input.kind : prev.kind,
@@ -269,7 +318,7 @@ export function updateMemory(
 			tags: input.tags !== undefined ? normalizeTags(input.tags) : prev.tags,
 			pinned: typeof input.pinned === "boolean" ? input.pinned : prev.pinned,
 			source: input.source !== undefined ? cleanLine(input.source) : prev.source,
-			updated_at: new Date().toISOString(),
+			updated_at: nowIso,
 		};
 		if (nextBoundary) next.boundary = nextBoundary;
 		else delete next.boundary;
@@ -324,10 +373,20 @@ export function updateMemory(
 			(next.expires_at ?? "") !== (prev.expires_at ?? "") ||
 			(next.aliases ?? []).join(",") !== (prev.aliases ?? []).join(",") ||
 			(next.paths ?? []).join(",") !== (prev.paths ?? []).join(",") ||
-			next.tags.join(",") !== prev.tags.join(",");
+			next.tags.join(",") !== prev.tags.join(",") ||
+			quoteCleared ||
+			quoteUpdated;
 		if (!changed) return { ok: false, message: t(`记忆 #${prev.id} 没有实质改动。`, `Memory #${prev.id} has no substantive changes.`) };
 
 		const updatedRows = rows.map((r, i) => (i === idx ? next : r));
+		const detailText =
+			prev.title !== next.title
+				? t(`原：${prev.title}`, `Was: ${prev.title}`)
+				: quoteCleared && next.body === prev.body
+					? t("清空用户原话", "Cleared user quote")
+					: quoteUpdated && next.body === prev.body
+						? t("更新用户原话", "Updated user quote")
+						: next.body.slice(0, 96);
 		const commitRes = writeAndCommitMemories(
 			paths,
 			updatedRows,
@@ -340,20 +399,31 @@ export function updateMemory(
 				"Clue-Kind": next.kind,
 				"Clue-Scope": next.scope,
 				"Clue-Title": next.title,
-				"Clue-Detail": prev.title !== next.title ? t(`原：${prev.title}`, `Was: ${prev.title}`) : next.body.slice(0, 96),
+				"Clue-Detail": detailText,
 				"Clue-Harness": ctx.invoker.harness,
 				"Clue-Session": ctx.invoker.session,
-				"Clue-Quote": quoteTrailer(input.quote),
+				"Clue-Quote": nextQuote,
+				"Clue-Quote-Clear": quoteCleared ? "true" : undefined,
 			},
 		);
 		if (!commitRes.ok) return { ok: false, message: commitRes.message };
 
-		const untouchedWarnings = scanMemoryFields(untouchedFields).map(hit =>
+		const warnings = scanMemoryFields(untouchedFields).map(hit =>
 			t(
 				`⚠️ 未改动的旧字段 ${hit.field} 命中安全规则（${hit.rule}）：${hit.reason} 建议一起修改。`,
 				`⚠️ Unchanged field ${hit.field} still matches a security rule (${hit.rule}): ${hit.reason} Consider changing it too.`,
 			),
 		);
+		if (next.body !== prev.body && prevQuote && !quoteCleared && !quoteUpdated) {
+			const excerpt = charCount(prevQuote.text) > 60 ? `${[...prevQuote.text].slice(0, 60).join("")}…` : prevQuote.text;
+			const savedOn = localDay(prevQuote.savedAt);
+			warnings.push(
+				t(
+					`⚠️ 正文已修改，但仍保留旧的用户原话「${excerpt}」${savedOn ? `（${savedOn}）` : ""}；如已与新正文不符，请用 \`clue update ${next.id} --clear-quote\`（或 \`memory_update\` 传 \`clearQuote: true\`）清空，或传新的 \`quote\`。`,
+					`⚠️ Body changed, but an older user quote is still attached ("${excerpt}"${savedOn ? `, ${savedOn}` : ""}). If it no longer matches, clear it with \`clue update ${next.id} --clear-quote\` (or \`memory_update\` with \`clearQuote: true\`) or pass a new \`quote\`.`,
+				),
+			);
+		}
 		const summary = t(
 			`已更新 #${next.id} [${MEMORY_KIND_LABEL[next.kind]} · ${next.scope}] ${next.title}${commitRes.sha ? ` (${commitRes.sha})` : ""}`,
 			`Updated #${next.id} [${MEMORY_KIND_LABEL[next.kind]} · ${next.scope}] ${next.title}${commitRes.sha ? ` (${commitRes.sha})` : ""}`,
@@ -362,9 +432,37 @@ export function updateMemory(
 			ok: true,
 			memory: next,
 			commit: commitRes.sha,
-			message: untouchedWarnings.length > 0 ? `${summary}\n${untouchedWarnings.join("\n")}` : summary,
+			message: warnings.length > 0 ? `${summary}\n${warnings.join("\n")}` : summary,
 		};
 	});
+}
+
+/** Follow `superseded_by` pointers to the final entry without looping on cycles. */
+export function resolveSupersedeTarget(rows: readonly Memory[], startId: number): number {
+	const byId = new Map<number, Memory>(rows.map(r => [r.id, r]));
+	const visited = new Set<number>([startId]);
+	let current = startId;
+	while (true) {
+		const row = byId.get(current);
+		if (!row || row.status !== "archived" || !row.superseded_by) return current;
+		if (visited.has(row.superseded_by) || !byId.has(row.superseded_by)) return current;
+		visited.add(row.superseded_by);
+		current = row.superseded_by;
+	}
+}
+
+/** Update archived entries whose `superseded_by` pointed to `archivedId` so they point directly to `successorId`. */
+function repointSuperseded(rows: Memory[], archivedId: number, successorId: number, now: string): number[] {
+	const finalTarget = resolveSupersedeTarget(rows, successorId);
+	const repointed: number[] = [];
+	for (const r of rows) {
+		if (r.status === "archived" && r.superseded_by === archivedId && r.id !== finalTarget) {
+			r.superseded_by = finalTarget;
+			r.updated_at = now;
+			repointed.push(r.id);
+		}
+	}
+	return repointed;
 }
 
 /** Soft-archive (or restore) a memory by ID and commit to Git. Supports `supersededBy` pointer. */
@@ -415,7 +513,8 @@ export function setMemoryArchived(
 					message: t(`取代目标记忆 #${ctx.supersededBy} 不存在。`, `Target memory #${ctx.supersededBy} does not exist.`),
 				};
 			}
-			supersededBy = ctx.supersededBy;
+			const resolved = resolveSupersedeTarget(rows, ctx.supersededBy);
+			supersededBy = resolved !== id ? resolved : ctx.supersededBy;
 		}
 
 		const targetStatus: MemoryStatus = archived ? "archived" : "active";
@@ -428,24 +527,36 @@ export function setMemoryArchived(
 				),
 			};
 		}
-		const next: Memory = { ...prev, status: targetStatus, updated_at: new Date().toISOString() };
+		const now = new Date().toISOString();
+		const next: Memory = { ...prev, status: targetStatus, updated_at: now };
 		if (archived && supersededBy) next.superseded_by = supersededBy;
 		else if (!archived) delete next.superseded_by;
+
+		const nextRows = rows.map((r, i) => (i === idx ? next : { ...r }));
+		const repointed = archived && supersededBy ? repointSuperseded(nextRows, id, supersededBy, now) : [];
 
 		const action = archived ? "archived" : "restored";
 		const verb = archived ? t("归档", "archived") : t("恢复", "restored");
 		const supersededNote = archived && supersededBy
 			? t(`（被 #${supersededBy} 取代）`, ` (superseded by #${supersededBy})`)
 			: "";
+		const repointNote =
+			repointed.length > 0 && supersededBy
+				? t(
+						`；已自动将指向 #${id} 的 ${repointed.map(r => `#${r}`).join("、")} 改指向 #${supersededBy}`,
+						`; automatically repointed ${repointed.map(r => `#${r}`).join(", ")} from #${id} to #${supersededBy}`,
+					)
+				: "";
 		const detailText = cleanLine(
 			[
 				ctx.reason ?? "",
 				archived && supersededBy ? t(`被 #${supersededBy} 取代`, `Superseded by #${supersededBy}`) : "",
+				repointed.length > 0 && supersededBy ? `repoint ${repointed.map(r => `#${r}`).join(",")} -> #${supersededBy}` : "",
 			].filter(Boolean).join(t("；", "; ")),
 		);
 		const commitRes = writeAndCommitMemories(
 			paths,
-			rows.map((r, i) => (i === idx ? next : r)),
+			nextRows,
 			config.readOnlyGuard,
 			`memory: ${archived ? "-" : "+"} #${next.id} ${verb} ${next.title}${supersededNote}`,
 			detailText ? [detailText] : [],
@@ -468,8 +579,8 @@ export function setMemoryArchived(
 			memory: next,
 			commit: commitRes.sha,
 			message: t(
-				`已${verb} #${next.id} ${next.title}${supersededNote}${commitRes.sha ? ` (${commitRes.sha})` : ""}`,
-				`${verb === "archived" ? "Archived" : "Restored"} #${next.id} ${next.title}${supersededNote}${commitRes.sha ? ` (${commitRes.sha})` : ""}`,
+				`已${verb} #${next.id} ${next.title}${supersededNote}${repointNote}${commitRes.sha ? ` (${commitRes.sha})` : ""}`,
+				`${verb === "archived" ? "Archived" : "Restored"} #${next.id} ${next.title}${supersededNote}${repointNote}${commitRes.sha ? ` (${commitRes.sha})` : ""}`,
 			),
 		};
 	});
@@ -608,6 +719,12 @@ export function applyMemoryBatch(
 					changedIds.add(id);
 					mergedIds.add(id);
 				}
+				for (const origId of op.ids) {
+					for (const repId of repointSuperseded(rows, origId, res.id, now)) {
+						changedIds.add(repId);
+						notes.push(`repoint #${repId} -> #${res.id}`);
+					}
+				}
 				merges.push(
 					t(
 						`合并 ${op.ids.map(id => `#${id}`).join("、")} 为 #${res.id}「${res.title}」`,
@@ -650,15 +767,21 @@ export function applyMemoryBatch(
 					skip(op.id, "invalid", t(`取代目标 #${op.supersededBy} 无效`, `invalid supersede target #${op.supersededBy}`));
 					continue;
 				}
-				if (row.status === "archived" && row.superseded_by === op.supersededBy) {
-					skip(op.id, "unchanged", t(`已归档并指向 #${op.supersededBy}`, `already archived and points to #${op.supersededBy}`));
+				const resolvedTarget = resolveSupersedeTarget(rows, op.supersededBy);
+				const finalTarget = resolvedTarget !== row.id ? resolvedTarget : op.supersededBy;
+				if (row.status === "archived" && row.superseded_by === finalTarget) {
+					skip(op.id, "unchanged", t(`已归档并指向 #${finalTarget}`, `already archived and points to #${finalTarget}`));
 					continue;
 				}
 				row.status = "archived";
-				row.superseded_by = op.supersededBy;
+				row.superseded_by = finalTarget;
 				row.updated_at = now;
 				changedIds.add(row.id);
-				notes.push(`supersede #${row.id} -> #${op.supersededBy}`);
+				notes.push(`supersede #${row.id} -> #${finalTarget}`);
+				for (const repId of repointSuperseded(rows, row.id, finalTarget, now)) {
+					changedIds.add(repId);
+					notes.push(`repoint #${repId} -> #${finalTarget}`);
+				}
 			} else if (op.type === "archive") {
 				if (row.status === "archived") {
 					skip(op.id, "unchanged", t("已归档", "already archived"));

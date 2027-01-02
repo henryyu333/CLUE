@@ -128,6 +128,8 @@ export interface UpdateMemoryInput {
 	evidence?: string;
 	expiresAt?: string;
 	quote?: string;
+	/** Explicitly remove a previously saved user quote (same effect as passing `quote: ""`). */
+	clearQuote?: boolean;
 	forcePin?: boolean;
 	/** Refuse the write unless the entry still has this `updated_at`. */
 	ifUpdatedAt?: string;

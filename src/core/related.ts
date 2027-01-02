@@ -1,4 +1,4 @@
-import type { Memory } from "./memory-store.ts";
+import type { Memory, MemoryKind } from "./memory-store.ts";
 import type { RulePassage } from "./rule-files.ts";
 import { fingerprintText, tokenizeTextForIndex } from "./text.ts";
 
@@ -6,6 +6,10 @@ import { fingerprintText, tokenizeTextForIndex } from "./text.ts";
 const MIN_SIMILARITY = 0.1;
 /** Saving an entry only points at an older one when the match is clear. */
 const MIN_SIMILARITY_ON_SAVE = 0.13;
+/** Rule sentences are short and share generic verbs, so require a stronger lexical overlap than memory-to-memory pairs. */
+export const MIN_RULE_SIMILARITY = 0.18;
+/** Higher threshold when giving an on-save reminder against loaded rule files. */
+export const MIN_RULE_SIMILARITY_ON_SAVE = 0.24;
 const MAX_GROUP_SIZE = 4;
 /** In a store of a few entries, being shared by two of them would already make a term look common. */
 const MIN_COLLECTION = 20;
@@ -31,7 +35,7 @@ export const isIdGroups = (value: unknown): value is number[][] =>
 	Array.isArray(value) && value.every(g => Array.isArray(g) && g.length > 1 && g.every(id => Number.isInteger(id) && id > 0));
 
 type Wording = Pick<Memory, "title" | "body" | "tags">;
-type Subject = Wording & Pick<Memory, "id" | "scope" | "updated_at">;
+type Subject = Wording & Pick<Memory, "id" | "scope" | "updated_at"> & { kind?: MemoryKind };
 type Vector = Map<string, number>;
 
 function termWeights(m: Wording): Vector {
@@ -96,16 +100,25 @@ export interface RelatedRule {
 	similarity: number;
 }
 
-/** For each entry, the sentence in the rule files closest to it, if any is close. Leads for a review, not findings. */
-export function findRelatedRules(entries: readonly Subject[], passages: readonly RulePassage[]): RelatedRule[] {
-	if (passages.length === 0) return [];
-	const vectors = buildVectors([...entries, ...passages.map(p => ({ title: "", body: p.text, tags: [] }))]);
-	const rules = vectors.slice(entries.length);
+const ruleReachable = (entryScope: string, ruleScope?: string): boolean =>
+	!ruleScope || ruleScope === "global" || entryScope === "global" || entryScope === ruleScope;
+
+/** For each non-pitfall entry, the sentence in reachable rule files closest to it, if close enough. Leads for a review, not findings. */
+export function findRelatedRules(
+	entries: readonly Subject[],
+	passages: readonly RulePassage[],
+	minSimilarity = MIN_RULE_SIMILARITY,
+): RelatedRule[] {
+	const candidates = entries.filter(m => m.kind !== "pitfall");
+	if (candidates.length === 0 || passages.length === 0) return [];
+	const vectors = buildVectors([...candidates, ...passages.map(p => ({ title: "", body: p.text, tags: [] }))]);
+	const rules = vectors.slice(candidates.length);
 	const out: RelatedRule[] = [];
-	entries.forEach((m, i) => {
+	candidates.forEach((m, i) => {
 		let best = -1;
-		let similarity = MIN_SIMILARITY;
+		let similarity = minSimilarity;
 		rules.forEach((rule, k) => {
+			if (!ruleReachable(m.scope, passages[k]!.scope)) return;
 			const s = cosine(vectors[i]!, rule);
 			if (s >= similarity) [best, similarity] = [k, s];
 		});

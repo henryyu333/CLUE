@@ -31,6 +31,10 @@ export interface ClueMeta {
 	leftAlone?: LeftAlone[];
 	/** When the user was last told that a tool runs without clue. */
 	lastAdapterNoticeAt?: string | null;
+	/** SHA-256 digests of rule files at the time of the last completed review, for incremental reviews. */
+	lastDreamRuleHashes?: Record<string, string>;
+	/** Recent session IDs that ran a memory review, excluded from "unreviewed conversations". */
+	dreamSessions?: string[];
 }
 
 export interface DuplicateCandidate {
@@ -130,8 +134,22 @@ export function readClueMeta(paths: CluePaths): ClueMeta {
 	}
 }
 
+export interface MarkDreamDoneOptions {
+	/** Rule file path -> SHA-256 digest snapshot for incremental future reviews. */
+	ruleHashes?: Record<string, string>;
+	/** Session key (`harness:id`) that performed this review, excluded from unreviewed sessions. */
+	session?: string | null;
+}
+
+const MAX_DREAM_SESSIONS = 30;
+
 /** `leave`: groups of related entries the user chose to keep apart, so they are not brought up again until one changes. */
-export function markDreamDone(paths: CluePaths, summary?: string, leave: readonly number[][] = []): ClueMeta {
+export function markDreamDone(
+	paths: CluePaths,
+	summary?: string,
+	leave: readonly number[][] = [],
+	opts: MarkDreamDoneOptions = {},
+): ClueMeta {
 	const active = new Set(inspectMemoriesFile(paths).rows.filter(r => r.status === "active").map(r => r.id));
 	return withMemoryLock(paths.statsLockPath, () => {
 		const meta = readClueMeta(paths);
@@ -139,9 +157,16 @@ export function markDreamDone(paths: CluePaths, summary?: string, leave: readonl
 		const leftAlone = [...(meta.leftAlone ?? []), ...leave.map(ids => ({ ids, at }))]
 			.map(l => ({ ...l, ids: l.ids.filter(id => active.has(id)) }))
 			.filter(l => l.ids.length > 1);
+		const sessionKey = opts.session?.trim() || "";
+		const dreamSessions = sessionKey
+			? [...(meta.dreamSessions ?? []).filter(s => s !== sessionKey), sessionKey].slice(-MAX_DREAM_SESSIONS)
+			: meta.dreamSessions;
+		const lastDreamRuleHashes = opts.ruleHashes ? { ...opts.ruleHashes } : meta.lastDreamRuleHashes;
 		const next: ClueMeta = {
 			...meta,
 			...(leftAlone.length > 0 || meta.leftAlone ? { leftAlone } : {}),
+			...(lastDreamRuleHashes ? { lastDreamRuleHashes } : {}),
+			...(dreamSessions && dreamSessions.length > 0 ? { dreamSessions } : {}),
 			lastDreamAt: at,
 			lastDreamSummary: summary?.trim() || meta.lastDreamSummary || null,
 		};
@@ -172,7 +197,9 @@ export function evaluateBootHealthQuick(
 	}
 
 	const reasons: string[] = [];
-	if (writesSinceDream >= config.limits.dreamMaxWrites) {
+	// Cooldown: do not nag right after a completed review (within 24h) just because of follow-up writes.
+	const inCooldown = daysSinceDream !== null && daysSinceDream < 1;
+	if (!inCooldown && writesSinceDream >= config.limits.dreamMaxWrites) {
 		reasons.push(
 			t(
 				`距上次整理已累计 ${writesSinceDream} 次写入`,
@@ -260,6 +287,17 @@ function detectBrokenLinks(
 				kind: "invalid-superseded-by",
 				target: `#${m.superseded_by}`,
 				detail: t(`取代目标 #${m.superseded_by} 也已归档`, `Supersede target #${m.superseded_by} is also archived`),
+			});
+		} else if (target.status === "archived" && target.superseded_by) {
+			out.push({
+				id: m.id,
+				title: m.title,
+				kind: "invalid-superseded-by",
+				target: `#${m.superseded_by}`,
+				detail: t(
+					`取代目标 #${m.superseded_by} 已归档并指向 #${target.superseded_by}（链条未压平）`,
+					`Supersede target #${m.superseded_by} is archived and points to #${target.superseded_by} (chained link)`,
+				),
 			});
 		}
 	}
@@ -501,7 +539,8 @@ export function evaluateMemoryHealth(
 			),
 		);
 	}
-	if (writesSinceDream >= config.limits.dreamMaxWrites) {
+	const inCooldown = daysSinceDream !== null && daysSinceDream < 1;
+	if (!inCooldown && writesSinceDream >= config.limits.dreamMaxWrites) {
 		reasons.push(
 			t(
 				`距上次整理已累计 ${writesSinceDream} 次写入`,

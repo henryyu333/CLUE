@@ -8,10 +8,14 @@ import {
 	buildDreamPacket,
 	buildDreamPlan,
 	buildReceiptData,
+	collectDreamRuleHashes,
 	completeTitle,
 	ensureClueStorage,
+	evaluateBootHealthQuick,
+	evaluateMemoryHealth,
 	executeDreamPlan,
 	findRelated,
+	findRelatedRules,
 	formatMemoryList,
 	formatMemorySearch,
 	groupRelated,
@@ -33,7 +37,7 @@ import {
 	type MemoryBatchOperation,
 	type RememberInput,
 } from "../src/core/index.ts";
-import { insertMessageWithChunks, listMemoryOrigins, listMemoryQuotes, openRecallDb, readMemorySource, stampSourceKey } from "../src/recall/index.ts";
+import { insertMessageWithChunks, listMemoryOrigins, listMemoryQuotes, messageMatchesQuote, openRecallDb, readMemorySource, stampSourceKey } from "../src/recall/index.ts";
 
 const A = { harness: "omp", session: "sess-a" };
 const B = { harness: "claude", session: "sess-b" };
@@ -526,5 +530,265 @@ describe("rule files", () => {
 			[5, "后一句讲的是发布前要做什么。"],
 			[8, "模板里的要求也是一条规则。"],
 		]);
+	});
+
+	test("discovers project rule files across active scopes when running outside a project, and isolates cross-project matches", () => {
+		const homeDir = join(dir, "home");
+		const appA = join(dir, "repos", "orbit");
+		const appB = join(dir, "repos", "lantern");
+		const ruleA = write("repos/orbit/notes/GUIDE.md", "- 每次发布轨道版本前必须执行冒烟脚本并检查校验和。\n");
+		const ruleB = write("repos/lantern/AGENTS.md", "- 灯光配色只在夜间模式启用暗灰背景。\n");
+		git(appA, "init", "-q");
+		git(appA, "commit", "-q", "--allow-empty", "-m", "init");
+		git(appB, "init", "-q");
+		git(appB, "commit", "-q", "--allow-empty", "-m", "init");
+
+		// Orbit comes from projectDirs; Lantern is discovered automatically via recall.db.
+		writeFileSync(
+			join(dir, "clue.config.json"),
+			JSON.stringify({ ruleFiles: ["notes/GUIDE.md"], projectDirs: { orbit: appA } }),
+		);
+		config = loadClueConfig(dir);
+
+		const db = openRecallDb(paths.recallDbPath);
+		const nowIso = new Date().toISOString();
+		db.query(
+			`INSERT INTO sessions (id, source_key, harness, project, cwd, title, first_user_msg, last_user_msg, started_at, updated_at, msg_count, is_noise, source_path)
+			 VALUES (?, ?, 'omp', 'lantern', ?, 't', '你好', '结束', ?, ?, 4, 0, '')`,
+		).run("omp:sess-lantern", stampSourceKey("omp:sess-lantern"), appB, nowIso, nowIso);
+		db.close();
+
+		const mOrbit = remember({ scope: "orbit", title: "轨道发布先跑冒烟脚本", body: "发布轨道版本前执行冒烟脚本检查校验和。" });
+		const mLantern = remember({ scope: "lantern", title: "轨道发布也记一条", body: "发布轨道版本前执行冒烟脚本检查校验和。" });
+		const mPitfall = remember({ kind: "pitfall", scope: "orbit", title: "轨道冒烟脚本踩坑", body: "冒烟脚本检查校验和时偶发超时。" });
+
+		const plan = buildDreamPlan(config, paths, { homeDir, cwd: join(dir, "repos"), projectKey: null });
+		expect(plan.rules.files.map(f => inside(f.path))).toEqual([ruleB, ruleA].map(inside));
+		// Orbit memory matches orbit rule; lantern memory does not cross-match orbit rule; pitfall is excluded.
+		expect(plan.rules.related.map(r => r.id)).toEqual([mOrbit.id]);
+		expect(plan.rules.related.some(r => r.id === mLantern.id || r.id === mPitfall.id)).toBe(false);
+	});
+
+	test("incremental review skips unchanged rule files and memories until a file changes or full=true", () => {
+		const homeDir = join(dir, "home");
+		const proj = join(dir, "work", "alpha");
+		const ruleA = write("work/alpha/AGENTS.md", "- 所有接口变更必须补集成测试并更新文档。\n");
+		const ruleB = write("work/alpha/CLAUDE.md", "- 默认使用浅色表格与紧凑间距。\n");
+		git(proj, "init", "-q");
+		const mOld = remember({ scope: "alpha", title: "接口变更补集成测试", body: "修改接口时同步补充集成测试。" });
+		const opts = { homeDir, cwd: proj, projectKey: "alpha" };
+
+		const first = buildDreamPlan(config, paths, opts);
+		expect(first.rules.files.map(f => inside(f.path))).toEqual([ruleA, ruleB].map(inside));
+		expect(first.rules.incremental).toBeUndefined();
+
+		const hashes = collectDreamRuleHashes(config, paths, opts);
+		markDreamDone(paths, "checked", [], { ruleHashes: hashes, session: "omp:review-1" });
+
+		// Nothing changed -> skip all rule files and old titles in packet.
+		const second = buildDreamPlan(config, paths, opts);
+		expect(second.rules.incremental).toBe(true);
+		expect(second.rules.files).toEqual([]);
+		expect(second.rules.unchangedFiles?.map(f => inside(f.path))).toEqual([ruleA, ruleB].map(inside));
+		const quietPacket = buildDreamPacket(config, paths, opts);
+		expect(quietPacket).toContain("均未改动，已跳过重读");
+		expect(quietPacket).not.toContain(`#${mOld.id} [alpha`);
+
+		// Modify one rule file -> only that file is listed for re-reading.
+		writeFileSync(ruleA, "- 所有接口变更必须补集成测试、更新文档并跑回归。\n");
+		const third = buildDreamPlan(config, paths, opts);
+		expect(third.rules.files.map(f => inside(f.path))).toEqual([ruleA].map(inside));
+		expect(third.rules.unchangedFiles?.map(f => inside(f.path))).toEqual([ruleB].map(inside));
+
+		// full: true restores every rule file.
+		const full = buildDreamPlan(config, paths, { ...opts, full: true });
+		expect(full.rules.files.map(f => inside(f.path))).toEqual([ruleA, ruleB].map(inside));
+		expect(full.rules.incremental).toBeUndefined();
+	});
+
+	test("findRelatedRules excludes pitfalls and drops weak accidental word overlap", () => {
+		const entries = [
+			{ id: 1, kind: "pitfall" as const, scope: "global", title: "提交前检查失败", body: "运行脚本失败。", tags: [], updated_at: "" },
+			{ id: 2, kind: "decision" as const, scope: "global", title: "夜间静默不弹窗", body: "超过十一点后不要弹确认框。", tags: [], updated_at: "" },
+		];
+		const passages = [
+			{ path: "AGENTS.md", line: 1, text: "提交前必须确保工作区干净并通过检查脚本。", scope: "global" },
+			{ path: "AGENTS.md", line: 2, text: "超过三天未响应的任务标记为阻塞状态。", scope: "global" },
+		];
+		expect(findRelatedRules(entries, passages)).toEqual([]);
+	});
+
+	test("rememberMemory advises without blocking when a new preference/decision closely matches a project rule file", () => {
+		const proj = join(dir, "work", "gamma");
+		write("work/gamma/AGENTS.md", "- 发布前必须运行全量构建并核对校验和文件。\n");
+		git(proj, "init", "-q");
+		const res = rememberMemory(
+			config,
+			paths,
+			{ kind: "decision", scope: "gamma", title: "发布前运行全量构建核对校验和", body: "每次发布前先跑全量构建再核对校验和文件。" },
+			{ defaultScope: "gamma", invoker: A, cwd: proj },
+		);
+		expect(res.ok).toBe(true);
+		expect(res.message).toContain("AGENTS.md:1");
+		expect(res.message).toContain("clue undo");
+	});
+});
+
+describe("quote clearing, stale body warnings, ellipsis matching, supersede chaining & dream hygiene", () => {
+	const cli = join(import.meta.dir, "..", "src", "cli.ts");
+
+	test("quotes can be cleared via clearQuote or empty string, updated standalone, and exposed in CLI JSON", () => {
+		const at = (sec: number) => new Date(Date.now() + sec * 1000).toISOString();
+		addSession("omp:sess-q", "alpha", [
+			["user", at(-20), "以后优先考虑方案甲"],
+			["assistant", at(30), "好"],
+		]);
+
+		const m = rememberMemory(
+			config,
+			paths,
+			{ kind: "decision", scope: "alpha", title: "默认选型", body: "拿不准时优先用方案甲。", evidence: "omp:sess-q#1", quote: "以后优先考虑方案甲" },
+			{ invoker: { harness: "omp", session: "sess-q" } },
+		).memory!;
+		expect(listMemoryQuotes(paths).get(m.id)?.text).toBe("以后优先考虑方案甲");
+
+		// Text rendering labels evidence as 证据 (distinct from 依据：用户原话)
+		const text = formatMemoryList(readMemories(paths).map(r => ({ ...r, hit_count: 0, last_hit_at: "" })), listMemoryQuotes(paths));
+		expect(text).toContain("依据：用户原话「以后优先考虑方案甲」");
+		expect(text).toContain("证据：omp:sess-q#1");
+		expect(text).not.toContain("原文：");
+
+		// CLI get --json and search --json include quote
+		const env = { ...process.env, CLUE_HOME: dir, CLUE_ROLE: "" };
+		const getJson = JSON.parse(spawnSync(process.execPath, [cli, "get", String(m.id), "--json"], { env, cwd: dir, encoding: "utf8" }).stdout);
+		expect(getJson.memories[0].quote?.text).toBe("以后优先考虑方案甲");
+		const searchJson = JSON.parse(spawnSync(process.execPath, [cli, "search", "选型", "--json"], { env, cwd: dir, encoding: "utf8" }).stdout);
+		expect(searchJson.memories[0].quote?.text).toBe("以后优先考虑方案甲");
+
+		// Editing body without touching quote warns and flags stale_body in dream
+		const edited = updateMemory(
+			config,
+			paths,
+			{ id: m.id, body: "不再默认方案甲，一切以项目配置文件里的指定为准。" },
+			{ invoker: { harness: "omp", session: "sess-q" } },
+		);
+		expect(edited.ok).toBe(true);
+		expect(edited.message).toContain("仍保留旧的用户原话");
+		const stalePlan = buildDreamPlan(config, paths, { homeDir: join(dir, "empty-home") });
+		expect(stalePlan.quoteProblems).toEqual([{ id: m.id, problem: "stale_body" }]);
+		expect(buildDreamPacket(config, paths, { homeDir: join(dir, "empty-home") })).toContain("正文在保存原话后有较大改动");
+
+		// Clearing quote via CLI `--quote ""` (even without session) clears quote everywhere while keeping origin session
+		const clearViaCli = spawnSync(process.execPath, [cli, "update", String(m.id), "--quote", "", "--json"], { env, cwd: dir, encoding: "utf8" });
+		expect(clearViaCli.status).toBe(0);
+		expect(listMemoryQuotes(paths).has(m.id)).toBe(false);
+		expect(readMemorySource(paths, m.id).origin?.sessionId).toBe("omp:sess-q");
+		expect(readMemorySource(paths, m.id).origin?.quote).toBeUndefined();
+		expect(buildDreamPlan(config, paths, { homeDir: join(dir, "empty-home") }).quoteProblems).toEqual([]);
+
+		// Clearing again when no quote exists returns no substantive changes
+		const clearAgain = updateMemory(config, paths, { id: m.id, clearQuote: true }, { invoker: A });
+		expect(clearAgain.ok).toBe(false);
+		expect(clearAgain.message).toContain("没有实质改动");
+
+		// Updating only quote works, and then --clear-quote clears it again
+		const addQuoteOnly = updateMemory(config, paths, { id: m.id, quote: "改以项目配置文件为准" }, { invoker: A });
+		expect(addQuoteOnly.ok).toBe(true);
+		expect(listMemoryQuotes(paths).get(m.id)?.text).toBe("改以项目配置文件为准");
+		const clearFlag = spawnSync(process.execPath, [cli, "update", String(m.id), "--clear-quote", "--json"], { env, cwd: dir, encoding: "utf8" });
+		expect(clearFlag.status).toBe(0);
+		expect(listMemoryQuotes(paths).has(m.id)).toBe(false);
+	});
+
+	test("ellipsis quotes match ordered segments within a user message without false positives", () => {
+		const msg = "我们交接完成之后不要在原对话里继续提问了，所有待拍板事项都写进交班文档里";
+		expect(messageMatchesQuote(msg, "交接完成之后……写进交班文档里")).toBe(true);
+		expect(messageMatchesQuote(msg, "交接完成之后...待拍板事项...写进交班文档")).toBe(true);
+		// Out-of-order segments or overly short filler must not pass
+		expect(messageMatchesQuote(msg, "写进交班文档里……交接完成之后")).toBe(false);
+		expect(messageMatchesQuote(msg, "之……里")).toBe(false);
+
+		const at = (sec: number) => new Date(Date.now() + sec * 1000).toISOString();
+		addSession("omp:sess-el", "alpha", [
+			["user", at(-20), msg],
+			["assistant", at(30), "好"],
+		]);
+
+		const m = rememberMemory(
+			config,
+			paths,
+			{ kind: "preference", scope: "global", title: "交接后不提问", body: "待拍板写进交班。", quote: "交接完成之后……写进交班文档里" },
+			{ invoker: { harness: "omp", session: "sess-el" } },
+		).memory!;
+		expect(readMemorySource(paths, m.id)).toMatchObject({ status: "quote", anchorSeq: 1 });
+		expect(buildDreamPlan(config, paths, { homeDir: join(dir, "empty-home") }).quoteProblems).toEqual([]);
+	});
+
+	test("archiving or merging an entry automatically repoints archived entries that pointed to it, and dream repairs existing chains", () => {
+		const a = remember({ title: "规则第一版", body: "第一版内容。" });
+		const b = remember({ title: "规则第二版", body: "第二版内容。" });
+		const c = remember({ title: "规则第三版", body: "第三版内容。" });
+
+		expect(setMemoryArchived(config, paths, a.id, true, { invoker: A, supersededBy: b.id }).ok).toBe(true);
+		const archiveB = setMemoryArchived(config, paths, b.id, true, { invoker: A, supersededBy: c.id });
+		expect(archiveB.ok).toBe(true);
+		expect(archiveB.message).toContain(`#${a.id}`);
+		expect(readMemories(paths).find(r => r.id === a.id)?.superseded_by).toBe(c.id);
+
+		// Merging C + D into E repoints A and B to E in one atomic commit
+		const d = remember({ title: "规则补充版", body: "补充说明内容。" });
+		const merged = executeDreamPlan(config, paths, {
+			invoker: A,
+			operations: [{ type: "merge", ids: [c.id, d.id], title: "规则最终版", body: "合并第三版和补充版。" }],
+		});
+		expect(merged.ok).toBe(true);
+		const rowsAfterMerge = readMemories(paths);
+		const finalId = rowsAfterMerge.find(r => r.title === "规则最终版")!.id;
+		expect(rowsAfterMerge.find(r => r.id === a.id)?.superseded_by).toBe(finalId);
+		expect(rowsAfterMerge.find(r => r.id === b.id)?.superseded_by).toBe(finalId);
+
+		// Existing hand-crafted chain A -> B -> finalId is detected and auto-planned as a repair
+		const broken = rowsAfterMerge.map(r => (r.id === a.id ? { ...r, superseded_by: b.id } : r));
+		atomicWriteFileSync(paths.memoriesPath, `${broken.map(r => JSON.stringify(r)).join("\n")}\n`, { readOnly: config.readOnlyGuard });
+		execFileSync("git", ["-C", dir, "add", "memories.jsonl"], { stdio: "ignore" });
+		execFileSync("git", ["-C", dir, "commit", "-m", "test: inject chained supersede"], { stdio: "ignore" });
+		const health = evaluateMemoryHealth(config, paths);
+		expect(health.metrics.brokenLinks.some(bl => bl.kind === "invalid-superseded-by" && bl.id === a.id)).toBe(true);
+		const repairPlan = buildDreamPlan(config, paths, { homeDir: join(dir, "empty-home") });
+		expect(repairPlan.actions.some(act => act.id === a.id && act.type === "supersede" && act.supersededBy === finalId && act.certain)).toBe(true);
+	});
+
+	test("dream excludes recorded review sessions and dream-prompt sessions from unreviewed conversations, and cools down reminders within 24h", () => {
+		const db = openRecallDb(paths.recallDbPath);
+		const t1 = new Date(Date.now() + 1000).toISOString();
+		const t2 = new Date(Date.now() + 2000).toISOString();
+		const t3 = new Date(Date.now() + 3000).toISOString();
+		for (const [id, first, ts] of [
+			["omp:sess-review-recorded", "帮我看一下状态", t1],
+			["omp:sess-review-prompt", "整理记忆", t2],
+			["omp:sess-real-work", "修复登录回调超时问题", t3],
+		] as const) {
+			db.query(
+				`INSERT INTO sessions (id, source_key, harness, project, cwd, title, first_user_msg, last_user_msg, started_at, updated_at, msg_count, is_noise, source_path)
+				 VALUES (?, ?, 'omp', 'alpha', '', ?, ?, '完成', ?, ?, 6, 0, '')`,
+			).run(id, stampSourceKey(id), first, first, ts, ts);
+		}
+		db.close();
+
+		markDreamDone(paths, "done", [], { session: "omp:sess-review-recorded" });
+		const plan = buildDreamPlan(config, paths, { homeDir: join(dir, "empty-home"), session: "omp:sess-current" });
+		expect(plan.unreviewedSessions.map(s => s.id)).toEqual(["omp:sess-real-work"]);
+
+		// Reminder cooldown: within 24h of markDreamDone, writes >= dreamMaxWrites does not immediately re-nag
+		writeFileSync(join(dir, "clue.config.json"), JSON.stringify({ limits: { dreamMaxWrites: 1, dreamMaxDays: 14 } }));
+		config = loadClueConfig(dir);
+		remember({ title: "冷却期内写入", body: "刚整理完就写了一条。" });
+		expect(evaluateBootHealthQuick(config, paths).hint).toBeNull();
+
+		// Backdate lastDreamAt by 2 days -> reminder fires normally
+		const meta = JSON.parse(readFileSync(paths.metaPath, "utf8")) as Record<string, unknown>;
+		meta.lastDreamAt = new Date(Date.now() - 2 * 86_400_000).toISOString();
+		writeFileSync(paths.metaPath, `${JSON.stringify(meta, null, 2)}\n`);
+		expect(evaluateBootHealthQuick(config, paths).hint).toContain("距上次整理已累计");
 	});
 });

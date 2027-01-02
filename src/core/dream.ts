@@ -1,8 +1,9 @@
 import { observedSessions } from "../recall/evidence.ts";
 import { findRecurringProblems, formatRecurringProblems, type RecurringProblem } from "../recall/recurrence.ts";
 import { findQuoteProblems, listMemoryOrigins, listMemoryQuotes, type QuoteProblem } from "../recall/origin.ts";
-import { getRecentUnreviewedSessions, type RecentSessionAnchor } from "../recall/store.ts";
+import { discoverProjectDirs, getRecentUnreviewedSessions, type RecentSessionAnchor } from "../recall/store.ts";
 import { formatProjectBrief, readBriefStore } from "./brief.ts";
+import { traceSessionKey } from "./boot-record.ts";
 import type { ClueConfig, CluePaths, InvokerInfo } from "./config.ts";
 import {
 	evaluateMemoryHealth,
@@ -14,15 +15,18 @@ import {
 import {
 	MEMORY_KIND_LABEL,
 	applyMemoryBatch,
+	inspectMemoriesFile,
 	listActiveMemories,
 	partitionBootMemories,
+	resolveSupersedeTarget,
+	type Memory,
 	type MemoryBatchOperation,
 	type MemoryBatchResult,
 	type MemoryWithStats,
 } from "./memory.ts";
 import { t } from "./i18n.ts";
 import { findRelatedRules, groupRelated, type RelatedGroup, type RelatedRule } from "./related.ts";
-import { listRuleFiles, readRulePassages, type RuleFileList } from "./rule-files.ts";
+import { listRuleFiles, readRulePassages, ruleFileHashMap, type RuleFile, type RuleFileList } from "./rule-files.ts";
 import { completeTitle, isCurrentProjectAlias, localDay, normalizeForMatch } from "./text.ts";
 import { REVIEW_SIGNAL_LABEL, type ReviewSignal } from "./review-signals.ts";
 
@@ -61,9 +65,17 @@ export interface DreamPlan extends TidyPlan {
 	/** Entries that may repeat or contradict each other, for the user to decide on; excluded from `actions`. */
 	relatedGroups: RelatedGroup[];
 	/** Files with the user's standing rules, for the model to compare with the entries; clue never edits them. */
-	rules: RuleFileList & { related: RelatedRule[] };
-	/** Saved quotes that their conversation does not back up. */
+	rules: RuleFileList & {
+		related: RelatedRule[];
+		/** Unchanged rule files skipped in incremental mode (re-included with `full: true`). */
+		unchangedFiles?: RuleFile[];
+		/** True when incremental comparison skipped unchanged rule files based on saved hashes. */
+		incremental?: boolean;
+	};
+	/** Saved quotes that their conversation does not back up or whose body changed substantially since. */
 	quoteProblems: QuoteProblem[];
+	/** Old truncated titles ending with `…` that could not be auto-completed into a clean sentence. */
+	unresolvedTruncatedTitles: Array<{ id: number; title: string }>;
 	/** When the entries were read; pass it back as a merge's `asOf`. */
 	readAt: string;
 }
@@ -72,25 +84,117 @@ export interface DreamPlan extends TidyPlan {
 const inReach = (opts: { projectKey?: string | null; allProjects?: boolean }) => (m: MemoryWithStats): boolean =>
 	opts.allProjects === true || !opts.projectKey || m.scope === "global" || m.scope === opts.projectKey;
 
+function resolveExtraProjectDirs(
+	config: ClueConfig,
+	paths: CluePaths,
+	reachable: readonly MemoryWithStats[],
+	opts: { projectKey?: string | null; allProjects?: boolean; homeDir?: string },
+): Map<string, string> {
+	// Only expand across multiple projects when running outside a project or explicitly asking for all projects.
+	if (opts.projectKey && !opts.allProjects) return new Map();
+	const scopes = new Set<string>();
+	for (const m of reachable) {
+		if (m.scope && m.scope !== "global" && m.scope !== opts.projectKey) scopes.add(m.scope);
+	}
+	if (scopes.size === 0) return new Map();
+	const out = new Map<string, string>();
+	const missing: string[] = [];
+	for (const s of scopes) {
+		const configured = config.projectDirs[s];
+		if (configured) out.set(s, configured);
+		else missing.push(s);
+	}
+	if (missing.length > 0) {
+		for (const [k, dir] of discoverProjectDirs(paths.recallDbPath, missing, config, opts.homeDir)) {
+			if (!out.has(k)) out.set(k, dir);
+		}
+	}
+	return out;
+}
+
+/** Collect current rule file hashes for the same scope `buildDreamPlan` inspects, to save on `mark_done`. */
+export function collectDreamRuleHashes(
+	config: ClueConfig,
+	paths: CluePaths,
+	opts: { cwd?: string; projectKey?: string | null; allProjects?: boolean; homeDir?: string } = {},
+): Record<string, string> {
+	const active = listActiveMemories(paths);
+	const reachable = active.filter(inReach(opts));
+	const extraProjects = resolveExtraProjectDirs(config, paths, reachable, opts);
+	const listed = listRuleFiles(config.ruleFiles, opts.cwd, opts.homeDir, {
+		projectKey: opts.projectKey,
+		extraProjects,
+	});
+	return ruleFileHashMap(listed.files);
+}
+
 /** Only an explicit review examines tool evidence. Applying actions never replays that history. */
 export function buildDreamPlan(
 	config: ClueConfig,
 	paths: CluePaths,
-	opts: HealthEvaluateOptions & { allProjects?: boolean; homeDir?: string } = {},
+	opts: HealthEvaluateOptions & { allProjects?: boolean; full?: boolean; homeDir?: string; session?: string } = {},
 ): DreamPlan {
 	const readAt = new Date().toISOString();
 	const active = listActiveMemories(paths);
-	const plan = buildTidyPlan(config, paths, opts, active);
+	const allRows = inspectMemoriesFile(paths).rows;
+	const meta = readClueMeta(paths);
+	const plan = buildTidyPlan(config, paths, opts, active, allRows);
 	const reachable = active.filter(inReach(opts));
-	const relatedGroups = groupRelated(reachable, readClueMeta(paths).leftAlone);
-	const ruleFiles = listRuleFiles(config.ruleFiles, opts.cwd, opts.homeDir);
-	const rules = { ...ruleFiles, related: findRelatedRules(reachable, readRulePassages(ruleFiles.files)) };
+	const relatedGroups = groupRelated(reachable, meta.leftAlone);
+
+	const extraProjects = resolveExtraProjectDirs(config, paths, reachable, opts);
+	const listedRules = listRuleFiles(config.ruleFiles, opts.cwd, opts.homeDir, {
+		projectKey: opts.projectKey,
+		extraProjects,
+	});
+	const savedHashes = !opts.full ? meta.lastDreamRuleHashes : undefined;
+	const incremental = Boolean(savedHashes && Object.keys(savedHashes).length > 0 && meta.lastDreamAt);
+
+	let filesToRead = listedRules.files;
+	let unchangedFiles: RuleFile[] = [];
+	let relatedRules: RelatedRule[];
+
+	if (incremental && savedHashes) {
+		filesToRead = listedRules.files.filter(f => !f.hash || savedHashes[f.path] !== f.hash);
+		unchangedFiles = listedRules.files.filter(f => f.hash && savedHashes[f.path] === f.hash);
+		const changedAfter = meta.lastDreamAt!;
+		const touchedEntries = reachable.filter(m => m.updated_at > changedAfter);
+		// Changed rule files compare against all reachable entries; unchanged rule files only against newly added/edited entries.
+		const merged = new Map<number, RelatedRule>();
+		for (const hit of findRelatedRules(reachable, readRulePassages(filesToRead))) merged.set(hit.id, hit);
+		for (const hit of findRelatedRules(touchedEntries, readRulePassages(unchangedFiles))) {
+			const prev = merged.get(hit.id);
+			if (!prev || hit.similarity > prev.similarity) merged.set(hit.id, hit);
+		}
+		relatedRules = [...merged.values()].sort((a, b) => b.similarity - a.similarity);
+	} else {
+		relatedRules = findRelatedRules(reachable, readRulePassages(listedRules.files));
+	}
+
+	const rules: DreamPlan["rules"] = {
+		files: filesToRead,
+		problems: listedRules.problems,
+		related: relatedRules,
+		...(incremental ? { unchangedFiles, incremental } : {}),
+	};
 	const quoteProblems = findQuoteProblems(paths, new Set(reachable.map(m => m.id)));
+	const unresolvedTruncatedTitles = reachable
+		.filter(m => m.title.endsWith("…") && !completeTitle(m.body, config.limits.titleChars))
+		.map(m => ({ id: m.id, title: m.title }));
 	const evidenceWarnings: string[] = [];
 	const sessions = observedSessions(paths.recallDbPath, {
 		project: opts.projectKey ?? null, allProjects: opts.allProjects,
 	}, evidenceWarnings);
-	return { ...plan, recurringProblems: findRecurringProblems(sessions, active), evidenceWarnings, relatedGroups, rules, quoteProblems, readAt };
+	return {
+		...plan,
+		recurringProblems: findRecurringProblems(sessions, active),
+		evidenceWarnings,
+		relatedGroups,
+		rules,
+		quoteProblems,
+		unresolvedTruncatedTitles,
+		readAt,
+	};
 }
 
 export function formatDreamJson({ health, ...plan }: DreamPlan): string {
@@ -105,11 +209,18 @@ export function formatDreamJson({ health, ...plan }: DreamPlan): string {
  * - Stale cold items (kind-aware ACT-R activation) -> archive
  * Plus recent unreviewed sessions for on-demand evidence cross-checking.
  */
-function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluateOptions, active: MemoryWithStats[]): TidyPlan {
+function buildTidyPlan(
+	config: ClueConfig,
+	paths: CluePaths,
+	opts: HealthEvaluateOptions & { session?: string },
+	active: MemoryWithStats[],
+	allRows: readonly Memory[],
+): TidyPlan {
 	const health = evaluateMemoryHealth(config, paths, opts);
 	const m = health.metrics;
 	const meta = readClueMeta(paths);
 	const byId = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
+	const allById = new Map<number, Memory>(allRows.map(r => [r.id, r]));
 	const actions: DraftAction[] = [];
 	const claimedIds = new Set<number>();
 
@@ -201,33 +312,39 @@ function buildTidyPlan(config: ClueConfig, paths: CluePaths, opts: HealthEvaluat
 		});
 	}
 
-	actions.push(...planRepairs(config, paths, active, claimedIds, actions.length));
+	actions.push(...planRepairs(config, paths, active, allRows, claimedIds, actions.length));
 
+	const excludeSessionIds = [
+		...(meta.dreamSessions ?? []),
+		...(opts.session ? [opts.session] : []),
+	];
 	const unreviewedSessions = getRecentUnreviewedSessions(paths.recallDbPath, {
 		afterIso: meta.lastDreamAt ?? null,
 		limit: 8,
 		dispatchedMarkers: config.recall.dispatchedMarkers,
+		excludeSessionIds,
 	});
 
 	return {
 		schemaVersion: 2,
 		health,
-		actions: actions.map(a => ({ ...a, updatedAt: byId.get(a.id)!.updated_at })),
+		actions: actions.map(a => ({ ...a, updatedAt: (byId.get(a.id) ?? allById.get(a.id))!.updated_at })),
 		reviewSignals: m.reviewSignals,
 		unreviewedSessions,
 	};
 }
 
-/** Fixes for entries clue itself stored badly: a literal "project" scope, and titles cut by an old import. */
+/** Fixes for entries clue itself stored badly: a literal "project" scope, titles cut by an old import, and chained supersede links. */
 function planRepairs(
 	config: ClueConfig,
 	paths: CluePaths,
 	active: readonly MemoryWithStats[],
+	allRows: readonly Memory[],
 	claimedIds: ReadonlySet<number>,
 	offset: number,
 ): DraftAction[] {
 	const out: DraftAction[] = [];
-	const add = (row: MemoryWithStats, fix: Omit<DraftAction, "index" | "id" | "title" | "certain" | "pinned">): void => {
+	const add = (row: Pick<Memory, "id" | "title" | "pinned">, fix: Omit<DraftAction, "index" | "id" | "title" | "certain" | "pinned">): void => {
 		out.push({ index: offset + out.length + 1, id: row.id, title: row.title, certain: true, pinned: row.pinned, ...fix });
 	};
 
@@ -263,6 +380,24 @@ function planRepairs(
 			),
 		});
 	}
+
+	// Flatten chained archived `superseded_by` links when they lead to a distinct final entry.
+	const byId = new Map<number, Memory>(allRows.map(r => [r.id, r]));
+	for (const m of allRows) {
+		if (m.status !== "archived" || !m.superseded_by || claimedIds.has(m.id)) continue;
+		const direct = byId.get(m.superseded_by);
+		if (!direct || direct.status !== "archived" || !direct.superseded_by) continue;
+		const finalTarget = resolveSupersedeTarget(allRows, m.superseded_by);
+		if (finalTarget === m.superseded_by || finalTarget === m.id) continue;
+		add(m, {
+			type: "supersede",
+			supersededBy: finalTarget,
+			reason: t(
+				`原指向的 #${m.superseded_by} 也已归档，改指向最终条目 #${finalTarget}`,
+				`Target #${m.superseded_by} is also archived; repoint to final entry #${finalTarget}`,
+			),
+		});
+	}
 	return out;
 }
 
@@ -283,7 +418,13 @@ export function executeDreamPlan(
 	if (opts.operations) {
 		ops = [...opts.operations];
 	} else {
-		const plan = buildTidyPlan(config, paths, { cwd: opts.cwd, projectKey: opts.projectKey }, listActiveMemories(paths));
+		const plan = buildTidyPlan(
+			config,
+			paths,
+			{ cwd: opts.cwd, projectKey: opts.projectKey },
+			listActiveMemories(paths),
+			inspectMemoriesFile(paths).rows,
+		);
 		// Only an absent selection means everything; an empty one selects nothing.
 		const wanted = opts.indices ? new Set(opts.indices) : null;
 		const selected = wanted ? plan.actions.filter(a => wanted.has(a.index)) : plan.actions;
@@ -301,7 +442,11 @@ export function executeDreamPlan(
 		forcePin: opts.forcePin,
 	});
 	if (res.applied > 0 && opts.markDone) {
-		markDreamDone(paths, res.message);
+		const ruleHashes = collectDreamRuleHashes(config, paths, { cwd: opts.cwd, projectKey: opts.projectKey });
+		markDreamDone(paths, res.message, [], {
+			ruleHashes,
+			session: traceSessionKey(opts.invoker.harness, opts.invoker.session) || undefined,
+		});
 	}
 	return res;
 }
@@ -316,14 +461,21 @@ const RELATED_RULES_SHOWN = 30;
 const RULE_EXCERPT_CHARS = 60;
 
 /** Mostly where to look: the files can be long, so the model reads them itself. */
-function formatRuleReview({ files, problems, related }: DreamPlan["rules"], byId: ReadonlyMap<number, MemoryWithStats>): string[] {
-	if (files.length === 0 && problems.length === 0) return [];
-	const out = ["", t(`--- 规则文件（${files.length} 个） ---`, `--- Rule files (${files.length}) ---`)];
+function formatRuleReview({ files, problems, related, unchangedFiles = [], incremental = false }: DreamPlan["rules"], byId: ReadonlyMap<number, MemoryWithStats>): string[] {
+	if (files.length === 0 && unchangedFiles.length === 0 && problems.length === 0) return [];
+	const totalFiles = files.length + unchangedFiles.length;
+	const heading = incremental
+		? t(
+				`--- 规则文件（本次变动/新增 ${files.length} 个，未变化跳过 ${unchangedFiles.length} 个，共 ${totalFiles} 个） ---`,
+				`--- Rule files (${files.length} changed/new, ${unchangedFiles.length} unchanged skipped, ${totalFiles} total) ---`,
+			)
+		: t(`--- 规则文件（${files.length} 个） ---`, `--- Rule files (${files.length}) ---`);
+	const out = ["", heading];
 	if (files.length > 0) {
 		out.push(
 			t(
-				"每个文件都要读，不只是下面“用词相近的位置”提到的几个：说法矛盾的条目往往用词不同，不会出现在那里。",
-				"Read every file, not only the ones mentioned under \"similar wording\" below: contradictory entries often use different words and will not appear there.",
+				"每个列出的文件都要读，不只是下面“用词相近的位置”提到的几个：说法矛盾的条目往往用词不同，不会出现在那里。",
+				"Read every listed file, not only the ones mentioned under \"similar wording\" below: contradictory entries often use different words and will not appear there.",
 			),
 			t(
 				"读完后逐条过一遍本方案里的偏好和决定（包括下一节只有标题的）：同一件事在规则里有写法的，先展开记忆正文，再逐项比较什么时候做、谁来决定、允许不允许、有没有例外。只要有一项不同就是矛盾，不要因为大意相近就当成一致；例如“提交前”和“发布前”是两个不同的时点。",
@@ -341,7 +493,27 @@ function formatRuleReview({ files, problems, related }: DreamPlan["rules"], byId
 				"适用范围不同（例如某个项目的例外）不算矛盾。判断以哪边为准时，先看范围更窄的，范围相同再看用户较近的原话。当前工具读不了本地文件时，告诉用户这一步没有做。",
 				"Different scopes (such as a project-specific exception) are not contradictions. When deciding which side wins, prefer the narrower scope; if equal, prefer the user's more recent words. If the current tool cannot read local files, tell the user this step was not done.",
 			),
-			...files.map(f => t(`- ${f.path}（${(f.bytes / 1024).toFixed(1)} KB）`, `- ${f.path} (${(f.bytes / 1024).toFixed(1)} KB)`)),
+			...files.map(f =>
+				t(
+					`- ${f.path}${f.scope && f.scope !== "global" ? ` [${f.scope}]` : ""}（${(f.bytes / 1024).toFixed(1)} KB）`,
+					`- ${f.path}${f.scope && f.scope !== "global" ? ` [${f.scope}]` : ""} (${(f.bytes / 1024).toFixed(1)} KB)`,
+				),
+			),
+		);
+	} else if (unchangedFiles.length > 0) {
+		out.push(
+			t(
+				`自上次整理以来这 ${unchangedFiles.length} 个规则文件均未改动，已跳过重读（如需全量复核请运行 \`clue dream --full\`）。`,
+				`All ${unchangedFiles.length} rule files are unchanged since the last review and were skipped (run \`clue dream --full\` for a full review).`,
+			),
+		);
+	}
+	if (incremental && files.length > 0 && unchangedFiles.length > 0) {
+		out.push(
+			t(
+				`（另有 ${unchangedFiles.length} 个规则文件自上次整理以来未改动，已跳过重读；如需全量复核请用 \`--full\`。）`,
+				`(${unchangedFiles.length} unchanged rule files were skipped since the last review; pass \`--full\` for a full review.)`,
+			),
 		);
 	}
 	out.push(...problems.map(p => `- ⚠️ ${p}`));
@@ -368,11 +540,12 @@ function formatRuleReview({ files, problems, related }: DreamPlan["rules"], byId
 export function buildDreamPacket(
 	config: ClueConfig,
 	paths: CluePaths,
-	opts: { full?: boolean; cwd?: string; projectKey?: string | null; allProjects?: boolean; homeDir?: string } = {},
+	opts: { full?: boolean; cwd?: string; projectKey?: string | null; allProjects?: boolean; homeDir?: string; session?: string } = {},
 ): string {
 	const plan = buildDreamPlan(config, paths, opts);
 	const health = plan.health;
 	const m = health.metrics;
+	const meta = readClueMeta(paths);
 	const briefs = readBriefStore(paths.briefsPath);
 	const active = listActiveMemories(paths);
 	const byId = new Map<number, MemoryWithStats>(active.map(r => [r.id, r]));
@@ -385,8 +558,8 @@ export function buildDreamPacket(
 		...(ruleCount > 0
 			? [
 					t(
-						`⚠️ 汇报之前必须先做：把「规则文件」一节列出的 ${ruleCount} 个文件逐个从头读到尾，再与记忆对照。没有全部读完，就在汇报里写明哪些没读，不能说“没有发现矛盾”。`,
-						`⚠️ Before reporting, read every one of the ${ruleCount} files under "Rule files" from start to finish and compare them with memories. If you did not read all of them, say which ones in the report; do not claim "no contradictions found".`,
+						`⚠️ 汇报之前必须先做：把「规则文件」一节列出的 ${ruleCount} 个${plan.rules.incremental ? "新增/改动" : ""}文件逐个从头读到尾，再与记忆对照。没有全部读完，就在汇报里写明哪些没读，不能说“没有发现矛盾”。`,
+						`⚠️ Before reporting, read every one of the ${ruleCount} ${plan.rules.incremental ? "changed/new " : ""}files under "Rule files" from start to finish and compare them with memories. If you did not read all of them, say which ones in the report; do not claim "no contradictions found".`,
 					),
 				]
 			: []),
@@ -470,16 +643,24 @@ export function buildDreamPacket(
 	out.push(...formatRuleReview(plan.rules, byId));
 
 	const grouped = new Set(shownGroups.flatMap(g => g.ids));
-	const others = active.filter(
+	const allOthers = active.filter(
 		r => r.kind !== "pitfall" && !grouped.has(r.id) && inReach(opts)(r),
 	);
-	if (others.length > 0) {
+	const incrementalOthers = Boolean(plan.rules.incremental && plan.rules.files.length === 0 && meta.lastDreamAt);
+	const others = incrementalOthers ? allOthers.filter(r => r.updated_at > meta.lastDreamAt!) : allOthers;
+	const skippedOthersCount = allOthers.length - others.length;
+	if (others.length > 0 || skippedOthersCount > 0) {
 		out.push(
 			"",
-			t(
-				"--- 其余偏好与决定（只有标题；看出互相矛盾或已经过时的，先展开正文再判断） ---",
-				"--- Other preferences and decisions (titles only; if they look contradictory or outdated, expand the body before judging) ---",
-			),
+			incrementalOthers
+				? t(
+						`--- 其余偏好与决定（自上次整理后新增/改动 ${others.length} 条，另有 ${skippedOthersCount} 条未变化；需要全量查看请用 \`--full\`） ---`,
+						`--- Other preferences and decisions (${others.length} added/edited since last review; ${skippedOthersCount} unchanged; pass \`--full\` to view all) ---`,
+					)
+				: t(
+						"--- 其余偏好与决定（只有标题；看出互相矛盾或已经过时的，先展开正文再判断） ---",
+						"--- Other preferences and decisions (titles only; if they look contradictory or outdated, expand the body before judging) ---",
+					),
 			...others.map(r => `- #${r.id} [${r.scope} · ${localDay(r.updated_at)}] ${r.title}`),
 		);
 	}
@@ -488,16 +669,32 @@ export function buildDreamPacket(
 		out.push(
 			"",
 			t(
-				`--- 保存的用户原话与来源对话对不上（${plan.quoteProblems.length} 条；用 \`clue source <编号>\` 核对，确有出入再告诉用户） ---`,
-				`--- Saved user quotes that do not match the source conversation (${plan.quoteProblems.length}; verify with \`clue source <id>\`, tell the user only if there is a real mismatch) ---`,
+				`--- 保存的用户原话需要核对（${plan.quoteProblems.length} 条；用 \`clue source <编号>\` 核对，确有出入再告诉用户） ---`,
+				`--- Saved user quotes to verify (${plan.quoteProblems.length}; verify with \`clue source <id>\`, tell the user only if there is a real mismatch) ---`,
 			),
-			...plan.quoteProblems.map(
-				p =>
-					t(
-						`- #${p.id} ${byId.get(p.id)!.title}：${p.problem === "withdrawn" ? "这句话只出现在用户已撤回的消息里" : "对话里没有逐字相同的句子"}`,
-						`- #${p.id} ${byId.get(p.id)!.title}: ${p.problem === "withdrawn" ? "this sentence only appears in messages the user withdrew" : "no verbatim matching sentence in the conversation"}`,
-					),
+			...plan.quoteProblems.map(p => {
+				const reason =
+					p.problem === "withdrawn"
+						? t("这句话只出现在用户已撤回的消息里", "this sentence only appears in messages the user withdrew")
+						: p.problem === "stale_body"
+							? t(
+									"正文在保存原话后有较大改动，请核对旧原话是否仍符合当前意思（不符可用 --clear-quote 清空）",
+									"the body changed substantially after this quote was saved; check whether the quote still fits (use --clear-quote if not)",
+								)
+							: t("对话里没有逐字相同的句子", "no verbatim matching sentence in the conversation");
+				return t(`- #${p.id} ${byId.get(p.id)!.title}：${reason}`, `- #${p.id} ${byId.get(p.id)!.title}: ${reason}`);
+			}),
+		);
+	}
+
+	if (plan.unresolvedTruncatedTitles.length > 0) {
+		out.push(
+			"",
+			t(
+				`--- 仍带省略号且无法自动补全的旧标题（${plan.unresolvedTruncatedTitles.length} 条，建议手动精简重命名） ---`,
+				`--- Old truncated titles that could not be auto-completed (${plan.unresolvedTruncatedTitles.length}; consider renaming manually) ---`,
 			),
+			...plan.unresolvedTruncatedTitles.map(item => `- #${item.id} ${item.title}`),
 		);
 	}
 

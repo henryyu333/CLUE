@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -31,6 +32,10 @@ const SENTENCE_END = /(?<=[。；！？])|(?<=[.!?;])\s+/;
 export interface RuleFile {
 	path: string;
 	bytes: number;
+	/** "global" for global/absolute rule files, or the project key when discovered under a project root. */
+	scope?: string;
+	/** SHA-256 hex digest of the file contents, used for incremental reviews. */
+	hash?: string;
 }
 
 export interface RuleFileList {
@@ -44,6 +49,19 @@ export interface RulePassage {
 	/** 1-based line of the list item, table row or paragraph the sentence is in. */
 	line: number;
 	text: string;
+	/** Scope inherited from the rule file ("global" or a project key). */
+	scope?: string;
+}
+
+export interface ListRuleFilesOptions {
+	/** Scope key for the current `cwd` (e.g. current project key, or null outside any project). */
+	projectKey?: string | null;
+	/** Extra projectKey -> directory mappings to expand project rule files & relative `ruleFiles` into. */
+	extraProjects?: ReadonlyMap<string, string>;
+	/** Include global tool rule files and absolute/home `ruleFiles` patterns (default true). */
+	includeGlobal?: boolean;
+	/** Compute SHA-256 content hashes for incremental reviews (default true). */
+	computeHashes?: boolean;
 }
 
 function git(cwd: string, args: readonly string[]): string {
@@ -62,14 +80,22 @@ function projectRoots(cwd: string): string[] {
 }
 
 /** Files holding the user's standing rules: the ones their tools load by default, plus those listed in `ruleFiles`. */
-export function listRuleFiles(configured: readonly string[], cwd: string | undefined, homeDir = homedir()): RuleFileList {
+export function listRuleFiles(
+	configured: readonly string[],
+	cwd: string | undefined,
+	homeDir = homedir(),
+	opts: ListRuleFilesOptions = {},
+): RuleFileList {
 	const files: RuleFile[] = [];
 	const problems: string[] = [];
 	const seen = new Set<string>();
-	const roots = cwd ? projectRoots(cwd) : [];
+	const currentRoots = cwd ? projectRoots(cwd) : [];
+	const currentScope = opts.projectKey?.trim().toLowerCase() || undefined;
+	const includeGlobal = opts.includeGlobal !== false;
+	const computeHashes = opts.computeHashes !== false;
 
 	/** Several tools often link to one shared file; it is listed once, under the path found first. */
-	const add = (path: string): void => {
+	const add = (path: string, scope?: string): void => {
 		const real = realpathSync(path);
 		if (seen.has(real)) return;
 		seen.add(real);
@@ -89,25 +115,49 @@ export function listRuleFiles(configured: readonly string[], cwd: string | undef
 					`${path}: more than ${MAX_RULE_FILES} rule files, not included`,
 				),
 			);
+		} else {
+			const hash = computeHashes ? createHash("sha256").update(readFileSync(real)).digest("hex") : undefined;
+			files.push({ path, bytes: size, ...(scope ? { scope } : {}), ...(hash ? { hash } : {}) });
 		}
-		else files.push({ path, bytes: size });
 	};
 
-	for (const rel of GLOBAL_RULE_FILES) {
-		const path = join(homeDir, rel);
-		if (existsSync(path)) add(path);
+	const addProjectFiles = (roots: readonly string[], scope?: string): void => {
+		for (const name of PROJECT_RULE_FILES) {
+			const path = roots.map(root => join(root, name)).find(existsSync);
+			if (path) add(path, scope);
+		}
+		for (const pattern of configured) {
+			if (pattern.startsWith("~") || isAbsolute(pattern)) continue;
+			const bases = roots.map(root => join(root, pattern));
+			const found = bases.map(base => expandPattern(base, homeDir, "markdown-turns")).find(paths => paths.length > 0);
+			if (found) found.sort().forEach(p => add(p, scope));
+		}
+	};
+
+	if (includeGlobal) {
+		for (const rel of GLOBAL_RULE_FILES) {
+			const path = join(homeDir, rel);
+			if (existsSync(path)) add(path, "global");
+		}
 	}
 	for (const name of PROJECT_RULE_FILES) {
-		const path = roots.map(root => join(root, name)).find(existsSync);
-		if (path) add(path);
+		const path = currentRoots.map(root => join(root, name)).find(existsSync);
+		if (path) add(path, currentScope);
 	}
 	for (const pattern of configured) {
 		const anywhere = pattern.startsWith("~") || isAbsolute(pattern);
+		if (anywhere && !includeGlobal) continue;
 		// A relative entry names a file that only some projects have, so not finding it is normal.
-		const bases = anywhere ? [pattern] : roots.map(root => join(root, pattern));
+		const bases = anywhere ? [pattern] : currentRoots.map(root => join(root, pattern));
 		const found = bases.map(base => expandPattern(base, homeDir, "markdown-turns")).find(paths => paths.length > 0);
-		if (found) found.sort().forEach(add);
+		if (found) found.sort().forEach(p => add(p, anywhere ? "global" : currentScope));
 		else if (anywhere) problems.push(t(`${pattern}：没有找到`, `${pattern}: not found`));
+	}
+	if (opts.extraProjects && opts.extraProjects.size > 0) {
+		for (const [scopeKey, dir] of [...opts.extraProjects.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+			if (!dir || !existsSync(dir)) continue;
+			addProjectFiles(projectRoots(dir), scopeKey);
+		}
 	}
 	return {
 		files,
@@ -154,5 +204,15 @@ export function splitRulePassages(path: string, text: string): RulePassage[] {
 }
 
 export function readRulePassages(files: readonly RuleFile[]): RulePassage[] {
-	return files.flatMap(f => splitRulePassages(f.path, redactSecrets(readFileSync(f.path, "utf8"))));
+	return files.flatMap(f =>
+		splitRulePassages(f.path, redactSecrets(readFileSync(f.path, "utf8"))).map(p => (f.scope ? { ...p, scope: f.scope } : p)),
+	);
+}
+
+export function ruleFileHashMap(files: readonly RuleFile[]): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const f of files) {
+		if (f.hash) out[f.path] = f.hash;
+	}
+	return out;
 }
