@@ -374,19 +374,13 @@ export function unpackMemoryBundle(
 				blockedMemories++;
 				continue;
 			}
-			const duplicate =
-				existingRows.find(
-					r =>
-						r.scope === incoming.scope &&
-						(r.title.toLowerCase() === incoming.title.toLowerCase() ||
-							textSimilarity(`${r.title} ${r.body}`, `${incoming.title} ${incoming.body}`) >= 0.85),
-				) ??
-				toAdd.find(
-					r =>
-						r.scope === incoming.scope &&
-						(r.title.toLowerCase() === incoming.title.toLowerCase() ||
-							textSimilarity(`${r.title} ${r.body}`, `${incoming.title} ${incoming.body}`) >= 0.85),
-				);
+			// Deduplicate only against memories already in the target store; an empty-store migration preserves the bundle verbatim.
+			const duplicate = existingRows.find(
+				r =>
+					r.scope === incoming.scope &&
+					(r.title.toLowerCase() === incoming.title.toLowerCase() ||
+						textSimilarity(`${r.title} ${r.body}`, `${incoming.title} ${incoming.body}`) >= 0.85),
+			);
 			if (duplicate) {
 				idMap.set(incoming.id, duplicate.id);
 				skippedMemories++;

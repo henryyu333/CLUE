@@ -930,15 +930,21 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 			const dir = adapterExtensionDir(extTarget === "pi" ? "pi" : "omp", home);
 			const dest = join(dir, `${EXTENSION_FILE}.js`);
 			const legacy = join(dir, `${EXTENSION_FILE}.ts`);
-			const bak = backupFile(dest, dryRun);
-			if (bak) changes.push(`backup ${bak}`);
+			const extension = (opts.extensionContent ?? compiledExtension(target === "pi" ? "pi" : "omp"))
+				.replaceAll('"__CLUE_INSTALL_HARNESS__"', JSON.stringify(target))
+				.replaceAll('"__CLUE_INSTALL_HOME__"', JSON.stringify(clueHome));
+			const nextContent = `${GENERATED_HEADER} ${target}\`. Re-run the install command after upgrading clue; do not edit by hand.\n${extension}`;
+			const unchanged = existsSync(dest) && readFileSync(dest, "utf8") === nextContent;
+			if (!unchanged) {
+				const bak = backupFile(dest, dryRun);
+				if (bak) changes.push(`backup ${bak}`);
+			}
 			pruneOldBackups(dest, dryRun, notes);
 			if (!dryRun) {
-				mkdirSync(dir, { recursive: true });
-				const extension = (opts.extensionContent ?? compiledExtension(target === "pi" ? "pi" : "omp"))
-					.replaceAll('"__CLUE_INSTALL_HARNESS__"', JSON.stringify(target))
-					.replaceAll('"__CLUE_INSTALL_HOME__"', JSON.stringify(clueHome));
-				writeFileSync(dest, `${GENERATED_HEADER} ${target}\`. Re-run the install command after upgrading clue; do not edit by hand.\n${extension}`, "utf8");
+				if (!unchanged) {
+					mkdirSync(dir, { recursive: true });
+					writeFileSync(dest, nextContent, "utf8");
+				}
 				if (existsSync(legacy) && readFileSync(legacy, "utf8").startsWith(GENERATED_HEADER)) {
 					const legacyBak = backupFile(legacy, false);
 					if (legacyBak) changes.push(`backup ${legacyBak}`);
@@ -947,7 +953,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 				}
 			}
 			pruneOldBackups(legacy, dryRun, notes);
-			changes.push(`write ${dest}`);
+			changes.push(`${unchanged ? "unchanged" : "write"} ${dest}`);
 			const legacyGenerated = existsSync(legacy) && readFileSync(legacy, "utf8").startsWith(GENERATED_HEADER);
 			const dupes = otherClueExtensions(dir, `${EXTENSION_FILE}.js`, legacyGenerated ? [legacy] : []);
 			if (dupes.length > 0) {
@@ -975,12 +981,18 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 							template: "pi-extension.ts.tmpl",
 						};
 			const dest = join(specInfo.dir, specInfo.file);
-			const bak = backupFile(dest, dryRun);
-			if (bak) changes.push(`backup ${bak}`);
+			const nextContent = renderTemplate(specInfo.template, vars);
+			const unchanged = existsSync(dest) && readFileSync(dest, "utf8") === nextContent;
+			if (!unchanged) {
+				const bak = backupFile(dest, dryRun);
+				if (bak) changes.push(`backup ${bak}`);
+			}
 			pruneOldBackups(dest, dryRun, notes);
 			if (!dryRun) {
-				mkdirSync(specInfo.dir, { recursive: true });
-				writeFileSync(dest, renderTemplate(specInfo.template, vars), "utf8");
+				if (!unchanged) {
+					mkdirSync(specInfo.dir, { recursive: true });
+					writeFileSync(dest, nextContent, "utf8");
+				}
 				if (extensionTarget) {
 					const generatedJs = join(specInfo.dir, `${EXTENSION_FILE}.js`);
 					if (existsSync(generatedJs) && readFileSync(generatedJs, "utf8").startsWith(GENERATED_HEADER)) {
@@ -991,7 +1003,7 @@ export function installHarnessAdapter(opts: InstallOptions): InstallResult {
 					}
 				}
 			}
-			changes.push(`write ${dest}`);
+			changes.push(`${unchanged ? "unchanged" : "write"} ${dest}`);
 			const generatedJs = join(specInfo.dir, `${EXTENSION_FILE}.js`);
 			if (generatedJs !== dest) pruneOldBackups(generatedJs, dryRun, notes);
 			const legacyTs = join(specInfo.dir, `${EXTENSION_FILE}.ts`);

@@ -2232,4 +2232,87 @@ describe("v0.13.0 clean mode, two-layer pitfalls, dream model gate, utility rank
 			dst.cleanup();
 		}
 	});
+
+	test("unpack into an empty store keeps similar memories intact and does not warn about unscanned local commits", () => {
+		const dst = makeTempStore();
+		try {
+			const bundlePath = join(dst.dir, "verbatim-bundle.json");
+			writeFileSync(
+				bundlePath,
+				JSON.stringify({
+					format: "clue-migration-bundle",
+					packVersion: 1,
+					schemaVersion: 2,
+					createdAt: "2026-12-20T10:00:00.000Z",
+					includeAllRecall: true,
+					memories: [
+						{
+							id: 10,
+							scope: "demo",
+							kind: "decision",
+							title: "发布前先跑全量构建并检查产物校验和",
+							body: "每次发布前先跑全量构建并检查产物校验和再上传。",
+							tags: [],
+							pinned: false,
+							status: "active",
+							source: "",
+							created_at: "2026-12-10T10:00:00.000Z",
+							updated_at: "2026-12-10T10:00:00.000Z",
+						},
+						{
+							id: 11,
+							scope: "demo",
+							kind: "decision",
+							title: "发布前先跑全量构建并检查产物校验和",
+							body: "每次发布前先跑全量构建并检查产物校验和再上传（Windows 例外）。",
+							tags: [],
+							pinned: false,
+							status: "archived",
+							source: "",
+							created_at: "2026-12-11T10:00:00.000Z",
+							updated_at: "2026-12-11T10:00:00.000Z",
+						},
+					],
+					briefs: {},
+					sessions: [
+						{
+							id: "omp:migrated-1",
+							harness: "omp",
+							project: "demo",
+							title: "Migrate commit",
+							firstUserMsg: "提交发布脚本",
+							lastUserMsg: "好的",
+							startedAt: "2026-12-20T10:00:00.000Z",
+							updatedAt: "2026-12-20T10:05:00.000Z",
+							messages: [{ seq: 1, role: "user", ts: "2026-12-20T10:00:00.000Z", content: "提交发布脚本" }],
+							tools: [],
+							commits: [{ seq: 1, ts: "2026-12-20T10:01:00.000Z", sha: "deadbee", subject: "Add release script" }],
+						},
+					],
+				}),
+				"utf8",
+			);
+
+			// Importing into an empty store keeps both similar entries verbatim.
+			const first = unpackMemoryBundle(dst.config, dst.paths, bundlePath, { invoker: INV });
+			expect(first.ok).toBe(true);
+			expect(first.addedMemories).toBe(2);
+			expect(first.skippedMemories).toBe(0);
+			expect(readMemories(dst.paths).map(m => m.id)).toEqual([10, 11]);
+
+			// Querying commit history right after unpack (before clue setup/index) does not warn about backfill.
+			const warnings: string[] = [];
+			const found = queryCommitHistory(dst.paths.recallDbPath, "deadbee", dst.dir, { project: "demo" }, warnings);
+			expect(found.total).toBe(1);
+			expect(warnings).toEqual([]);
+
+			// Re-importing into a non-empty store still deduplicates against existing memories.
+			const second = unpackMemoryBundle(dst.config, dst.paths, bundlePath, { invoker: INV });
+			expect(second.ok).toBe(true);
+			expect(second.addedMemories).toBe(0);
+			expect(second.skippedMemories).toBe(2);
+		} finally {
+			dst.cleanup();
+		}
+	});
 });

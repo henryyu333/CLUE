@@ -404,7 +404,12 @@ export function queryCommitHistory(
 			(db.query("PRAGMA table_info(commit_scan)").all() as Array<{ name: string }>).some(column => column.name === "rules");
 		const scanned =
 			hasRulesColumn && db.query("SELECT 1 FROM commit_scan WHERE rules >= ? LIMIT 1").get(COMMIT_RULES) !== null;
-		if (!hasRecords || !scanned) warnings.push(backfillNote());
+		const hasUnscannedLocalSessions =
+			!scanned &&
+			db
+				.query("SELECT 1 FROM sessions WHERE source_path NOT IN ('', 'bundle:imported', 'bundle:restored') LIMIT 1")
+				.get() !== null;
+		if (!hasRecords || hasUnscannedLocalSessions) warnings.push(backfillNote());
 		if (!hasRecords) {
 			warnings.push(...deferredWarnings);
 			return { commit: info, total: 0, hits: [] };
